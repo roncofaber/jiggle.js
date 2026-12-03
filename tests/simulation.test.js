@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-    Simulation, ParticleStore, CellGrid, LJForce, ThermalForce,
+    Simulation, ParticleStore, CellGrid, LJForce, ThermalForce, NoseHooverForce,
     PeriodicBoundary, SlabBoundary, MouseForce, KB, FORCE_CONV,
 } from '../src/index.js';
 
@@ -178,6 +178,11 @@ test('NVE: total energy drifts negligibly without a thermostat', () => {
     const e1 = sim.kineticEnergy() + lj.potentialEnergy(sim.store, sim);
     const drift = Math.abs(e1 - e0) / Math.max(Math.abs(e0), 1e-30);
     assert.ok(drift < 0.01, `energy drift ${drift * 100}% over 500 steps`);
+});
+
+test('NoseHooverForce: nRespa must be a positive integer', () => {
+    assert.throws(() => new NoseHooverForce({ nRespa: 2.5 }), RangeError);
+    assert.throws(() => new NoseHooverForce({ nRespa: 0 }), RangeError);
 });
 
 test('Langevin thermostat: temperature relaxes to the target', () => {

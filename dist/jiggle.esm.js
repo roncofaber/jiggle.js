@@ -647,6 +647,9 @@ class AndersenForce {
 
 class NoseHooverForce {
     constructor({ temperature = 300, tau = 100, nRespa = 4 } = {}) {
+        if (!Number.isInteger(nRespa) || nRespa <= 0) {
+            throw new RangeError('nRespa must be a positive integer');
+        }
         this.temperature = temperature; // K
         this.tau         = tau;         // fs
         this.nRespa      = nRespa;
@@ -1325,22 +1328,27 @@ class GroupRecenter {
             this.x0[k] = store.x[i];
             this.y0[k] = store.y[i];
             this.yu[k] = store.y[i];
-            this.M += store.mass[i];
+            if (!store.fixed[i]) this.M += store.mass[i];
         }
     }
 
     _measure(store, sim) {
         let dx = 0, dy = 0, px = 0, py = 0;
+        this.M = 0;
         for (let k = 0; k < this.indices.length; k++) {
-            const i = this.indices[k], m = store.mass[i];
+            const i = this.indices[k];
+            if (store.fixed[i]) continue;
+            const m = store.mass[i];
             let ddy = store.y[i] - this.yu[k];
             if (sim.boundary.isPeriodic) ddy = sim.boundary.minImage(0, ddy, sim)[1];
             this.yu[k] += ddy;
+            this.M += m;
             dx += m * (store.x[i] - this.x0[k]);
             dy += m * (this.yu[k] - this.y0[k]);
             px += m * store.vx[i];
             py += m * store.vy[i];
         }
+        if (this.M === 0) return [0, 0, 0, 0];
         return [dx / this.M, dy / this.M, px / this.M, py / this.M];
     }
 
@@ -1349,6 +1357,7 @@ class GroupRecenter {
         const [dx, dy, vcx, vcy] = this._measure(store, sim);
         for (let k = 0; k < this.indices.length; k++) {
             const i = this.indices[k];
+            if (store.fixed[i]) continue;
             store.x[i] -= dx;
             store.y[i] -= dy;
             if (sim.boundary.isPeriodic) sim.boundary.applyPosition(store, i, sim);

@@ -61,6 +61,25 @@ test('GroupRecenter is not fooled by the periodic y boundary', () => {
     }
 });
 
+test('GroupRecenter leaves fixed members unchanged', () => {
+    const sim = new Simulation({ count: 0, width: 100, height: 100, dt: 1 });
+    const fixed = sim.store.add({ x: 10, y: 10, fixed: true });
+    const indices = [
+        fixed,
+        sim.store.add({ x: 20, y: 10, vx: 0.2 }),
+        sim.store.add({ x: 30, y: 15, vx: -0.05, vy: 0.1 }),
+        sim.store.add({ x: 40, y: 20, vy: -0.1 }),
+    ];
+    sim.addConstraint(new GroupRecenter({ indices }));
+
+    for (let step = 0; step < 20; step++) sim.step();
+
+    assert.equal(sim.store.x[fixed], 10);
+    assert.equal(sim.store.y[fixed], 10);
+    assert.equal(sim.store.vx[fixed], 0);
+    assert.equal(sim.store.vy[fixed], 0);
+});
+
 test('constraints run after the step', () => {
     const sim = new Simulation({ count: 1, width: 100, height: 100, dt: 1 });
     sim.store.x[0] = 10;

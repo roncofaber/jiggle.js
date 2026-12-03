@@ -56,6 +56,7 @@ const grid = Simulation.fromGrid(6, 4, { spacing: 30, particleRadius: 2 });
 | `sim.addConstraint(constraint)` / `sim.removeConstraint(constraint)` | Chainable; constraints run after each step |
 | `sim.addParticle(desc)` / `removeParticle(index)` | O(1) removal |
 | `sim.temperature()` | Instantaneous temperature in K (2D equipartition) |
+| `sim.initVelocities(temperature)` | Chainable Maxwell-Boltzmann velocity initialization in K |
 | `sim.kineticEnergy()` | Total kinetic energy |
 | `sim.particleCount` | Live particle count |
 | `sim.store` | Structure-of-arrays backing store |
@@ -172,7 +173,7 @@ const nh  = new NoseHooverForce({ temperature: 300, tau: 100 }); nh.enabled = tr
 
 Berendsen rescales velocities exponentially (no true canonical ensemble);
 Andersen redraws velocities from Maxwell-Boltzmann at collision rate `nu`;
-Nosé-Hoover is deterministic with relaxation time `tau`.
+Nosé-Hoover is deterministic with relaxation time `tau`; `nRespa` sets the positive integer number of sub-steps per O slot (default `4`).
 
 ### LJForce
 

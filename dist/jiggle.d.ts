@@ -99,6 +99,7 @@ export class Simulation {
     removeParticle(index: number): this;
     temperature(): number;
     kineticEnergy(): number;
+    initVelocities(temperature: number): this;
     readonly particleCount: number;
 }
 
@@ -239,10 +240,11 @@ export class AndersenForce {
 export class NoseHooverForce {
     temperature: number;
     tau: number;
+    nRespa: number;
     isLangevin: boolean;
     enabled: boolean;
     xi: number;
-    constructor(options?: { temperature?: number; tau?: number });
+    constructor(options?: { temperature?: number; tau?: number; nRespa?: number });
     apply(store: ParticleStore, sim: Simulation, context?: object): void;
 }
 

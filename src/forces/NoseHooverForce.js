@@ -24,6 +24,9 @@ import { KB, FORCE_CONV } from '../utils/units.js';
 
 export class NoseHooverForce {
     constructor({ temperature = 300, tau = 100, nRespa = 4 } = {}) {
+        if (!Number.isInteger(nRespa) || nRespa <= 0) {
+            throw new RangeError('nRespa must be a positive integer');
+        }
         this.temperature = temperature; // K
         this.tau         = tau;         // fs
         this.nRespa      = nRespa;
