@@ -1,4 +1,4 @@
-// Tangential (curl) force around a fixed centre — produces swirling without attraction.
+// Tangential (curl) force around a fixed centre - produces swirling without attraction.
 // Positive strength = counterclockwise; negative = clockwise.
 export class VortexForce {
     constructor({ x = 0, y = 0, strength = 0.05, falloff = 1, minDist = 10 } = {}) {

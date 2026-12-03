@@ -1,5 +1,5 @@
 // Harmonic spring between explicitly bonded particle index pairs.
-// bonds: [[i, j, restLength?], ...]  — restLength defaults to current distance at construction
+// bonds: [[i, j, restLength?], ...]  - restLength defaults to current distance at construction
 // Includes optional velocity damping along the bond axis to prevent oscillation.
 export class SpringForce {
     constructor({ bonds = [], stiffness = 0.1, damping = 0.02 } = {}) {

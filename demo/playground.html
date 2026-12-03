@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>jiggle.js — Playground</title>
+    <title>jiggle.js - Playground</title>
     <style>
         *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
         body { background: #0d1117; color: #e6edf3; font-family: monospace; overflow: hidden; }
@@ -151,7 +151,7 @@
             color: #8b949e; font-family: monospace; font-size: 0.72rem;
             cursor: pointer; transition: all 0.15s; text-align: left;
         }
-        .preset-btn:hover { border-color: #58a6ff55; color: #e6edf3; background: rgba(32,40,52,0.9); }
+        .preset-btn:hover, .preset-btn.active { border-color: #58a6ff55; color: #e6edf3; background: rgba(32,40,52,0.9); }
 
         /* ── Stats overlay (bottom-left) ─────────────────────────────── */
         #stats-overlay {
@@ -449,7 +449,7 @@
     </div>
 </div>
 
-<!-- Stats overlay — independent of panel, bottom-left -->
+<!-- Stats overlay - independent of panel, bottom-left -->
 <div id="stats-overlay">
     <div id="stats-header">
         <span>Stats</span>
@@ -609,9 +609,9 @@ function restoreVars() {
     if (s.vxEnabled  != null) vortex.enabled        = s.vxEnabled;
     if (s.vxStrength != null) vortex.strength       = s.vxStrength;
     if (s.flEnabled  != null) flock.enabled          = s.flEnabled;
-    if (s.flSep      != null) flock.separationWeight = Math.min(s.flSep, 0.02);
-    if (s.flAli      != null) flock.alignmentWeight  = Math.min(s.flAli, 0.5);
-    if (s.flCoh      != null) flock.cohesionWeight   = Math.min(s.flCoh, 0.002);
+    if (s.flSep      != null) flock.separationWeight = s.flSep > 0.02 ? 0.002 : s.flSep;
+    if (s.flAli      != null) flock.alignmentWeight  = s.flAli > 0.5 ? 0.1 : s.flAli;
+    if (s.flCoh      != null) flock.cohesionWeight   = s.flCoh > 0.002 ? 0.0002 : s.flCoh;
     if (s.mouseEnabled != null) mouse.enabled  = s.mouseEnabled;
     if (s.mouseStr     != null) mouse.strength = s.mouseStr;
     if (s.mouseDist    != null) mouse.dist     = s.mouseDist;
@@ -780,7 +780,7 @@ function drawElectrode() {
         for (let i = 0; i < s.count; i++) {
             if (s.species[i] !== sp) continue;
             let spr = electrodeSprites[sp];
-            if (sp === 'Au' && Math.abs(s.charge[i]) > 0.04) spr = s.charge[i] > 0 ? electrodeSprites.AuP : electrodeSprites.AuM;
+            if (sp === 'Au' && s.charge[i] !== 0) spr = s.charge[i] > 0 ? electrodeSprites.AuP : electrodeSprites.AuM;
             blit(spr, s.x[i], s.y[i]);
             const rr = s.radius[i];
             if (s.y[i] < rr) blit(spr, s.x[i], s.y[i] + sim.height);
@@ -999,6 +999,9 @@ function setElectrodeUI(active) {
 }
 
 function loadPreset(name) {
+    document.querySelectorAll('.preset-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.preset === name);
+    });
     if (name === 'electrode') {
         clearTimeout(_saveTimer);
         setElectrodeUI(true);

@@ -13,8 +13,8 @@ export class CanvasRenderer {
         colorMap      = {},
         boxColor      = null, // stroke color for sim box outline, e.g. 'rgba(255,255,255,0.2)'
         dpr           = 1,    // device pixel ratio: set canvas.width = cssWidth * dpr for sharp HiDPI rendering
-        drawParticle  = null, // (ctx, p) => void — custom particle drawing
-        drawLink      = null, // (ctx, pi, pj, alpha) => void — custom link drawing
+        drawParticle  = null, // (ctx, p) => void - custom particle drawing
+        drawLink      = null, // (ctx, pi, pj, alpha) => void - custom link drawing
         drawMouseLink = null, // (ctx, p, mouse, alpha) => void  (mouse is pixel {x,y})
         drawMouseNode = null, // (ctx, mouse) => void            (mouse is pixel {x,y})
     } = {}) {
@@ -27,8 +27,8 @@ export class CanvasRenderer {
         this.mouseLinkDist = mouseLinkDist;
         this.scale         = scale;
         this.dpr           = dpr;
-        this.viewX         = 0; // Å — viewport left edge in simulation space
-        this.viewY         = 0; // Å — viewport top  edge in simulation space
+        this.viewX         = 0; // Å - viewport left edge in simulation space
+        this.viewY         = 0; // Å - viewport top  edge in simulation space
         this.boxColor      = boxColor;
         this.linksEnabled      = true;
         this.mouseLinksEnabled = true;
@@ -42,7 +42,7 @@ export class CanvasRenderer {
         this._grid    = new CellGrid();
         this._buckets = Array.from({ length: LINK_BUCKETS }, () => []);
 
-        // Reused view objects for callbacks — avoids per-frame allocations.
+        // Reused view objects for callbacks - avoids per-frame allocations.
         this._viewA = { x: 0, y: 0, radius: 0, species: '', vx: 0, vy: 0 };
         this._viewB = { x: 0, y: 0, radius: 0, species: '', vx: 0, vy: 0 };
     }
@@ -85,7 +85,7 @@ export class CanvasRenderer {
 
     // store: ParticleStore.
     // mouse: { x, y } in PIXELS (or { x: null } when absent).
-    // sim: optional Simulation — used for box size and periodic boundary.
+    // sim: optional Simulation - used for box size and periodic boundary.
     render(store, mouse = { x: null, y: null }, sim = null) {
         const { ctx, canvas } = this;
         // CSS-pixel coordinate space: canvas.width = cssWidth * dpr
@@ -188,7 +188,7 @@ export class CanvasRenderer {
             }
         }
 
-        // Mouse links — mouse.x/y are PIXEL coords; convert to Å for distances
+        // Mouse links - mouse.x/y are PIXEL coords; convert to Å for distances
         if (this.mouseLinksEnabled && mouse.x !== null) {
             const { x, y } = store;
             const mx = mouse.x / scale + vX;   // pixels → Å

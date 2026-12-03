@@ -1,4 +1,4 @@
-// Soft repulsion from box edges — a gentler alternative to ReflectiveBoundary.
+// Soft repulsion from box edges - a gentler alternative to ReflectiveBoundary.
 // Particles feel no force beyond `margin` (Å) from a wall; force grows as a
 // power law reaching `strength` (Å/fs²) at the wall itself.
 import { FORCE_CONV } from '../utils/units.js';

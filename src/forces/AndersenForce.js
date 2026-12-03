@@ -1,11 +1,11 @@
-// Andersen thermostat — stochastic collision model.
+// Andersen thermostat - stochastic collision model.
 // At rate nu (1/fs), each particle's velocity is redrawn from Maxwell-Boltzmann
 // at T_target. Produces the correct canonical ensemble but disrupts velocity
 // autocorrelation (not suitable for transport property measurements).
 //
 // Parameters:
-//   temperature  — target temperature in Kelvin
-//   nu           — collision frequency in 1/fs; higher = tighter temperature control
+//   temperature  - target temperature in Kelvin
+//   nu           - collision frequency in 1/fs; higher = tighter temperature control
 import { KB, FORCE_CONV } from '../utils/units.js';
 
 let _spare = null;

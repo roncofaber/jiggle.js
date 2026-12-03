@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <title>jiggle.js — Flock</title>
+    <title>jiggle.js - Flock</title>
     <style>
         *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
         body { background: #0d1117; overflow: hidden; }
@@ -21,7 +21,7 @@
 <body>
 <canvas id="c"></canvas>
 <div id="info">
-    <strong>Flock</strong> — separation · alignment · cohesion<br>
+    <strong>Flock</strong> - separation · alignment · cohesion<br>
     <span id="fps"></span>
 </div>
 <a class="back" href="index.html">← demos</a>
@@ -41,7 +41,7 @@ const sim = Simulation.fromMixture(
     { width: simW, height: simH, boundary: new PeriodicBoundary(), dt: 1, maxSpeed: 30 }
 );
 
-const flock   = new FlockForce({ separationWeight: 0.3, alignmentWeight: 0.1, cohesionWeight: 0.05 });
+const flock   = new FlockForce({ separationWeight: 0.002, alignmentWeight: 0.1, cohesionWeight: 0.0002 });
 const thermal = new ThermalForce({ temperature: 30, gamma: 0.02 });
 sim.addForce(flock).addForce(thermal);
 

@@ -1,10 +1,10 @@
-// Nosé-Hoover thermostat — deterministic extended-system thermostat.
+// Nosé-Hoover thermostat - deterministic extended-system thermostat.
 // Adds a heat-bath degree of freedom xi (friction, 1/fs) coupled to the kinetic
 // energy. Produces the correct canonical ensemble while preserving deterministic
 // dynamics. Parameterised by relaxation time tau (fs);
 // thermostat mass Q = N_f · kBT · tau².
 //
-// Integration: v-NHVE at the O slot of BAOAB —
+// Integration: v-NHVE at the O slot of BAOAB -
 //   1. scale v by exp(-xi · dt/2)
 //   2. recompute KE, then xi += dt · (2·KE − N_f·kBT_amu) / Q
 //   3. scale v by exp(-xi · dt/2)
@@ -16,9 +16,9 @@
 // freeze cycle where xi → ±∞ zeros all velocities for thousands of steps.
 //
 // Parameters:
-//   temperature  — target temperature in Kelvin
-//   tau          — relaxation time in fs; characteristic oscillation period ≈ 2π·tau
-//   nRespa       — number of NH sub-steps per O slot (default 4); more sub-steps keep
+//   temperature  - target temperature in Kelvin
+//   tau          - relaxation time in fs; characteristic oscillation period ≈ 2π·tau
+//   nRespa       - number of NH sub-steps per O slot (default 4); more sub-steps keep
 //                  each velocity scaling small and prevent runaway when xi is large.
 import { KB, FORCE_CONV } from '../utils/units.js';
 

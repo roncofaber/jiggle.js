@@ -1,10 +1,10 @@
-// Langevin thermostat — exact Ornstein-Uhlenbeck integrator for the O step of BAOAB.
+// Langevin thermostat - exact Ornstein-Uhlenbeck integrator for the O step of BAOAB.
 // Stationary distribution: <v²> = kBT/m per component (equipartition). ✓
 // FDT is enforced automatically: c2 is derived from c1 and temperature, not independent.
 //
 // Parameters:
-//   temperature  — target temperature in Kelvin
-//   gamma        — friction coefficient in 1/fs; typical range 0.001–0.1
+//   temperature  - target temperature in Kelvin
+//   gamma        - friction coefficient in 1/fs; typical range 0.001–0.1
 import { KB, FORCE_CONV } from '../utils/units.js';
 
 let _spare = null;

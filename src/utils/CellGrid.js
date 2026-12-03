@@ -41,7 +41,7 @@ export class CellGrid {
     forEachPair(count, cb, periodic = false) {
         const { _nx: nx, _ny: ny, _cells: cells } = this;
 
-        // Tiny periodic box: half-space stencil would double-count pairs — fall back.
+        // Tiny periodic box: half-space stencil would double-count pairs - fall back.
         if (periodic && (nx < 3 || ny < 3)) {
             for (let a = 0; a < count; a++)
                 for (let b = a + 1; b < count; b++) cb(a, b);
@@ -54,7 +54,7 @@ export class CellGrid {
                 const cellA = cells[cy * nx + cx];
                 if (!cellA.length) continue;
 
-                // (0,0) — same cell, upper triangle only
+                // (0,0) - same cell, upper triangle only
                 for (let a = 0; a < cellA.length; a++)
                     for (let b = a + 1; b < cellA.length; b++)
                         cb(cellA[a], cellA[b]);
