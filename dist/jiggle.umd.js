@@ -94,7 +94,7 @@
             store.y[i] = ((store.y[i] % sim.height) + sim.height) % sim.height;
         }
 
-        // Returns a reused Float64Array — read immediately, do not store the reference.
+        // Returns a reused Float64Array - read immediately, do not store the reference.
         minImage(dx, dy, sim) {
             this._mi[0] = dx - sim.width  * Math.round(dx / sim.width);
             this._mi[1] = dy - sim.height * Math.round(dy / sim.height);
@@ -104,7 +104,7 @@
 
     // Physical constants for LAMMPS "real" unit system.
     // Distance: Å  |  Time: fs  |  Energy: kcal/mol  |  Mass: amu  |  Force: kcal/(mol·Å)
-    const KB         = 0.001987;   // kcal / (mol·K)  — Boltzmann constant
+    const KB         = 0.001987;   // kcal / (mol·K)  - Boltzmann constant
     const FORCE_CONV = 4.184e-4;   // (Å/fs)² per (kcal/mol) per amu  (= 1/mvv2e, LAMMPS real)
 
     // Box-Muller Gaussian sampler (mean=0, std=1)
@@ -151,7 +151,7 @@
             const sim   = new Simulation({ count: 0, width, height, ...(boundary && { boundary }), ...(dt !== undefined && { dt }), ...(maxSpeed !== undefined && { maxSpeed }) });
             const total = groups.reduce((s, g) => s + g.count, 0);
 
-            // Jittered grid — prevents LJ blowup from overlapping random starts
+            // Jittered grid - prevents LJ blowup from overlapping random starts
             const cols  = Math.ceil(Math.sqrt(total * width / height));
             const rows  = Math.ceil(total / cols);
             const cellW = width  / cols;
@@ -237,6 +237,8 @@
 
         // Remove by index (O(1) swap-with-last).
         removeParticle(index) {
+            const last = this.store.count - 1;
+            for (const c of this.constraints) c.onRemove?.(index, last, this.store);
             this.store.remove(index);
             return this;
         }
@@ -325,6 +327,7 @@
             this.height = height;
             const { x, y, count } = this.store;
             for (let i = 0; i < count; i++) { x[i] *= sx; y[i] *= sy; }
+            for (const c of this.constraints) c.onResize?.(sx, sy);
         }
 
         // ── Step (BAOAB Langevin integrator) ─────────────────────────────
@@ -505,13 +508,13 @@
         }
     }
 
-    // Langevin thermostat — exact Ornstein-Uhlenbeck integrator for the O step of BAOAB.
+    // Langevin thermostat - exact Ornstein-Uhlenbeck integrator for the O step of BAOAB.
     // Stationary distribution: <v²> = kBT/m per component (equipartition). ✓
     // FDT is enforced automatically: c2 is derived from c1 and temperature, not independent.
     //
     // Parameters:
-    //   temperature  — target temperature in Kelvin
-    //   gamma        — friction coefficient in 1/fs; typical range 0.001–0.1
+    //   temperature  - target temperature in Kelvin
+    //   gamma        - friction coefficient in 1/fs; typical range 0.001–0.1
 
     let _spare$1 = null;
     function randG$1() {
@@ -545,14 +548,14 @@
         }
     }
 
-    // Berendsen thermostat — exponential velocity rescaling toward T_target.
+    // Berendsen thermostat - exponential velocity rescaling toward T_target.
     // Not a true canonical ensemble (kinetic energy fluctuations are suppressed),
     // but smooth and widely used for equilibration. Coupling time tau controls
     // how aggressively the thermostat drives the system toward T_target.
     //
     // Parameters:
-    //   temperature  — target temperature in Kelvin
-    //   tau          — coupling time in fs; larger = weaker coupling
+    //   temperature  - target temperature in Kelvin
+    //   tau          - coupling time in fs; larger = weaker coupling
 
     class BerendsenForce {
         constructor({ temperature = 300, tau = 100 } = {}) {
@@ -573,7 +576,7 @@
             }
             if (KE < 1e-30) return;
             const KE_target = nFree * KB * this.temperature * FORCE_CONV; // [amu·(Å/fs)²]
-            // Exact solution of dT/dt = (T_target − T)/τ — always real and positive,
+            // Exact solution of dT/dt = (T_target − T)/τ - always real and positive,
             // unlike the Euler form (1 + dt/τ·(KE_target/KE − 1)) which can go negative.
             const decay = Math.exp(-dt / this.tau);
             const lam   = Math.sqrt(decay + (1 - decay) * (KE_target / KE));
@@ -584,14 +587,14 @@
         }
     }
 
-    // Andersen thermostat — stochastic collision model.
+    // Andersen thermostat - stochastic collision model.
     // At rate nu (1/fs), each particle's velocity is redrawn from Maxwell-Boltzmann
     // at T_target. Produces the correct canonical ensemble but disrupts velocity
     // autocorrelation (not suitable for transport property measurements).
     //
     // Parameters:
-    //   temperature  — target temperature in Kelvin
-    //   nu           — collision frequency in 1/fs; higher = tighter temperature control
+    //   temperature  - target temperature in Kelvin
+    //   nu           - collision frequency in 1/fs; higher = tighter temperature control
 
     let _spare = null;
     function randG() {
@@ -628,13 +631,13 @@
         }
     }
 
-    // Nosé-Hoover thermostat — deterministic extended-system thermostat.
+    // Nosé-Hoover thermostat - deterministic extended-system thermostat.
     // Adds a heat-bath degree of freedom xi (friction, 1/fs) coupled to the kinetic
     // energy. Produces the correct canonical ensemble while preserving deterministic
     // dynamics. Parameterised by relaxation time tau (fs);
     // thermostat mass Q = N_f · kBT · tau².
     //
-    // Integration: v-NHVE at the O slot of BAOAB —
+    // Integration: v-NHVE at the O slot of BAOAB -
     //   1. scale v by exp(-xi · dt/2)
     //   2. recompute KE, then xi += dt · (2·KE − N_f·kBT_amu) / Q
     //   3. scale v by exp(-xi · dt/2)
@@ -646,9 +649,9 @@
     // freeze cycle where xi → ±∞ zeros all velocities for thousands of steps.
     //
     // Parameters:
-    //   temperature  — target temperature in Kelvin
-    //   tau          — relaxation time in fs; characteristic oscillation period ≈ 2π·tau
-    //   nRespa       — number of NH sub-steps per O slot (default 4); more sub-steps keep
+    //   temperature  - target temperature in Kelvin
+    //   tau          - relaxation time in fs; characteristic oscillation period ≈ 2π·tau
+    //   nRespa       - number of NH sub-steps per O slot (default 4); more sub-steps keep
     //                  each velocity scaling small and prevent runaway when xi is large.
 
     class NoseHooverForce {
@@ -762,7 +765,7 @@
         forEachPair(count, cb, periodic = false) {
             const { _nx: nx, _ny: ny, _cells: cells } = this;
 
-            // Tiny periodic box: half-space stencil would double-count pairs — fall back.
+            // Tiny periodic box: half-space stencil would double-count pairs - fall back.
             if (periodic && (nx < 3 || ny < 3)) {
                 for (let a = 0; a < count; a++)
                     for (let b = a + 1; b < count; b++) cb(a, b);
@@ -775,7 +778,7 @@
                     const cellA = cells[cy * nx + cx];
                     if (!cellA.length) continue;
 
-                    // (0,0) — same cell, upper triangle only
+                    // (0,0) - same cell, upper triangle only
                     for (let a = 0; a < cellA.length; a++)
                         for (let b = a + 1; b < cellA.length; b++)
                             cb(cellA[a], cellA[b]);
@@ -1147,6 +1150,7 @@
 
         constructor() {
             this._mi = new Float64Array(2);
+            this.resets = 0;
         }
 
         applyPosition(store, i, sim) {
@@ -1157,12 +1161,14 @@
                 store.x[i] = fold > sim.width ? period - fold : fold;
                 if (fold > sim.width) store.vx[i] = -store.vx[i];
             } else {
+                this.resets++;
                 store.x[i] = sim.width / 2;
                 store.vx[i] = 0;
             }
             if (Number.isFinite(store.y[i])) {
                 store.y[i] = ((store.y[i] % sim.height) + sim.height) % sim.height;
             } else {
+                this.resets++;
                 store.y[i] = sim.height / 2;
                 store.vy[i] = 0;
             }
@@ -1195,7 +1201,11 @@
             }
 
             // U_sf(r) = U(r) - U(rc) + (r - rc) F(rc).
-            this.energy = r => r >= this.rc ? 0 : coupling * besselK0(r / lambda) - Uc + (r - this.rc) * Fc;
+            const shiftedEnergy = r => coupling * besselK0(r / lambda) - Uc + (r - this.rc) * Fc;
+            const A = this.table[0];
+            this.energy = r => r >= this.rc ? 0
+                : r < rMin ? shiftedEnergy(rMin) + A * (rMin * rMin - r * r) / 2
+                : shiftedEnergy(r);
             this.sites  = [];
             this.probe  = null;
         }
@@ -1373,6 +1383,28 @@
             }
         }
 
+        onRemove(i, last, store) {
+            const kept = [];
+            for (let k = 0; k < this.indices.length; k++) {
+                if (this.indices[k] !== i) kept.push(k);
+            }
+            this.indices = kept.map(k => this.indices[k] === last ? i : this.indices[k]);
+            if (this.x0) {
+                this.x0 = Float64Array.from(kept, k => this.x0[k]);
+                this.y0 = Float64Array.from(kept, k => this.y0[k]);
+                this.yu = Float64Array.from(kept, k => this.yu[k]);
+            }
+        }
+
+        onResize(sx, sy) {
+            if (!this.x0) return;
+            for (let k = 0; k < this.indices.length; k++) {
+                this.x0[k] *= sx;
+                this.y0[k] *= sy;
+                this.yu[k] *= sy;
+            }
+        }
+
         offset(store, sim) {
             if (!this.x0) this._init(store);
             const [dx, dy] = this._measure(store, sim);
@@ -1453,7 +1485,7 @@
     }
 
     // Harmonic spring between explicitly bonded particle index pairs.
-    // bonds: [[i, j, restLength?], ...]  — restLength defaults to current distance at construction
+    // bonds: [[i, j, restLength?], ...]  - restLength defaults to current distance at construction
     // Includes optional velocity damping along the bond axis to prevent oscillation.
     class SpringForce {
         constructor({ bonds = [], stiffness = 0.1, damping = 0.02 } = {}) {
@@ -1533,7 +1565,7 @@
         }
     }
 
-    // Tangential (curl) force around a fixed centre — produces swirling without attraction.
+    // Tangential (curl) force around a fixed centre - produces swirling without attraction.
     // Positive strength = counterclockwise; negative = clockwise.
     class VortexForce {
         constructor({ x = 0, y = 0, strength = 0.05, falloff = 1, minDist = 10 } = {}) {
@@ -1562,7 +1594,7 @@
         }
     }
 
-    // Soft repulsion from box edges — a gentler alternative to ReflectiveBoundary.
+    // Soft repulsion from box edges - a gentler alternative to ReflectiveBoundary.
     // Particles feel no force beyond `margin` (Å) from a wall; force grows as a
     // power law reaching `strength` (Å/fs²) at the wall itself.
 
@@ -1696,8 +1728,8 @@
             colorMap      = {},
             boxColor      = null, // stroke color for sim box outline, e.g. 'rgba(255,255,255,0.2)'
             dpr           = 1,    // device pixel ratio: set canvas.width = cssWidth * dpr for sharp HiDPI rendering
-            drawParticle  = null, // (ctx, p) => void — custom particle drawing
-            drawLink      = null, // (ctx, pi, pj, alpha) => void — custom link drawing
+            drawParticle  = null, // (ctx, p) => void - custom particle drawing
+            drawLink      = null, // (ctx, pi, pj, alpha) => void - custom link drawing
             drawMouseLink = null, // (ctx, p, mouse, alpha) => void  (mouse is pixel {x,y})
             drawMouseNode = null, // (ctx, mouse) => void            (mouse is pixel {x,y})
         } = {}) {
@@ -1710,8 +1742,8 @@
             this.mouseLinkDist = mouseLinkDist;
             this.scale         = scale;
             this.dpr           = dpr;
-            this.viewX         = 0; // Å — viewport left edge in simulation space
-            this.viewY         = 0; // Å — viewport top  edge in simulation space
+            this.viewX         = 0; // Å - viewport left edge in simulation space
+            this.viewY         = 0; // Å - viewport top  edge in simulation space
             this.boxColor      = boxColor;
             this.linksEnabled      = true;
             this.mouseLinksEnabled = true;
@@ -1725,7 +1757,7 @@
             this._grid    = new CellGrid();
             this._buckets = Array.from({ length: LINK_BUCKETS }, () => []);
 
-            // Reused view objects for callbacks — avoids per-frame allocations.
+            // Reused view objects for callbacks - avoids per-frame allocations.
             this._viewA = { x: 0, y: 0, radius: 0, species: '', vx: 0, vy: 0 };
             this._viewB = { x: 0, y: 0, radius: 0, species: '', vx: 0, vy: 0 };
         }
@@ -1768,7 +1800,7 @@
 
         // store: ParticleStore.
         // mouse: { x, y } in PIXELS (or { x: null } when absent).
-        // sim: optional Simulation — used for box size and periodic boundary.
+        // sim: optional Simulation - used for box size and periodic boundary.
         render(store, mouse = { x: null, y: null }, sim = null) {
             const { ctx, canvas } = this;
             // CSS-pixel coordinate space: canvas.width = cssWidth * dpr
@@ -1871,7 +1903,7 @@
                 }
             }
 
-            // Mouse links — mouse.x/y are PIXEL coords; convert to Å for distances
+            // Mouse links - mouse.x/y are PIXEL coords; convert to Å for distances
             if (this.mouseLinksEnabled && mouse.x !== null) {
                 const { x, y } = store;
                 const mx = mouse.x / scale + vX;   // pixels → Å
@@ -2015,7 +2047,7 @@
     function createElectrodeSlab({
         width, height,
         dt = 0.75,
-        temperature = 300, gamma = 0.001,
+        temperature = 300, gamma = 0.01,
         waterDensity = 0.060,
         pairsPerWater = 1 / 22,
         coupling = 2.0, lambda = 6.0,
@@ -2023,11 +2055,27 @@
         electrodeMode = 'anchored', charge = 0.5,
         ionBin = 1.0, waterBin = 0.5, window = 900,
     } = {}) {
-        const sim = new Simulation({ count: 0, width, height, boundary: new SlabBoundary(), dt, maxSpeed: 0.25 });
-        const store = sim.store;
+        for (const [name, value] of Object.entries({ width, height, latticeA, lambda })) {
+            if (!Number.isFinite(value) || value <= 0) {
+                throw new RangeError(`${name} must be finite and positive`);
+            }
+        }
+        if (!Number.isInteger(auLayers) || auLayers <= 0) {
+            throw new RangeError('auLayers must be a positive integer');
+        }
+        if (!Number.isFinite(coupling) || coupling < 0) {
+            throw new RangeError('coupling must be finite and non-negative');
+        }
         const nRows = Math.max(3, Math.round(height / latticeA));
         const ySp = height / nRows;
         const rowGap = ySp * Math.sqrt(3) / 2;
+        const surfXL = 1.2 + (auLayers - 1) * rowGap, surfXR = width - surfXL;
+        if (surfXR - surfXL - 5.2 <= 0) {
+            throw new RangeError('Electrode geometry leaves no positive fluid extent');
+        }
+
+        const sim = new Simulation({ count: 0, width, height, boundary: new SlabBoundary(), dt, maxSpeed: 0.25 });
+        const store = sim.store;
         const electrodes = { left: [], right: [] };
         const surfL = [], surfR = [], backL = [], backR = [];
 
@@ -2050,7 +2098,6 @@
         const x0 = 1.2;
         for (let layer = 0; layer < auLayers; layer++) addAu(x0 + layer * rowGap, layer, 'left');
         for (let layer = 0; layer < auLayers; layer++) addAu(width - x0 - layer * rowGap, layer, 'right');
-        const surfXL = x0 + (auLayers - 1) * rowGap, surfXR = width - surfXL;
 
         const fx0 = surfXL + 2.6, fx1 = surfXR - 2.6;
         const area = (fx1 - fx0) * height;

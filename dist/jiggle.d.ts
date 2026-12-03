@@ -1,4 +1,4 @@
-// Type definitions for jiggle.js — 2D particle physics in LAMMPS real units
+// Type definitions for jiggle.js - 2D particle physics in LAMMPS real units
 // (distance Å, time fs, energy kcal/mol, mass amu).
 
 export interface ParticleDescriptor {
@@ -63,6 +63,8 @@ export interface MixtureGroup {
 
 export interface Constraint {
     apply(store: ParticleStore, sim: Simulation): void;
+    onRemove?(index: number, last: number, store: ParticleStore): void;
+    onResize?(sx: number, sy: number): void;
 }
 
 export class Simulation {
@@ -107,6 +109,8 @@ export class GroupRecenter {
     indices: number[];
     constructor(options: { indices: number[] });
     apply(store: ParticleStore, sim: Simulation): void;
+    onRemove(index: number, last: number, store: ParticleStore): void;
+    onResize(sx: number, sy: number): void;
     offset(store: ParticleStore, sim: Simulation): number;
 }
 
@@ -395,6 +399,7 @@ export class PeriodicBoundary {
 
 export class SlabBoundary {
     isPeriodic: boolean;
+    resets: number;
     applyPosition(store: ParticleStore, index: number, sim: Simulation): void;
     minImage(dx: number, dy: number, sim: Simulation): Float64Array;
 }
