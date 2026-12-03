@@ -23,12 +23,12 @@ test('ParticleStore: charge and fixed survive growth and swap-remove', () => {
     const s = new ParticleStore(2);
     s.add({ x: 0, y: 0, charge: 1 });
     s.add({ x: 1, y: 0, fixed: true });
-    s.add({ x: 2, y: 0, charge: -1 });          // forces _grow
+    s.add({ x: 2, y: 0, charge: -1, fixed: true }); // forces _grow
     assert.equal(s.charge[0], 1);
     assert.equal(s.fixed[1], 1);
-    s.remove(0);                                 // last (charge -1) moves to slot 0
+    s.remove(0);                                 // last (charge -1, fixed) moves to slot 0
     assert.equal(s.charge[0], -1);
-    assert.equal(s.fixed[0], 0);
+    assert.equal(s.fixed[0], 1);
     assert.equal(s.count, 2);
 });
 
