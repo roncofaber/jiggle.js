@@ -200,6 +200,7 @@
         <button class="preset-btn" data-preset="liquid">💧 Liquid</button>
         <button class="preset-btn" data-preset="gas">💨 Gas</button>
         <button class="preset-btn" data-preset="flock">🐦 Flock</button>
+        <button class="preset-btn" data-preset="electrode">Electrode</button>
     </div>
 </div>
 
@@ -417,6 +418,35 @@
             </div>
         </div>
     </div>
+
+    <div id="electrode-panel" class="tab-panel">
+        <div class="tab-content">
+            <div class="sub-label">ELECTRODE</div>
+            <div class="row">
+                <span class="row-label">charge (e)</span>
+                <input type="range" id="electrode-charge" min="-0.5" max="0.5" step="0.05" value="0.5">
+                <input type="number" class="row-val" id="v-electrode-charge" min="-0.5" max="0.5" step="0.05" value="0.5">
+            </div>
+            <div class="row">
+                <span class="row-label">mode</span>
+                <select id="electrode-mode">
+                    <option value="anchored">anchored</option>
+                    <option value="recenter">recenter</option>
+                    <option value="frozen">frozen</option>
+                </select>
+            </div>
+            <div class="row">
+                <span class="row-label">λ (Å)</span>
+                <input type="range" id="electrode-lambda" min="3" max="12" step="0.5" value="6">
+                <input type="number" class="row-val" id="v-electrode-lambda" min="3" max="12" step="0.5" value="6">
+            </div>
+            <div class="row">
+                <span class="row-label" title="kcal/mol">coupling</span>
+                <input type="range" id="electrode-coupling" min="0.5" max="4" step="0.1" value="2">
+                <input type="number" class="row-val" id="v-electrode-coupling" min="0.5" max="4" step="0.1" value="2">
+            </div>
+        </div>
+    </div>
 </div>
 
 <!-- Stats overlay — independent of panel, bottom-left -->
@@ -447,6 +477,7 @@ import {
     LJForce, MouseForce, GravityForce, CanvasRenderer,
     AttractorForce, VortexForce, BoundaryForce, FlockForce,
     PeriodicBoundary, ReflectiveBoundary, AbsorbingBoundary, SimulationClock,
+    createElectrodeSlab, ELECTRODE_FF,
 } from '../src/index.js';
 import { fullscreenCanvas, statsOverlay } from './demo.js';
 
@@ -487,6 +518,11 @@ function gauss(mean, std) {
 let boxW = 400, boxH = 300;
 let scale = window.innerWidth / boxW;
 
+// ── Electrode scene ───────────────────────────────────────────────────
+const ELECTRODE_SCALE = 7, ELECTRODE_STEPS_PER_FRAME = 20;
+const ELECTRODE_COLORS = { Na: '#9B5DE0', Cl: '#3DBE5A', W: '#EE5D50', Au: '#F2C230' };
+let electrode = null, electrodeSprites = null;
+
 // ── LJ cutoff ─────────────────────────────────────────────────────────
 let ljCutoff = 12;
 
@@ -520,6 +556,7 @@ mouse.enabled      = false;   // off by default
 let _savedState = null;
 let _saveTimer;
 function saveState() {
+    if (electrode) return;
     clearTimeout(_saveTimer);
     _saveTimer = setTimeout(() => {
         try {
@@ -685,6 +722,72 @@ function rebuildSim() {
     sim = buildSim();
     sim.dt = prevDt;
     renderer.colorMap = colorMap();
+}
+
+// ── Electrode scene and drawing ───────────────────────────────────────
+function buildElectrodeScene() {
+    electrode = createElectrodeSlab({
+        width:  window.innerWidth  / ELECTRODE_SCALE,
+        height: window.innerHeight / ELECTRODE_SCALE,
+        charge: 0,
+        electrodeMode: document.getElementById('electrode-mode').value,
+        lambda:  +document.getElementById('electrode-lambda').value,
+        coupling: +document.getElementById('electrode-coupling').value,
+    });
+    electrode.relax();
+    electrode.setCharge(+document.getElementById('electrode-charge').value);
+    sim = electrode.sim;
+    electrodeSprites = makeElectrodeSprites();
+}
+
+function electrodeSprite(fill, rPx, { glyph = null, alpha = 1, lw = 1.8 } = {}) {
+    const c = document.createElement('canvas'), size = Math.ceil((2 * rPx + 4) * dpr);
+    c.width = c.height = size;
+    const g = c.getContext('2d'), cx = size / dpr / 2;
+    g.scale(dpr, dpr);
+    g.globalAlpha = alpha;
+    g.beginPath(); g.arc(cx, cx, rPx, 0, Math.PI * 2); g.fillStyle = fill; g.fill();
+    g.globalAlpha = 1;
+    g.lineWidth = lw; g.strokeStyle = '#111'; g.stroke();
+    if (glyph) {
+        g.strokeStyle = '#111'; g.lineWidth = 2; g.lineCap = 'round';
+        const a = rPx * 0.45;
+        g.beginPath(); g.moveTo(cx - a, cx); g.lineTo(cx + a, cx);
+        if (glyph === '+') { g.moveTo(cx, cx - a); g.lineTo(cx, cx + a); }
+        g.stroke();
+    }
+    return { c, half: size / dpr / 2 };
+}
+
+function makeElectrodeSprites() {
+    const r = sp => ELECTRODE_FF[sp].sigma / 2 * ELECTRODE_SCALE;
+    return {
+        Na:  electrodeSprite(ELECTRODE_COLORS.Na, r('Na'), { glyph: '+' }),
+        Cl:  electrodeSprite(ELECTRODE_COLORS.Cl, r('Cl'), { glyph: '−' }),
+        W:   electrodeSprite(ELECTRODE_COLORS.W,  r('W'),  { alpha: 0.6, lw: 1.2 }),
+        Au:  electrodeSprite(ELECTRODE_COLORS.Au, r('Au'), { lw: 1.5 }),
+        AuP: electrodeSprite(ELECTRODE_COLORS.Au, r('Au'), { lw: 1.5, glyph: '+' }),
+        AuM: electrodeSprite(ELECTRODE_COLORS.Au, r('Au'), { lw: 1.5, glyph: '−' }),
+    };
+}
+
+function drawElectrode() {
+    const ctx = canvas.getContext('2d'), s = electrode.store;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = '#1E2A44'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+    const blit = (spr, x, y) => ctx.drawImage(spr.c, (x * ELECTRODE_SCALE - spr.half) * dpr, (y * ELECTRODE_SCALE - spr.half) * dpr);
+    const drawSpecies = sp => {
+        for (let i = 0; i < s.count; i++) {
+            if (s.species[i] !== sp) continue;
+            let spr = electrodeSprites[sp];
+            if (sp === 'Au' && Math.abs(s.charge[i]) > 0.04) spr = s.charge[i] > 0 ? electrodeSprites.AuP : electrodeSprites.AuM;
+            blit(spr, s.x[i], s.y[i]);
+            const rr = s.radius[i];
+            if (s.y[i] < rr) blit(spr, s.x[i], s.y[i] + sim.height);
+            if (s.y[i] > sim.height - rr) blit(spr, s.x[i], s.y[i] - sim.height);
+        }
+    };
+    drawSpecies('W'); drawSpecies('Na'); drawSpecies('Cl'); drawSpecies('Au');
 }
 
 // ── Incremental species helpers ───────────────────────────────────────
@@ -882,8 +985,32 @@ function setCheck(id, val) {
     const el = document.getElementById(id); if (el) el.checked = val;
 }
 
+function setElectrodeUI(active) {
+    document.getElementById('tab-bar').style.display = active ? 'none' : '';
+    document.getElementById('electrode-panel').classList.toggle('active', active);
+    document.getElementById('stats-overlay').style.display = active ? 'none' : '';
+    for (const name of ['particles', 'physics', 'world']) {
+        document.getElementById('tab-' + name).classList.remove('active');
+    }
+    if (!active) {
+        const tab = document.querySelector('.tab-btn.active')?.dataset.tab ?? 'particles';
+        document.getElementById('tab-' + tab).classList.add('active');
+    }
+}
+
 function loadPreset(name) {
+    if (name === 'electrode') {
+        clearTimeout(_saveTimer);
+        setElectrodeUI(true);
+        buildElectrodeScene();
+        clock.reset();
+        return;
+    }
+
     const p = PRESETS[name]; if (!p) return;
+    electrode = null;
+    setElectrodeUI(false);
+    clock.reset();
 
     speciesList = p.species.map((s, i) => ({ ...s, palette: PALETTE[i % PALETTE.length] }));
     activeSpeciesIdx = 0;
@@ -1013,6 +1140,20 @@ wireCheck('fl-on',    v => flock.enabled                 = v);
 wireCheck('links-on', v => renderer.linksEnabled         = v);
 wireCheck('mouse-on', v => { mouse.enabled = v; renderer.mouseLinksEnabled = v; });
 
+wire('electrode-charge', v => electrode?.setCharge(v));
+document.getElementById('electrode-mode').addEventListener('change', e => electrode?.setElectrodeMode(e.target.value));
+function wireElectrodeRebuild(id) {
+    const slider = document.getElementById(id), numIn = document.getElementById('v-' + id);
+    slider.addEventListener('input', () => { numIn.value = slider.value; });
+    slider.addEventListener('change', () => { buildElectrodeScene(); clock.reset(); });
+    numIn.addEventListener('change', () => {
+        slider.value = numIn.value;
+        buildElectrodeScene(); clock.reset();
+    });
+}
+wireElectrodeRebuild('electrode-lambda');
+wireElectrodeRebuild('electrode-coupling');
+
 document.getElementById('boundary').addEventListener('change', e => {
     const map = { periodic: new PeriodicBoundary(), reflective: new ReflectiveBoundary(), absorbing: new AbsorbingBoundary() };
     sim.boundary = map[e.target.value]; saveState();
@@ -1124,6 +1265,7 @@ canvas.addEventListener('wheel', e => {
 // ── Resize ────────────────────────────────────────────────────────────
 window.addEventListener('resize', () => {
     canvas.width = window.innerWidth * dpr; canvas.height = window.innerHeight * dpr;
+    if (electrode) { buildElectrodeScene(); clock.reset(); return; }
     scale = window.innerWidth / boxW;
     renderer.scale = scale; renderer.viewX = 0; renderer.viewY = 0;
     syncSlider('scale', +scale.toFixed(2));
@@ -1138,10 +1280,18 @@ renderSpeciesTabs();
 renderSpeciesPanel();
 restoreDom();
 syncSlider('scale', +scale.toFixed(2));
+const requestedPreset = new URLSearchParams(location.search).get('preset');
+if (requestedPreset) loadPreset(requestedPreset);
 
 // ── Loop ──────────────────────────────────────────────────────────────
 function loop(now) {
     stats.frame(now);
+    if (electrode) {
+        for (let s = 0; s < ELECTRODE_STEPS_PER_FRAME; s++) sim.step();
+        drawElectrode();
+        requestAnimationFrame(loop);
+        return;
+    }
     const steps = clock.tick(now);
     for (let s = 0; s < steps; s++) sim.step();
     _stepsSinceLog += steps;
