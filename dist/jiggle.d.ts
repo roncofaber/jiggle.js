@@ -176,6 +176,24 @@ export class LJForce {
     potentialEnergy(store: ParticleStore, sim: Simulation): number;
 }
 
+export interface ScreenedCoulomb2DForceOptions {
+    coupling: number;
+    lambda: number;
+    rcMult?: number;
+    rMin?: number;
+    tableSize?: number;
+}
+
+export class ScreenedCoulomb2DForce {
+    rc: number;
+    probe: { x: number; y: number; q: number; sigma: number } | null;
+    constructor(options: ScreenedCoulomb2DForceOptions);
+    fOverR(r2: number): number;
+    energy(r: number): number;
+    apply(store: ParticleStore, sim: Simulation, context?: object): void;
+    potentialEnergy(store: ParticleStore, sim: Simulation): number;
+}
+
 export interface MorseForceOptions {
     species?: Record<string, MorseParams>;
     cutoffMult?: number;
