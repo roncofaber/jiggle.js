@@ -16,7 +16,7 @@ export const ELECTRODE_FF = {
 export function createElectrodeSlab({
     width, height,
     dt = 0.75,
-    temperature = 300, gamma = 0.01,
+    temperature = 300, gamma = 0.001,
     waterDensity = 0.060,
     pairsPerWater = 1 / 22,
     coupling = 2.0, lambda = 6.0,

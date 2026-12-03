@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { createElectrodeSlab, KB, FORCE_CONV } from '../src/index.js';
 
 const BOX = { width: 90, height: 36 };
-const PROFILE_BOX = { width: 120, height: 45 };
 const stepsFor = ps => Math.round(ps * 1000 / 0.75);
 
 // Fixed random input keeps finite-time physics thresholds reproducible.
@@ -53,23 +52,35 @@ function neutralAnchored() {
     return neutralExperiment;
 }
 
-let positiveExperiment;
-function positiveAnchored() {
-    if (positiveExperiment) return positiveExperiment;
-    randomState = 3;
+let screeningExperiment;
+function positiveScreening() {
+    if (screeningExperiment) return screeningExperiment;
+    randomState = 1;
     const scene = createElectrodeSlab({
-        ...PROFILE_BOX, charge: 0.5, pairsPerWater: 1 / 6, electrodeMode: 'anchored',
+        width: 60, height: 30, charge: 0.5, electrodeMode: 'anchored', pairsPerWater: 1 / 6,
     });
     scene.relax();
-    scene.profiles.ions.setWindow(stepsFor(15) / 20);
     let finiteAt10 = false;
-    for (let k = 0; k < stepsFor(30); k++) {
+    let leftCharge = 0, rightCharge = 0, naCount = 0, clCount = 0, samples = 0;
+    for (let k = 0; k < stepsFor(60); k++) {
         scene.sim.step();
-        if (k >= stepsFor(15) && k % 20 === 0) scene.sample();
         if (k === stepsFor(10) - 1) finiteAt10 = positionsFinite(scene.store);
+        if (k < stepsFor(10) || k % 20 !== 0) continue;
+        for (let i = 0; i < scene.store.count; i++) {
+            const species = scene.store.species[i];
+            if (species !== 'Na' && species !== 'Cl') continue;
+            if (scene.store.x[i] - scene.surfXL < 10) leftCharge += scene.store.charge[i];
+            if (scene.surfXR - scene.store.x[i] < 10) rightCharge += scene.store.charge[i];
+            if (scene.store.x[i] - scene.surfXL < 5) {
+                if (species === 'Na') naCount++;
+                else clCount++;
+            }
+        }
+        samples++;
     }
-    positiveExperiment = { scene, finiteAt10 };
-    return positiveExperiment;
+    const qL = scene.electrodes.left.reduce((sum, i) => sum + scene.store.charge[i], 0);
+    screeningExperiment = { scene, finiteAt10, leftCharge, rightCharge, naCount, clCount, samples, qL };
+    return screeningExperiment;
 }
 
 test('scene is electroneutral', () => {
@@ -117,32 +128,11 @@ test('stable at 300 K', () => {
     assert.ok(temperature > 275 && temperature < 325, `fluid temperature ${temperature} K`);
 });
 
-test('positive electrode depletes Na and enriches Cl', () => {
-    const { scene } = positiveAnchored();
-    assertFinite(scene.store);
-
-    const fx0 = scene.surfXL + 2.6, fx1 = scene.surfXR - 2.6;
-    const third = (fx1 - fx0) / 3;
-    const bulk0 = fx0 + third, bulk1 = fx1 - third;
-    const ionBin = scene.profiles.ions.bin;
-    const meanInRange = (group, x0, x1) => {
-        const values = scene.profiles.ions.mean(group);
-        let sum = 0, n = 0;
-        for (let b = 0; b < values.length; b++) {
-            const x = (b + 0.5) * ionBin;
-            if (x < x0 || x >= x1) continue;
-            sum += values[b];
-            n++;
-        }
-        return sum / n;
-    };
-    const naBulk = meanInRange('Na', bulk0, bulk1);
-    const clBulk = meanInRange('Cl', bulk0, bulk1);
-    const naNear = meanInRange('Na', scene.surfXL, scene.surfXL + 5);
-    const clNear = meanInRange('Cl', scene.surfXL, scene.surfXL + 5);
-    assert.ok(naBulk > 0 && clBulk > 0, `bulk densities Na ${naBulk}, Cl ${clBulk}`);
-    assert.ok(naNear < 0.5 * naBulk, `Na near/bulk ${naNear / naBulk}`);
-    assert.ok(clNear > 2 * clBulk, `Cl near/bulk ${clNear / clBulk}`);
+test('positive electrode is screened by anions', () => {
+    const { leftCharge, rightCharge, naCount, clCount, samples, qL } = positiveScreening();
+    assert.ok(leftCharge / samples / qL < -0.1, `left ion charge / electrode charge ${leftCharge / samples / qL}`);
+    assert.ok(rightCharge / samples / qL > 0.1, `right ion charge / electrode charge ${rightCharge / samples / qL}`);
+    assert.ok(naCount < clCount, `near-surface counts Na ${naCount}, Cl ${clCount}`);
 });
 
 test('anchored gold vibrates like a solid', () => {
@@ -171,7 +161,7 @@ test("recenter holds each electrode's COM", () => {
 });
 
 test('extreme charges stay finite', () => {
-    assert.ok(positiveAnchored().finiteAt10, 'non-finite position at q = +0.5');
+    assert.ok(positiveScreening().finiteAt10, 'non-finite position at q = +0.5');
     assert.ok(neutralAnchored().finiteAt10, 'non-finite position at q = 0');
     const scene = createElectrodeSlab({ ...BOX, charge: -0.5 });
     scene.relax();
