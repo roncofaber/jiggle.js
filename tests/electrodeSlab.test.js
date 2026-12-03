@@ -56,12 +56,16 @@ function neutralAnchored() {
 let positiveExperiment;
 function positiveAnchored() {
     if (positiveExperiment) return positiveExperiment;
-    const scene = createElectrodeSlab({ ...PROFILE_BOX, charge: 0.5, electrodeMode: 'anchored' });
+    randomState = 3;
+    const scene = createElectrodeSlab({
+        ...PROFILE_BOX, charge: 0.5, pairsPerWater: 1 / 6, electrodeMode: 'anchored',
+    });
     scene.relax();
+    scene.profiles.ions.setWindow(stepsFor(15) / 20);
     let finiteAt10 = false;
     for (let k = 0; k < stepsFor(30); k++) {
         scene.sim.step();
-        if (k % 20 === 0) scene.sample();
+        if (k >= stepsFor(15) && k % 20 === 0) scene.sample();
         if (k === stepsFor(10) - 1) finiteAt10 = positionsFinite(scene.store);
     }
     positiveExperiment = { scene, finiteAt10 };
@@ -78,6 +82,26 @@ test('scene is electroneutral', () => {
     charge = 0;
     for (let i = 0; i < scene.store.count; i++) charge += scene.store.charge[i];
     assert.ok(Math.abs(charge) < 1e-4, `net charge ${charge}`);
+});
+
+test('zero ion concentration adds no ions', () => {
+    const scene = createElectrodeSlab({ ...BOX, pairsPerWater: 0 });
+    let waters = 0;
+    for (let i = 0; i < scene.store.count; i++) {
+        assert.ok(scene.store.species[i] !== 'Na' && scene.store.species[i] !== 'Cl');
+        if (scene.store.species[i] === 'W') waters++;
+    }
+    assert.ok(waters > 0);
+});
+
+test('relax restores parameters after a failed step', () => {
+    const scene = createElectrodeSlab({ ...BOX, dt: 0.9, gamma: 0.03 });
+    scene.thermostat.apply = () => { throw new Error('stop'); };
+    assert.throws(() => scene.relax(1), /stop/);
+    assert.deepEqual(
+        [scene.sim.dt, scene.thermostat.gamma, scene.sim.maxSpeed],
+        [0.9, 0.03, 0.25],
+    );
 });
 
 test('stable at 300 K', () => {
@@ -114,16 +138,11 @@ test('positive electrode depletes Na and enriches Cl', () => {
     };
     const naBulk = meanInRange('Na', bulk0, bulk1);
     const clBulk = meanInRange('Cl', bulk0, bulk1);
-    const naNear = meanInRange('Na', scene.surfXL, scene.surfXL + 8);
-    const cl = scene.profiles.ions.mean('Cl');
-    let clPeak = 0;
-    for (let b = 0; b < cl.length; b++) {
-        const x = (b + 0.5) * ionBin;
-        if (x >= scene.surfXL && x < scene.surfXL + 8) clPeak = Math.max(clPeak, cl[b]);
-    }
+    const naNear = meanInRange('Na', scene.surfXL, scene.surfXL + 5);
+    const clNear = meanInRange('Cl', scene.surfXL, scene.surfXL + 5);
     assert.ok(naBulk > 0 && clBulk > 0, `bulk densities Na ${naBulk}, Cl ${clBulk}`);
     assert.ok(naNear < 0.5 * naBulk, `Na near/bulk ${naNear / naBulk}`);
-    assert.ok(clPeak > 2 * clBulk, `Cl peak/bulk ${clPeak / clBulk}`);
+    assert.ok(clNear > 2 * clBulk, `Cl near/bulk ${clNear / clBulk}`);
 });
 
 test('anchored gold vibrates like a solid', () => {

@@ -55,7 +55,7 @@ export function createElectrodeSlab({
 
     const fx0 = surfXL + 2.6, fx1 = surfXR - 2.6;
     const area = (fx1 - fx0) * height;
-    const nW = Math.round(area * waterDensity), nPair = Math.max(1, Math.round(nW * pairsPerWater));
+    const nW = Math.round(area * waterDensity), nPair = Math.round(nW * pairsPerWater);
     const kinds = [];
     for (let i = 0; i < nPair; i++) kinds.push('Na', 'Cl');
     for (let i = 0; i < nW; i++) kinds.push('W');
@@ -140,10 +140,13 @@ export function createElectrodeSlab({
             sim.dt = 0.5;
             thermostat.gamma = 0.2;
             sim.maxSpeed = 0.05;
-            for (let k = 0; k < steps; k++) advance();
-            sim.dt = dt0;
-            thermostat.gamma = gamma0;
-            sim.maxSpeed = maxSpeed0;
+            try {
+                for (let k = 0; k < steps; k++) advance();
+            } finally {
+                sim.dt = dt0;
+                thermostat.gamma = gamma0;
+                sim.maxSpeed = maxSpeed0;
+            }
         },
         sample() {
             profiles.ions.sample(store);
