@@ -20,7 +20,11 @@ export class ScreenedCoulomb2DForce {
         }
 
         // U_sf(r) = U(r) - U(rc) + (r - rc) F(rc).
-        this.energy = r => r >= this.rc ? 0 : coupling * besselK0(r / lambda) - Uc + (r - this.rc) * Fc;
+        const shiftedEnergy = r => coupling * besselK0(r / lambda) - Uc + (r - this.rc) * Fc;
+        const A = this.table[0];
+        this.energy = r => r >= this.rc ? 0
+            : r < rMin ? shiftedEnergy(rMin) + A * (rMin * rMin - r * r) / 2
+            : shiftedEnergy(r);
         this.sites  = [];
         this.probe  = null;
     }

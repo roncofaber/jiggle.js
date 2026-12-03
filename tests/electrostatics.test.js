@@ -45,6 +45,24 @@ test('shifted force vanishes at rc', () => {
     assert.equal(force.fOverR(force.rc * force.rc), 0);
 });
 
+test('energy derivative matches the applied force across rMin and near the cutoff', () => {
+    const force = new ScreenedCoulomb2DForce({ coupling: 2, lambda: 6 });
+    const h = 1e-5;
+    for (const r of [0.75, 3, 0.9 * force.rc]) {
+        const sim = new Simulation({ count: 0, width: 100, height: 100 });
+        sim.store.add({ x: 40, y: 50, charge: 1 });
+        sim.store.add({ x: 40 + r, y: 50, charge: 1 });
+        force.apply(sim.store, sim);
+
+        const derivative = -(force.energy(r + h) - force.energy(r - h)) / (2 * h);
+        const applied = sim.store.fx[1];
+        assert.ok(
+            Math.abs(derivative - applied) <= 0.01 * Math.abs(applied),
+            `r = ${r}: -dU/dr = ${derivative}, applied force = ${applied}`,
+        );
+    }
+});
+
 test('pair forces are equal and opposite', () => {
     const sim = new Simulation({ count: 0, width: 100, height: 100 });
     sim.store.add({ x: 30, y: 30, charge: 1 });
