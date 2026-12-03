@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0]
+
+### Added
+- `createWaterSlab`: gold electrodes with rigid two-dimensional TIP3P water and NaCl, damped shifted force Coulomb, constant-potential electrodes, and a probe. `scene.step()` advances one `dt` (default 3 fs); `scene.water` lists each molecule's O and H store indices.
+- `DSFKernel` (damped shifted force 1/r Coulomb, usable as the `ConstantPotential` kernel) and `PackedPairForce` (cell-sorted Verlet-list Coulomb and Lennard-Jones).
+- `ConstantPotential` accepts any kernel with `rc`, `rc2`, `probe`, `energy` and `energyR2`.
+
 ## [0.5.0]
 
 ### Breaking

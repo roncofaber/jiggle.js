@@ -348,6 +348,42 @@ The scene exposes `sim`, `store`, `coulomb`, `cpm` (the `ConstantPotential` forc
 | `W` | `0.102` | `3.188` | `18.015` | `0` |
 | `Au` | `5.29` | `2.951` | `196.97` | `0` |
 
+## Water slab scene
+
+`createWaterSlab` builds the same two gold electrodes with explicit rigid two-dimensional water (TIP3P geometry, O-H 0.9572 Å and H-O-H 104.52°, charges and masses from TIP3P, Lennard-Jones on O only) and NaCl (Joung-Cheatham from `ELECTRODE_FF`). Water and ion charges are scaled by `waterScale = ionScale = 0.7`, which keeps two-dimensional water liquid and uniform at `waterDensity = 0.08` Å^-2. Waters are rigid bodies (centre of mass and one angle) with Langevin translation and rotation; after every step the O and H sites in `store` are current (H positions are wrapped in y like every site, so take H minus O with the minimum image).
+
+Coulomb is the damped shifted force of Fennell and Gezelter (`DSFKernel`, `alpha = 2 / coulombCutoff`, 332.0637 kcal Å/(mol e²), intramolecular pairs excluded); Lennard-Jones is shifted in force/r so it is the exact derivative of its energy. `PackedPairForce` evaluates both from cell-sorted Verlet lists (skin 2 Å, rebuilt when a site has moved half the skin), with the Coulomb pairs beyond `nearRadius + skin` evaluated every `farEvery`-th step and the thermostat applied every `thermostatEvery`-th step. The scene needs `height >= 3 * (max(coulombCutoff, ljCutoff) + skin)`.
+
+Constant potential uses `ConstantPotential` with the DSF kernel: the matrix is `A_ij = DSFKernel.energy(r_ij)` over the charged gold sites, including gold-gold pairs, and the right-hand side includes every charged non-electrode site (water O and H, ions) and the probe, so the forces at the solved charges are exact derivatives of the constant-potential energy. The diagonal is the kernel at `selfRadius = 1` Å (about 210 kcal/(mol e²)); it is a capacitance parameter, not the DSF self energy, which is negative and would make `A` indefinite. Charges are re-solved every `cpmEvery` steps and, on that step, the far Coulomb pairs are re-evaluated.
+
+```js
+const scene = createWaterSlab({ width: 205, height: 86, potential: 9.2 });
+scene.relax();
+scene.step();
+scene.sample();
+scene.setProbe({ x: 100, y: 40, q: 2, sigma: 8 });
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `width`, `height` | required | Box size in Å |
+| `dt` | `3.0` | Timestep in fs (equipartition holds; 4 fs heats the gold) |
+| `temperature` | `300` | Thermostat temperature in K |
+| `gamma` | `0.005` | Langevin friction of the water (translation and rotation) in fs^-1 |
+| `ionGamma` | `0.01` | Langevin friction of ions and mobile gold in fs^-1 |
+| `maxSpeed` | `0.05` | Speed cap in Å/fs (a safeguard; `stats.speedCaps` counts hits) |
+| `waterDensity` | `0.08` | Water molecules per Å^2 of fluid |
+| `pairsPerWater` | `1 / 22` | NaCl ion pairs per water |
+| `waterScale`, `ionScale` | `0.7` | Charge scale of water and ions |
+| `ionMassScale` | `1` | Multiplier on the ion masses |
+| `coulombCutoff`, `ljCutoff` | `6` | Cutoffs in Å |
+| `skin`, `nearRadius`, `farEvery`, `thermostatEvery` | `2`, `3.5`, `2`, `4` | List skin in Å, near Coulomb radius in Å, far-pair and thermostat intervals in steps |
+| `auLayers`, `latticeA`, `electrodeMode`, `charge` | as `createElectrodeSlab` | Gold geometry, anchoring (`'anchored'`, `'frozen'`, `'recenter'`) and uniform surface charge |
+| `chargeMode`, `potential`, `cpmEvery`, `cpmSites` | `'potential'`, `0`, `4`, `'surface'` | As `createElectrodeSlab` |
+| `ionBin`, `waterBin`, `window` | `1.0`, `0.5`, `900` | Profile bins and window |
+
+The scene exposes `sim`, `store`, `coulomb` (the `DSFKernel`, which also holds the probe), `pairs`, `cpm`, `thermostat`, `profiles` (`water` counts O in group `'W'`, `ions` has `'Na'` and `'Cl'`), `water` (`o`, `h` with `h[2m]` and `h[2m + 1]` the H of molecule `m`, and the centre of mass, angle and velocities of each body), `stats`, `electrodes`, `surfXL`, `surfXR` and `timeFs`. Water sites have `fixed = 1` in `store` because they are integrated as bodies. `step()` advances one `dt` (also available as `sim.step()`); `setProbe({ x, y, q, sigma })` applies the DSF Coulomb force to every charged site and a soft repulsion to everything except gold, or clears it with `null`; `setCharge`, `setPotential`, `setCpmSites`, `setElectrodeMode`, `relax(steps = 3000)` and `sample()` behave as in `createElectrodeSlab`; `kinetic()`, `temperatures()` and `potentialEnergy()` report diagnostics. `ConstantPotential` accepts any kernel with `rc`, `rc2`, `probe`, `energy(r)` and `energyR2(r2)`.
+
 ## Units
 
 LAMMPS "real": distance Å, time fs, energy kcal/mol, mass amu, force

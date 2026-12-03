@@ -193,6 +193,141 @@ export interface ElectrodeSlabScene {
 
 export function createElectrodeSlab(options: ElectrodeSlabOptions): ElectrodeSlabScene;
 
+export interface WaterSlabOptions {
+    width: number;
+    height: number;
+    dt?: number;
+    temperature?: number;
+    gamma?: number;
+    ionGamma?: number;
+    maxSpeed?: number;
+    waterDensity?: number;
+    pairsPerWater?: number;
+    waterScale?: number;
+    ionScale?: number;
+    ionMassScale?: number;
+    coulombCutoff?: number;
+    ljCutoff?: number;
+    skin?: number;
+    nearRadius?: number;
+    farEvery?: number;
+    thermostatEvery?: number;
+    auLayers?: number;
+    latticeA?: number;
+    electrodeMode?: ElectrodeMode;
+    charge?: number;
+    chargeMode?: 'uniform' | 'potential';
+    potential?: number;
+    cpmEvery?: number;
+    cpmSites?: 'surface' | 'all';
+    ionBin?: number;
+    waterBin?: number;
+    window?: number;
+}
+
+export const TIP3P: {
+    rOH: number;
+    angle: number;
+    qO: number;
+    qH: number;
+    mO: number;
+    mH: number;
+    O: { epsilon: number; sigma: number };
+};
+
+export interface WaterBodies {
+    count: number;
+    mass: number;
+    inertia: number;
+    /** Store index of each molecule's O. */
+    o: Int32Array;
+    /** Store indices of the two H of molecule m: h[2m] and h[2m + 1]. */
+    h: Int32Array;
+    /** Centre of mass, angle, velocity and angular velocity per molecule. */
+    x: Float64Array;
+    y: Float64Array;
+    theta: Float64Array;
+    vx: Float64Array;
+    vy: Float64Array;
+    omega: Float64Array;
+}
+
+export interface WaterSlabScene {
+    sim: Simulation;
+    store: ParticleStore;
+    coulomb: DSFKernel;
+    pairs: PackedPairForce;
+    cpm: ConstantPotential | null;
+    thermostat: ThermalForce;
+    profiles: { ions: RollingProfile; water: RollingProfile };
+    stats: { bodyResets: number; speedCaps: number; omegaCaps: number };
+    water: WaterBodies;
+    surfXL: number;
+    surfXR: number;
+    electrodes: { left: number[]; right: number[] };
+    nAu: number;
+    nIon: number;
+    nWater: number;
+    step(): void;
+    setCharge(q: number): void;
+    setPotential(dV: number): void;
+    setCpmSites(mode: 'surface' | 'all'): void;
+    setElectrodeMode(mode: ElectrodeMode): void;
+    setProbe(p: { x: number; y: number; q: number; sigma: number } | null): void;
+    relax(steps?: number): void;
+    sample(): void;
+    kinetic(): { gold: number; ions: number; trans: number; rot: number; nGold: number; total: number };
+    temperatures(): { waterTrans: number; waterRot: number; ions: number; gold: number };
+    potentialEnergy(): number;
+    readonly timeFs: number;
+}
+
+export function createWaterSlab(options: WaterSlabOptions): WaterSlabScene;
+
+export interface DSFKernelOptions {
+    cutoff?: number;
+    alpha?: number;
+    coupling?: number;
+    tableSize?: number;
+    rMin?: number;
+}
+
+export class DSFKernel implements ConstantPotentialKernel {
+    constructor(options?: DSFKernelOptions);
+    rc: number;
+    rc2: number;
+    alpha: number;
+    probe: { x: number; y: number; q: number; sigma: number } | null;
+    probeSkip: Uint8Array | null;
+    energy(r: number): number;
+    energyR2(r2: number): number;
+    fOverR(r2: number): number;
+    applyProbe(store: ParticleStore, sim: Simulation): void;
+}
+
+export interface PackedPairForceOptions {
+    kernel: DSFKernel;
+    ljCutoff: number;
+    skin?: number;
+    nearRadius?: number;
+    farEvery?: number;
+    ljType: Int32Array;
+    ljTypes: { epsilon: number; sigma: number }[];
+    molId: Int32Array;
+    alwaysCharged: Uint8Array;
+    anchored: Uint8Array;
+}
+
+export class PackedPairForce {
+    constructor(options: PackedPairForceOptions);
+    rebuilds: number;
+    buildMs: number;
+    invalidate(): void;
+    invalidateFar(): void;
+    apply(store: ParticleStore, sim: Simulation): void;
+    potentialEnergy(store: ParticleStore, sim: Simulation): { coulomb: number; lj: number };
+}
+
 export class Particle {
     constructor(descriptor: ParticleDescriptor & { mass?: number });
     x: number;
@@ -298,8 +433,17 @@ export class ScreenedCoulomb2DForce {
     potentialEnergy(store: ParticleStore, sim: Simulation): number;
 }
 
+/** What ConstantPotential needs from a pair kernel (ScreenedCoulomb2DForce and DSFKernel both fit). */
+export interface ConstantPotentialKernel {
+    rc: number;
+    rc2: number;
+    probe: { x: number; y: number; q: number } | null;
+    energy(r: number): number;
+    energyR2(r2: number): number;
+}
+
 export interface ConstantPotentialOptions {
-    coulomb: ScreenedCoulomb2DForce;
+    coulomb: ConstantPotentialKernel;
     left: number[];
     right: number[];
     potential?: number;
