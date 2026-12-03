@@ -19,6 +19,7 @@ export { BoundaryForce }      from './forces/BoundaryForce.js';
 export { FlockForce }         from './forces/FlockForce.js';
 export { CanvasRenderer }     from './renderers/CanvasRenderer.js';
 export { PeriodicBoundary }   from './boundaries/PeriodicBoundary.js';
+export { SlabBoundary }       from './boundaries/SlabBoundary.js';
 export { ReflectiveBoundary } from './boundaries/ReflectiveBoundary.js';
 export { AbsorbingBoundary }  from './boundaries/AbsorbingBoundary.js';
 export { CellGrid }           from './utils/CellGrid.js';

@@ -46,7 +46,7 @@ export interface SimulationOptions {
     count?: number;
     width?: number;
     height?: number;
-    boundary?: PeriodicBoundary | ReflectiveBoundary | AbsorbingBoundary;
+    boundary?: PeriodicBoundary | SlabBoundary | ReflectiveBoundary | AbsorbingBoundary;
     maxSpeed?: number;
     dt?: number;
 }
@@ -69,7 +69,7 @@ export class Simulation {
     zeroCOMVelocity: boolean;
     store: ParticleStore;
     forces: object[];
-    boundary: PeriodicBoundary | ReflectiveBoundary | AbsorbingBoundary;
+    boundary: PeriodicBoundary | SlabBoundary | ReflectiveBoundary | AbsorbingBoundary;
 
     constructor(options?: SimulationOptions);
     static fromMixture(groups: MixtureGroup[], options?: SimulationOptions): Simulation;
@@ -284,6 +284,12 @@ export class FlockForce {
 }
 
 export class PeriodicBoundary {
+    isPeriodic: boolean;
+    applyPosition(store: ParticleStore, index: number, sim: Simulation): void;
+    minImage(dx: number, dy: number, sim: Simulation): Float64Array;
+}
+
+export class SlabBoundary {
     isPeriodic: boolean;
     applyPosition(store: ParticleStore, index: number, sim: Simulation): void;
     minImage(dx: number, dy: number, sim: Simulation): Float64Array;

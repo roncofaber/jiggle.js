@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     Simulation, ParticleStore, CellGrid, LJForce, ThermalForce,
-    PeriodicBoundary, MouseForce, KB, FORCE_CONV,
+    PeriodicBoundary, SlabBoundary, MouseForce, KB, FORCE_CONV,
 } from '../src/index.js';
 
 test('ParticleStore: growth, swap-remove, force reset', () => {
@@ -49,6 +49,28 @@ test('PeriodicBoundary: position wrap and minimum image', () => {
     const mi = sim.boundary.minImage(80, -90, sim);
     assert.equal(mi[0], -20);
     assert.equal(mi[1], 10);
+});
+
+test('SlabBoundary: wraps y, reflects x, minimum image only along y', () => {
+    const sim = new Simulation({ count: 1, width: 100, height: 50, boundary: new SlabBoundary() });
+    const s = sim.store;
+    s.x[0] = -4; s.y[0] = 55; s.vx[0] = -1;
+    sim.boundary.applyPosition(s, 0, sim);
+    assert.equal(s.x[0], 4); assert.equal(s.y[0], 5); assert.equal(s.vx[0], 1);
+    const mi = sim.boundary.minImage(90, -45, sim);
+    assert.equal(mi[0], 90); assert.equal(mi[1], 5);
+});
+
+test('SlabBoundary: LJForce pairs across y but not across x', () => {
+    const lj = () => new LJForce({ species: { A: { epsilon: 1, sigma: 3 } } });
+    const a = new Simulation({ count: 0, width: 100, height: 50, boundary: new SlabBoundary() });
+    a.store.add({ x: 50, y: 0.5, species: 'A' }); a.store.add({ x: 50, y: 49.5, species: 'A' });
+    a.addForce(lj()); a.step();
+    assert.notEqual(a.store.fy[0], 0);
+    const b = new Simulation({ count: 0, width: 100, height: 50, boundary: new SlabBoundary() });
+    b.store.add({ x: 0.5, y: 25, species: 'A' }); b.store.add({ x: 99.5, y: 25, species: 'A' });
+    b.addForce(lj()); b.step();
+    assert.equal(b.store.fx[0], 0);
 });
 
 test('CellGrid: visits every pair within cutoff exactly once (non-periodic)', () => {
