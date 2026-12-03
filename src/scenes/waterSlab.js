@@ -111,10 +111,10 @@ const positiveInt = (name, v) => {
 
 export function createWaterSlab({
     width, height,
-    dt = 2.4, temperature = 300, gamma = 0.005, ionGamma = 0.01, maxSpeed = 0.05,
+    dt = 2.0, temperature = 300, gamma = 0.005, ionGamma = 0.01, maxSpeed = 0.05,
     waterDensity = 0.08, pairsPerWater = 1 / 22,
     waterScale = 0.6, ionScale = 0.6, ionMassScale = 1,
-    coulombCutoff = 6, ljCutoff = 6, skin = 2.0, nearRadius = 3.5, farEvery = 2, thermostatEvery = 5,
+    coulombCutoff = 6, ljCutoff = 6, skin = 2.0, nearRadius = 3.5, farEvery = 2, thermostatEvery = 6,
     auLayers = 3, latticeA = 3.28,
     electrodeMode = 'anchored', charge = 0.5,
     chargeMode = 'potential', potential = 0, cpmEvery = 4, cpmSites = 'surface',
@@ -474,7 +474,7 @@ export function createWaterSlab({
             cA6[t] = 24 * m.epsilon * s6;
             cFc[t] = cA12[t] / cursorRc2 ** 7 - cA6[t] / cursorRc2 ** 4;
         }
-        probe.q = cursorCharge * ionScale * s;
+        probe.q = cursorCharge * s;
     };
 
     const cursorForces = () => {

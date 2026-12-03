@@ -367,7 +367,7 @@ scene.setProbe({ x: 100, y: 40 }, 5);
 | Option | Default | Description |
 |--------|---------|-------------|
 | `width`, `height` | required | Box size in Å |
-| `dt` | `2.4` | Timestep in fs (12 fs is five steps; equipartition holds, 4 fs heats the gold) |
+| `dt` | `2` | Timestep in fs (12 fs is six steps; equipartition holds, 4 fs heats the gold) |
 | `temperature` | `300` | Thermostat temperature in K |
 | `gamma` | `0.005` | Langevin friction of the water (translation and rotation) in fs^-1 |
 | `ionGamma` | `0.01` | Langevin friction of ions and mobile gold in fs^-1 |
@@ -377,12 +377,12 @@ scene.setProbe({ x: 100, y: 40 }, 5);
 | `waterScale`, `ionScale` | `0.6` | Charge scale of water and ions (a stored start must have been made with the same values) |
 | `ionMassScale` | `1` | Multiplier on the ion masses |
 | `coulombCutoff`, `ljCutoff` | `6` | Cutoffs in Å |
-| `skin`, `nearRadius`, `farEvery`, `thermostatEvery` | `2`, `3.5`, `2`, `5` | List skin in Å, near Coulomb radius in Å, far-pair and thermostat intervals in steps |
+| `skin`, `nearRadius`, `farEvery`, `thermostatEvery` | `2`, `3.5`, `2`, `6` | List skin in Å, near Coulomb radius in Å, far-pair and thermostat intervals in steps |
 | `auLayers`, `latticeA`, `electrodeMode`, `charge` | as `createElectrodeSlab` | Gold geometry, anchoring (`'anchored'`, `'frozen'`, `'recenter'`) and uniform surface charge |
 | `chargeMode`, `potential`, `cpmEvery`, `cpmSites` | `'potential'`, `0`, `4`, `'surface'` | As `createElectrodeSlab` |
 | `selfRadius` | `1.0` | Å; the constant-potential diagonal is the DSF kernel at this distance (about 209 kcal/(mol e²) at 1 Å). It sets the capacitance: a larger radius lowers the diagonal and raises the charge per volt, a smaller one the reverse |
 | `cursorSigma`, `cursorEpsilon` | `4.0`, `3.0` | Lennard-Jones size in Å and well depth in kcal/mol of the cursor, mixed with every species by Lorentz-Berthelot (gold included); `cursorSigma` also sets how big the cursor is drawn. The repulsive core `sigma_ij 2^(1/6)` must stay inside `cursorCutoff`, which must not exceed `height / 2` |
-| `cursorCharge`, `cursorCutoff` | `1`, `8` | Cursor charge in units of the ion charge (it is multiplied by `ionScale`), and the cutoff in Å of all its Coulomb (damped shifted force, `alpha = 2 / cursorCutoff`) and Lennard-Jones (shifted force) pairs; the same for every species |
+| `cursorCharge`, `cursorCutoff` | `1`, `8` | Cursor charge in e (not scaled by `ionScale`), and the cutoff in Å of all its Coulomb (damped shifted force, `alpha = 2 / cursorCutoff`) and Lennard-Jones (shifted force) pairs; the same for every species |
 | `cursorGrowSteps` | `40` | Steps over which the cursor's sigma and charge grow from zero after `setProbe` activates it (epsilon stays full, so with Lorentz mixing each pair starts at half its partner's sigma), so that it does not blast the molecules it appears on; `0` switches it on at full size |
 | `ionBin`, `waterBin`, `window` | `1.0`, `0.5`, `900` | Profile bins and window |
 | `start`, `healSteps` | `null`, `500` if cropped, else `0` | A stored state from `exportState()` and the length of the soft heal (steps of 0.5 fs) |
