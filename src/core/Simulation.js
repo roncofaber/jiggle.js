@@ -46,7 +46,7 @@ export class Simulation {
         const sim   = new Simulation({ count: 0, width, height, ...(boundary && { boundary }), ...(dt !== undefined && { dt }), ...(maxSpeed !== undefined && { maxSpeed }) });
         const total = groups.reduce((s, g) => s + g.count, 0);
 
-        // Jittered grid — prevents LJ blowup from overlapping random starts
+        // Jittered grid - prevents LJ blowup from overlapping random starts
         const cols  = Math.ceil(Math.sqrt(total * width / height));
         const rows  = Math.ceil(total / cols);
         const cellW = width  / cols;
@@ -132,6 +132,8 @@ export class Simulation {
 
     // Remove by index (O(1) swap-with-last).
     removeParticle(index) {
+        const last = this.store.count - 1;
+        for (const c of this.constraints) c.onRemove?.(index, last, this.store);
         this.store.remove(index);
         return this;
     }
@@ -220,6 +222,7 @@ export class Simulation {
         this.height = height;
         const { x, y, count } = this.store;
         for (let i = 0; i < count; i++) { x[i] *= sx; y[i] *= sy; }
+        for (const c of this.constraints) c.onResize?.(sx, sy);
     }
 
     // ── Step (BAOAB Langevin integrator) ─────────────────────────────

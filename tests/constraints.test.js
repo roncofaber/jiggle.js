@@ -80,6 +80,52 @@ test('GroupRecenter leaves fixed members unchanged', () => {
     assert.equal(sim.store.vy[fixed], 0);
 });
 
+test('GroupRecenter drops a removed member in the last slot', () => {
+    const sim = new Simulation({ count: 0, width: 100, height: 100, dt: 1 });
+    for (const x of [2, 4, 6]) sim.store.add({ x, y: 10 });
+    const recenter = new GroupRecenter({ indices: [0, 1, 2] });
+    sim.addConstraint(recenter);
+    recenter.apply(sim.store, sim);
+    sim.store.vx[1] = 0.2;
+
+    sim.removeParticle(2);
+    const before = (sim.store.x[0] + sim.store.x[1]) / 2;
+    sim.step();
+    const after = (sim.store.x[0] + sim.store.x[1]) / 2;
+    assert.deepEqual(recenter.indices, [0, 1]);
+    assert.ok(Math.abs(after - before) < 1e-5, `COM ${before} -> ${after}`);
+});
+
+test('GroupRecenter remaps a member swapped into a removed non-member slot', () => {
+    const sim = new Simulation({ count: 0, width: 100, height: 100, dt: 1 });
+    sim.store.add({ x: 100, y: 10 });
+    sim.store.add({ x: 2, y: 10 });
+    sim.store.add({ x: 6, y: 10, vx: 0.2 });
+    const recenter = new GroupRecenter({ indices: [1, 2] });
+    sim.addConstraint(recenter);
+    recenter.apply(sim.store, sim);
+
+    sim.removeParticle(0);
+    const before = (sim.store.x[0] + sim.store.x[1]) / 2;
+    sim.step();
+    const after = (sim.store.x[0] + sim.store.x[1]) / 2;
+    assert.deepEqual(recenter.indices, [1, 0]);
+    assert.ok(Math.abs(after - before) < 1e-5, `COM ${before} -> ${after}`);
+});
+
+test('GroupRecenter scales its references on resize', () => {
+    const sim = new Simulation({ count: 1, width: 100, height: 100, dt: 1 });
+    sim.store.x[0] = 20;
+    sim.store.y[0] = 10;
+    const recenter = new GroupRecenter({ indices: [0] });
+    sim.addConstraint(recenter);
+    recenter.apply(sim.store, sim);
+
+    sim.resize(200, 100);
+    sim.step();
+    assert.ok(Math.abs(sim.store.x[0] - 40) < 1e-4, `x = ${sim.store.x[0]}`);
+});
+
 test('constraints run after the step', () => {
     const sim = new Simulation({ count: 1, width: 100, height: 100, dt: 1 });
     sim.store.x[0] = 10;

@@ -57,6 +57,28 @@ export class GroupRecenter {
         }
     }
 
+    onRemove(i, last, store) {
+        const kept = [];
+        for (let k = 0; k < this.indices.length; k++) {
+            if (this.indices[k] !== i) kept.push(k);
+        }
+        this.indices = kept.map(k => this.indices[k] === last ? i : this.indices[k]);
+        if (this.x0) {
+            this.x0 = Float64Array.from(kept, k => this.x0[k]);
+            this.y0 = Float64Array.from(kept, k => this.y0[k]);
+            this.yu = Float64Array.from(kept, k => this.yu[k]);
+        }
+    }
+
+    onResize(sx, sy) {
+        if (!this.x0) return;
+        for (let k = 0; k < this.indices.length; k++) {
+            this.x0[k] *= sx;
+            this.y0[k] *= sy;
+            this.yu[k] *= sy;
+        }
+    }
+
     offset(store, sim) {
         if (!this.x0) this._init(store);
         const [dx, dy] = this._measure(store, sim);
