@@ -226,6 +226,8 @@ export interface WaterSlabOptions {
     selfRadius?: number;
     probeCutoff?: number;
     probeCore?: number;
+    probeLiquidScale?: number;
+    probeStiffness?: number;
     start?: WaterSlabState | null;
     healSteps?: number | null;
 }
@@ -322,6 +324,8 @@ export class DSFKernel implements ConstantPotentialKernel {
     probe: { x: number; y: number; q: number; sigma: number } | null;
     probeSkip: Uint8Array | null;
     probeKernel: DSFKernel | null;
+    probeLiquidScale: number;
+    probeStiffness: number;
     energy(r: number): number;
     energyR2(r2: number): number;
     fOverR(r2: number): number;

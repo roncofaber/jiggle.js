@@ -48,6 +48,8 @@ export class DSFKernel {
         this.probe = null;
         this.probeSkip = null;
         this.probeKernel = null;
+        this.probeLiquidScale = 1;
+        this.probeStiffness = 2;
     }
 
     energy(r) {
@@ -67,7 +69,7 @@ export class DSFKernel {
         return this.table[k] + (this.table[k + 1] - this.table[k]) * (u - k);
     }
 
-    // probe = { x, y, q, sigma }: Coulomb on every charged site from probeKernel (this kernel when unset), soft repulsion on every site not in probeSkip.
+    // probe = { x, y, q, sigma }: Coulomb on every charged site from probeKernel (this kernel when unset), soft repulsion on every site not in probeSkip (probeSkip sites, the gold, also keep the full probe charge when probeLiquidScale scales the rest).
     applyProbe(store, sim) {
         const p = this.probe;
         if (!p) return;
@@ -83,12 +85,12 @@ export class DSFKernel {
             dy -= H * Math.round(dy / H);
             const d2 = dx * dx + dy * dy;
             if (charge[i] !== 0 && d2 < pc2) {
-                const f = charge[i] * p.q * pk.fOverR(d2);
+                const f = (skip && skip[i] ? 1 : this.probeLiquidScale) * charge[i] * p.q * pk.fOverR(d2);
                 fx[i] += f * dx; fy[i] += f * dy;
             }
             if (d2 < rep * rep && !(skip && skip[i])) {
                 const d = Math.sqrt(d2) || 0.1;
-                const f = 2.0 * (rep - d) / d;
+                const f = this.probeStiffness * (rep - d) / d;
                 fx[i] += f * dx; fy[i] += f * dy;
             }
         }

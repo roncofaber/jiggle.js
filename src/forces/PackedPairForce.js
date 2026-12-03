@@ -98,6 +98,7 @@ export class PackedPairForce {
         this.n = n;
         this.map = map;
         for (const name of ['lx', 'ly', 'yp', 'lx0', 'ly0', 'lq', 'lfx', 'lfy', 'lffx', 'lffy']) this._buf(name, Float64Array, n);
+        this.lfx.fill(0, 0, n); this.lfy.fill(0, 0, n);
         const lx = this.lx, ly = this.ly;
         const lc = this._buf('_lc', Uint8Array, n), lt = this._buf('_lt', Int32Array, n), lm = this._buf('_lm', Int32Array, n);
         const lfix = this._buf('_lfix', Uint8Array, n), lcell = this._buf('_lcell', Int32Array, n);

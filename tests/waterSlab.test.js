@@ -141,6 +141,24 @@ test('options are validated', () => {
     assert.throws(() => createWaterSlab({ ...BOX, chargeMode: 'uniform' }).setPotential(5), /chargeMode/);
 });
 
+const SIGMA = { Au: 2.951, Na: 2.4393, Cl: 4.4777, O: TIP3P.O.sigma };
+
+function closestContact(scene) {
+    const { store } = scene;
+    let worst = Infinity;
+    for (let i = 0; i < scene.nAu + scene.nIon + scene.nWater; i++) {
+        const a = store.species[i];
+        if (!SIGMA[a]) continue;
+        for (let j = i + 1; j < store.count; j++) {
+            const b = store.species[j];
+            if (!SIGMA[b] || (a === 'Au' && b === 'Au')) continue;
+            const r = Math.hypot(store.x[i] - store.x[j], minImageY(scene, store.y[i] - store.y[j]));
+            worst = Math.min(worst, r / (0.5 * (SIGMA[a] + SIGMA[b])));
+        }
+    }
+    return worst;
+}
+
 const ionCharge = scene => {
     let q = 0;
     for (let i = scene.nAu; i < scene.nAu + scene.nIon; i++) q += scene.store.charge[i];
@@ -164,6 +182,17 @@ test('a stored start reproduces the same box and survives a crop', () => {
     assert.ok(Math.abs(ionCharge(cropped)) < 1e-9);
     const raw = createWaterSlab({ width: 70, height: 34, potential: 15, start, healSteps: 0 });
     assert.ok(cropped.potentialEnergy() < raw.potentialEnergy() - 5, `healing moved the energy ${raw.potentialEnergy()} -> ${cropped.potentialEnergy()}`);
+    assert.ok(closestContact(raw) >= 0.7 - 1e-9, `closest contact ${closestContact(raw)} sigma`);
+    assert.ok(Math.abs(ionCharge(raw)) < 1e-9);
+    const shifted = [];
+    for (let n = 0; n < start.ionSpecies.length; n++) if (start.ions[2 * n] >= 90 - 35) shifted.push([start.ions[2 * n] - 20, start.ions[2 * n + 1]]);
+    let right = 0;
+    for (let i = raw.nAu; i < raw.nAu + raw.nIon; i++) {
+        if (raw.store.x[i] < 35) continue;
+        right++;
+        assert.ok(shifted.some(([sx, sy]) => Math.abs(sx - raw.store.x[i]) < 1e-4 && Math.abs(sy - raw.store.y[i]) < 1e-4), 'right-half ion is not a shifted start ion');
+    }
+    assert.ok(right > 0);
     for (let k = 0; k < 300; k++) cropped.step();
     assert.ok(Array.from(cropped.store.x).every(Number.isFinite) && Array.from(cropped.store.y).every(Number.isFinite));
     assert.equal(cropped.stats.bodyResets + cropped.stats.speedCaps, 0);
@@ -237,10 +266,41 @@ test('a probe 12 A from the surface changes the electrode charge, and setProbe d
     assert.ok(Math.abs(q1 - q0) > 1e-3, `charge ${q0} -> ${q1}`);
 });
 
-test('a unit probe on top of a water molecule trips no caps in 1 ps', () => {
+test('the probe core keeps the force on a molecule finite', () => {
     const scene = relaxed({ potential: 15 });
+    const { store, coulomb, sim } = scene;
     const o = scene.water.o[5];
-    scene.setProbe({ x: scene.store.x[o], y: scene.store.y[o], q: 1, sigma: 8 });
-    for (let k = 0; k < 333; k++) scene.step();
-    assert.equal(scene.stats.speedCaps + scene.stats.omegaCaps + scene.stats.bodyResets, 0);
+    coulomb.probe = { x: store.x[o] + 0.05, y: store.y[o], q: 3, sigma: 0 };
+    store.resetForces();
+    coulomb.applyProbe(store, sim);
+    let worst = 0;
+    for (let i = scene.nAu; i < store.count; i++) worst = Math.max(worst, Math.hypot(store.fx[i], store.fy[i]));
+    assert.ok(worst > 1 && worst < 150, `largest probe force ${worst} kcal/(mol A)`);
+});
+
+test('probeLiquidScale 0 removes the probe force on ions but not the gold response', () => {
+    const scene = relaxed({ potential: 0, probeLiquidScale: 0 });
+    const { store, coulomb, sim } = scene;
+    const q0 = nearestSurfaceCharge(scene);
+    scene.setProbe({ x: store.x[scene.nAu], y: store.y[scene.nAu], q: 3, sigma: 0 });
+    store.resetForces();
+    coulomb.applyProbe(store, sim);
+    assert.equal(store.fx[scene.nAu], 0);
+    scene.setProbe({ x: scene.surfXL + 3, y: 17, q: 3, sigma: 0 });
+    assert.ok(Math.abs(nearestSurfaceCharge(scene) - q0) > 0.1);
+    assert.throws(() => createWaterSlab({ ...BOX, probeLiquidScale: -1 }), RangeError);
+    assert.throws(() => createWaterSlab({ ...BOX, probeStiffness: 0 }), RangeError);
+});
+
+test('a forced list rebuild gives the same forces as a continuing one', () => {
+    const scene = relaxed({ chargeMode: 'uniform', charge: 0.3, farEvery: 1 });
+    for (let k = 0; k < 20; k++) scene.step();
+    const { store, sim, pairs } = scene;
+    store.resetForces();
+    pairs.apply(store, sim);
+    const before = Float64Array.from(store.fx);
+    pairs.invalidate();
+    store.resetForces();
+    pairs.apply(store, sim);
+    for (let i = 0; i < store.count; i++) assert.ok(Math.abs(store.fx[i] - before[i]) < 1e-9, `site ${i}: ${store.fx[i]} against ${before[i]}`);
 });

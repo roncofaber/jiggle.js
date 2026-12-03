@@ -1478,6 +1478,8 @@
             this.probe = null;
             this.probeSkip = null;
             this.probeKernel = null;
+            this.probeLiquidScale = 1;
+            this.probeStiffness = 2;
         }
 
         energy(r) {
@@ -1497,7 +1499,7 @@
             return this.table[k] + (this.table[k + 1] - this.table[k]) * (u - k);
         }
 
-        // probe = { x, y, q, sigma }: Coulomb on every charged site from probeKernel (this kernel when unset), soft repulsion on every site not in probeSkip.
+        // probe = { x, y, q, sigma }: Coulomb on every charged site from probeKernel (this kernel when unset), soft repulsion on every site not in probeSkip (probeSkip sites, the gold, also keep the full probe charge when probeLiquidScale scales the rest).
         applyProbe(store, sim) {
             const p = this.probe;
             if (!p) return;
@@ -1513,12 +1515,12 @@
                 dy -= H * Math.round(dy / H);
                 const d2 = dx * dx + dy * dy;
                 if (charge[i] !== 0 && d2 < pc2) {
-                    const f = charge[i] * p.q * pk.fOverR(d2);
+                    const f = (skip && skip[i] ? 1 : this.probeLiquidScale) * charge[i] * p.q * pk.fOverR(d2);
                     fx[i] += f * dx; fy[i] += f * dy;
                 }
                 if (d2 < rep * rep && !(skip && skip[i])) {
                     const d = Math.sqrt(d2) || 0.1;
-                    const f = 2.0 * (rep - d) / d;
+                    const f = this.probeStiffness * (rep - d) / d;
                     fx[i] += f * dx; fy[i] += f * dy;
                 }
             }
@@ -1623,6 +1625,7 @@
             this.n = n;
             this.map = map;
             for (const name of ['lx', 'ly', 'yp', 'lx0', 'ly0', 'lq', 'lfx', 'lfy', 'lffx', 'lffy']) this._buf(name, Float64Array, n);
+            this.lfx.fill(0, 0, n); this.lfy.fill(0, 0, n);
             const lx = this.lx, ly = this.ly;
             const lc = this._buf('_lc', Uint8Array, n), lt = this._buf('_lt', Int32Array, n), lm = this._buf('_lm', Int32Array, n);
             const lfix = this._buf('_lfix', Uint8Array, n), lcell = this._buf('_lcell', Int32Array, n);
@@ -3123,11 +3126,11 @@
         electrodeMode = 'anchored', charge = 0.5,
         chargeMode = 'potential', potential = 0, cpmEvery = 4, cpmSites = 'surface',
         ionBin = 1.0, waterBin = 0.5, window = 900,
-        selfRadius = 1.0, probeCutoff = 16, probeCore = 2.5,
+        selfRadius = 1.0, probeCutoff = 16, probeCore = 2.5, probeLiquidScale = 1, probeStiffness = 2,
         start = null, healSteps = null,
     } = {}) {
-        for (const [name, v] of Object.entries({ width, height, dt, latticeA, coulombCutoff, ljCutoff, maxSpeed, ionMassScale, probeCutoff, probeCore })) positive(name, v);
-        for (const [name, v] of Object.entries({ temperature, gamma, ionGamma, waterDensity, pairsPerWater, waterScale, ionScale, skin, nearRadius })) nonNegative(name, v);
+        for (const [name, v] of Object.entries({ width, height, dt, latticeA, coulombCutoff, ljCutoff, maxSpeed, ionMassScale, probeCutoff, probeCore, probeStiffness })) positive(name, v);
+        for (const [name, v] of Object.entries({ temperature, probeLiquidScale, gamma, ionGamma, waterDensity, pairsPerWater, waterScale, ionScale, skin, nearRadius })) nonNegative(name, v);
         for (const [name, v] of Object.entries({ auLayers, cpmEvery, farEvery, thermostatEvery })) positiveInt(name, v);
         if (!Number.isFinite(charge)) throw new RangeError('charge must be finite');
         if (!Number.isFinite(potential)) throw new RangeError('potential must be finite');
@@ -3248,6 +3251,8 @@
         const siteIndex = (b, k) => k === 0 ? oIndex[b] : hIndex[2 * b + k - 1];
 
         const coulomb = new DSFKernel({ cutoff: coulombCutoff });
+        coulomb.probeLiquidScale = probeLiquidScale;
+        coulomb.probeStiffness = probeStiffness;
         coulomb.probeKernel = new DSFKernel({ cutoff: probeCutoff, rMin: probeCore });
         coulomb.probeSkip = new Uint8Array(total);
         for (let i = 0; i < nAu; i++) coulomb.probeSkip[i] = 1;
