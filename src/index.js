@@ -26,4 +26,5 @@ export { ReflectiveBoundary } from './boundaries/ReflectiveBoundary.js';
 export { AbsorbingBoundary }  from './boundaries/AbsorbingBoundary.js';
 export { CellGrid }           from './utils/CellGrid.js';
 export { RollingProfile }     from './utils/RollingProfile.js';
+export { createElectrodeSlab, ELECTRODE_FF } from './scenes/electrodeSlab.js';
 export { KB, FORCE_CONV }    from './utils/units.js';

@@ -1,0 +1,161 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createElectrodeSlab, KB, FORCE_CONV } from '../src/index.js';
+
+const BOX = { width: 90, height: 36 };
+const PROFILE_BOX = { width: 120, height: 45 };
+const stepsFor = ps => Math.round(ps * 1000 / 0.75);
+
+// Fixed random input keeps finite-time physics thresholds reproducible.
+const originalRandom = Math.random;
+let randomState = 0;
+test.beforeEach(() => {
+    randomState = 2;
+    Math.random = () => {
+        randomState = (Math.imul(1664525, randomState) + 1013904223) >>> 0;
+        return randomState / 0x100000000;
+    };
+});
+test.afterEach(() => { Math.random = originalRandom; });
+
+function run(scene, ps, sampleEvery = 0) {
+    const steps = stepsFor(ps);
+    for (let k = 0; k < steps; k++) {
+        scene.sim.step();
+        if (sampleEvery && k % sampleEvery === 0) scene.sample();
+    }
+}
+
+function positionsFinite(store) {
+    for (let i = 0; i < store.count; i++) {
+        if (!Number.isFinite(store.x[i]) || !Number.isFinite(store.y[i])) return false;
+    }
+    return true;
+}
+
+function assertFinite(store) {
+    assert.ok(positionsFinite(store), 'non-finite particle position');
+}
+
+let neutralExperiment;
+function neutralAnchored() {
+    if (neutralExperiment) return neutralExperiment;
+    const scene = createElectrodeSlab({ ...BOX, charge: 0 });
+    scene.relax();
+    const mobile = [...scene.electrodes.left, ...scene.electrodes.right].filter(i => !scene.store.fixed[i]);
+    const initial = mobile.map(i => [scene.store.x[i], scene.store.y[i]]);
+    let finiteAt10 = false;
+    for (let k = 0; k < stepsFor(20); k++) {
+        scene.sim.step();
+        if (k === stepsFor(10) - 1) finiteAt10 = positionsFinite(scene.store);
+    }
+    neutralExperiment = { scene, mobile, initial, finiteAt10 };
+    return neutralExperiment;
+}
+
+let positiveExperiment;
+function positiveAnchored() {
+    if (positiveExperiment) return positiveExperiment;
+    const scene = createElectrodeSlab({ ...PROFILE_BOX, charge: 0.5, electrodeMode: 'anchored' });
+    scene.relax();
+    let finiteAt10 = false;
+    for (let k = 0; k < stepsFor(30); k++) {
+        scene.sim.step();
+        if (k % 20 === 0) scene.sample();
+        if (k === stepsFor(10) - 1) finiteAt10 = positionsFinite(scene.store);
+    }
+    positiveExperiment = { scene, finiteAt10 };
+    return positiveExperiment;
+}
+
+test('scene is electroneutral', () => {
+    const scene = createElectrodeSlab({ ...BOX, charge: 0.5 });
+    let charge = 0;
+    for (let i = 0; i < scene.store.count; i++) charge += scene.store.charge[i];
+    assert.ok(Math.abs(charge) < 1e-4, `net charge ${charge}`);
+
+    scene.setCharge(-0.3);
+    charge = 0;
+    for (let i = 0; i < scene.store.count; i++) charge += scene.store.charge[i];
+    assert.ok(Math.abs(charge) < 1e-4, `net charge ${charge}`);
+});
+
+test('stable at 300 K', () => {
+    const { store } = neutralAnchored().scene;
+    assertFinite(store);
+    let ke = 0, n = 0;
+    for (let i = 0; i < store.count; i++) {
+        if (store.species[i] === 'Au' || store.fixed[i]) continue;
+        ke += 0.5 * store.mass[i] * (store.vx[i] ** 2 + store.vy[i] ** 2);
+        n++;
+    }
+    const temperature = ke / (n * KB * FORCE_CONV);
+    assert.ok(temperature > 275 && temperature < 325, `fluid temperature ${temperature} K`);
+});
+
+test('positive electrode depletes Na and enriches Cl', () => {
+    const { scene } = positiveAnchored();
+    assertFinite(scene.store);
+
+    const fx0 = scene.surfXL + 2.6, fx1 = scene.surfXR - 2.6;
+    const third = (fx1 - fx0) / 3;
+    const bulk0 = fx0 + third, bulk1 = fx1 - third;
+    const ionBin = scene.profiles.ions.bin;
+    const meanInRange = (group, x0, x1) => {
+        const values = scene.profiles.ions.mean(group);
+        let sum = 0, n = 0;
+        for (let b = 0; b < values.length; b++) {
+            const x = (b + 0.5) * ionBin;
+            if (x < x0 || x >= x1) continue;
+            sum += values[b];
+            n++;
+        }
+        return sum / n;
+    };
+    const naBulk = meanInRange('Na', bulk0, bulk1);
+    const clBulk = meanInRange('Cl', bulk0, bulk1);
+    const naNear = meanInRange('Na', scene.surfXL, scene.surfXL + 8);
+    const cl = scene.profiles.ions.mean('Cl');
+    let clPeak = 0;
+    for (let b = 0; b < cl.length; b++) {
+        const x = (b + 0.5) * ionBin;
+        if (x >= scene.surfXL && x < scene.surfXL + 8) clPeak = Math.max(clPeak, cl[b]);
+    }
+    assert.ok(naBulk > 0 && clBulk > 0, `bulk densities Na ${naBulk}, Cl ${clBulk}`);
+    assert.ok(naNear < 0.5 * naBulk, `Na near/bulk ${naNear / naBulk}`);
+    assert.ok(clPeak > 2 * clBulk, `Cl peak/bulk ${clPeak / clBulk}`);
+});
+
+test('anchored gold vibrates like a solid', () => {
+    const { scene, mobile, initial } = neutralAnchored();
+    assertFinite(scene.store);
+    let sum = 0;
+    mobile.forEach((i, k) => {
+        const dy = scene.sim.boundary.minImage(0, scene.store.y[i] - initial[k][1], scene.sim)[1];
+        sum += (scene.store.x[i] - initial[k][0]) ** 2 + dy ** 2;
+    });
+    const rms = Math.sqrt(sum / mobile.length);
+    assert.ok(rms > 0.03 && rms < 0.3, `mobile Au RMS displacement ${rms} Å`);
+});
+
+test("recenter holds each electrode's COM", () => {
+    const scene = createElectrodeSlab({ ...BOX, charge: 0, electrodeMode: 'recenter' });
+    const recenters = scene.sim.constraints.filter(c => c.indices === scene.electrodes.left || c.indices === scene.electrodes.right);
+    assert.equal(recenters.length, 2);
+    scene.relax();
+    run(scene, 20);
+    assertFinite(scene.store);
+    for (const recenter of recenters) {
+        const offset = recenter.offset(scene.store, scene.sim);
+        assert.ok(offset < 1e-5, `COM offset ${offset} Å`);
+    }
+});
+
+test('extreme charges stay finite', () => {
+    assert.ok(positiveAnchored().finiteAt10, 'non-finite position at q = +0.5');
+    assert.ok(neutralAnchored().finiteAt10, 'non-finite position at q = 0');
+    const scene = createElectrodeSlab({ ...BOX, charge: -0.5 });
+    scene.relax();
+    run(scene, 10);
+    assertFinite(scene.store);
+});

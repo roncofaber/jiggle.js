@@ -1,0 +1,154 @@
+import { Simulation }            from '../core/Simulation.js';
+import { LJForce }               from '../forces/LJForce.js';
+import { ScreenedCoulomb2DForce } from '../forces/ScreenedCoulomb2DForce.js';
+import { ThermalForce }          from '../forces/ThermalForce.js';
+import { GroupRecenter }         from '../constraints/GroupRecenter.js';
+import { SlabBoundary }          from '../boundaries/SlabBoundary.js';
+import { RollingProfile }        from '../utils/RollingProfile.js';
+
+export const ELECTRODE_FF = {
+    Na: { epsilon: 0.08744, sigma: 2.4393, mass: 22.99,  q: +1 },
+    Cl: { epsilon: 0.03559, sigma: 4.4777, mass: 35.45,  q: -1 },
+    W:  { epsilon: 0.102,   sigma: 3.188,  mass: 18.015, q: 0 },
+    Au: { epsilon: 5.29,    sigma: 2.951,  mass: 196.97, q: 0 },
+};
+
+export function createElectrodeSlab({
+    width, height,
+    dt = 0.75,
+    temperature = 300, gamma = 0.01,
+    waterDensity = 0.060,
+    pairsPerWater = 1 / 22,
+    coupling = 2.0, lambda = 6.0,
+    auLayers = 3, latticeA = 3.28,
+    electrodeMode = 'anchored', charge = 0.5,
+    ionBin = 1.0, waterBin = 0.5, window = 900,
+} = {}) {
+    const sim = new Simulation({ count: 0, width, height, boundary: new SlabBoundary(), dt, maxSpeed: 0.25 });
+    const store = sim.store;
+    const nRows = Math.max(3, Math.round(height / latticeA));
+    const ySp = height / nRows;
+    const rowGap = ySp * Math.sqrt(3) / 2;
+    const electrodes = { left: [], right: [] };
+    const surfL = [], surfR = [], backL = [], backR = [];
+
+    const addAu = (xpos, layer, side) => {
+        for (let row = 0; row < nRows; row++) {
+            const i = store.add({
+                x: xpos,
+                y: (row + (layer % 2 ? 0.5 : 0)) * ySp,
+                mass: ELECTRODE_FF.Au.mass,
+                species: 'Au',
+                radius: ELECTRODE_FF.Au.sigma / 2,
+                charge: ELECTRODE_FF.Au.q,
+                fixed: false,
+            });
+            electrodes[side].push(i);
+            if (layer === 0) (side === 'left' ? backL : backR).push(i);
+            if (layer === auLayers - 1) (side === 'left' ? surfL : surfR).push(i);
+        }
+    };
+    const x0 = 1.2;
+    for (let layer = 0; layer < auLayers; layer++) addAu(x0 + layer * rowGap, layer, 'left');
+    for (let layer = 0; layer < auLayers; layer++) addAu(width - x0 - layer * rowGap, layer, 'right');
+    const surfXL = x0 + (auLayers - 1) * rowGap, surfXR = width - surfXL;
+
+    const fx0 = surfXL + 2.6, fx1 = surfXR - 2.6;
+    const area = (fx1 - fx0) * height;
+    const nW = Math.round(area * waterDensity), nPair = Math.max(1, Math.round(nW * pairsPerWater));
+    const kinds = [];
+    for (let i = 0; i < nPair; i++) kinds.push('Na', 'Cl');
+    for (let i = 0; i < nW; i++) kinds.push('W');
+    for (let i = kinds.length - 1; i > 0; i--) {
+        const j = (Math.random() * (i + 1)) | 0;
+        [kinds[i], kinds[j]] = [kinds[j], kinds[i]];
+    }
+    const cols = Math.ceil(Math.sqrt(kinds.length * (fx1 - fx0) / height));
+    const rows = Math.ceil(kinds.length / cols);
+    kinds.forEach((kind, n) => {
+        const col = n % cols, row = (n / cols) | 0;
+        store.add({
+            x: fx0 + (col + 0.5 + (Math.random() - 0.5) * 0.3) * (fx1 - fx0) / cols,
+            y: (row + 0.5 + (Math.random() - 0.5) * 0.3) * height / rows,
+            mass: ELECTRODE_FF[kind].mass,
+            species: kind,
+            radius: ELECTRODE_FF[kind].sigma / 2,
+            charge: ELECTRODE_FF[kind].q,
+            fixed: false,
+        });
+    });
+
+    const lj = new LJForce({ species: ELECTRODE_FF, cutoff: 10 });
+    const coulomb = new ScreenedCoulomb2DForce({ coupling, lambda });
+    const thermostat = new ThermalForce({ temperature, gamma });
+    sim.addForce(lj).addForce(coulomb).addForce(thermostat);
+
+    const profiles = {
+        ions: new RollingProfile({
+            width, bin: ionBin, window, groups: ['Na', 'Cl'],
+            classify: (s, i) => s.species[i] === 'Na' || s.species[i] === 'Cl' ? s.species[i] : null,
+        }),
+        water: new RollingProfile({
+            width, bin: waterBin, window, groups: ['W'],
+            classify: (s, i) => s.species[i] === 'W' ? 'W' : null,
+        }),
+    };
+
+    let recenterConstraints = [];
+    const setElectrodeMode = mode => {
+        if (!['anchored', 'frozen', 'recenter'].includes(mode)) throw new RangeError(`Unknown electrode mode: ${mode}`);
+        for (const constraint of recenterConstraints) sim.removeConstraint(constraint);
+        recenterConstraints = [];
+        const gold = [...electrodes.left, ...electrodes.right];
+        for (const i of gold) store.fixed[i] = 0;
+        if (mode === 'recenter') {
+            for (const indices of [electrodes.left, electrodes.right]) {
+                const constraint = new GroupRecenter({ indices });
+                recenterConstraints.push(constraint);
+                sim.addConstraint(constraint);
+            }
+            return;
+        }
+        const fixed = mode === 'frozen' ? gold : [...backL, ...backR];
+        for (const i of fixed) {
+            store.fixed[i] = 1;
+            store.vx[i] = 0;
+            store.vy[i] = 0;
+        }
+    };
+    const setCharge = q => {
+        for (const i of surfL) store.charge[i] = q;
+        for (const i of surfR) store.charge[i] = -q;
+    };
+    setElectrodeMode(electrodeMode);
+    setCharge(charge);
+
+    let timeFs = 0;
+    const advance = sim.step.bind(sim);
+    sim.step = (context = {}) => {
+        advance(context);
+        timeFs += sim.dt;
+    };
+
+    return {
+        sim, store, coulomb, thermostat, profiles, surfXL, surfXR, electrodes,
+        setCharge,
+        setElectrodeMode,
+        setProbe(p) { coulomb.probe = p; },
+        relax(steps = 500) {
+            const dt0 = sim.dt, gamma0 = thermostat.gamma, maxSpeed0 = sim.maxSpeed;
+            sim.dt = 0.5;
+            thermostat.gamma = 0.2;
+            sim.maxSpeed = 0.05;
+            for (let k = 0; k < steps; k++) advance();
+            sim.dt = dt0;
+            thermostat.gamma = gamma0;
+            sim.maxSpeed = maxSpeed0;
+        },
+        sample() {
+            profiles.ions.sample(store);
+            profiles.water.sample(store);
+        },
+        get timeFs() { return timeFs; },
+    };
+}

@@ -127,6 +127,58 @@ export class RollingProfile {
     mean(group: string): Float64Array;
 }
 
+export type ElectrodeMode = 'anchored' | 'frozen' | 'recenter';
+
+export interface ElectrodeSpeciesParams extends SpeciesParams {
+    mass: number;
+    q: number;
+}
+
+export const ELECTRODE_FF: {
+    Na: ElectrodeSpeciesParams;
+    Cl: ElectrodeSpeciesParams;
+    W: ElectrodeSpeciesParams;
+    Au: ElectrodeSpeciesParams;
+};
+
+export interface ElectrodeSlabOptions {
+    width: number;
+    height: number;
+    dt?: number;
+    temperature?: number;
+    gamma?: number;
+    waterDensity?: number;
+    pairsPerWater?: number;
+    coupling?: number;
+    lambda?: number;
+    auLayers?: number;
+    latticeA?: number;
+    electrodeMode?: ElectrodeMode;
+    charge?: number;
+    ionBin?: number;
+    waterBin?: number;
+    window?: number;
+}
+
+export interface ElectrodeSlabScene {
+    sim: Simulation;
+    store: ParticleStore;
+    coulomb: ScreenedCoulomb2DForce;
+    thermostat: ThermalForce;
+    profiles: { ions: RollingProfile; water: RollingProfile };
+    surfXL: number;
+    surfXR: number;
+    electrodes: { left: number[]; right: number[] };
+    setCharge(q: number): void;
+    setElectrodeMode(mode: ElectrodeMode): void;
+    setProbe(p: { x: number; y: number; q: number; sigma: number } | null): void;
+    relax(steps?: number): void;
+    sample(): void;
+    readonly timeFs: number;
+}
+
+export function createElectrodeSlab(options: ElectrodeSlabOptions): ElectrodeSlabScene;
+
 export class Particle {
     constructor(descriptor: ParticleDescriptor & { mass?: number });
     x: number;
