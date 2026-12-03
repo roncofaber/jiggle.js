@@ -8,6 +8,8 @@ export interface ParticleDescriptor {
     vy?: number;
     radius?: number;
     mass?: number;
+    charge?: number;
+    fixed?: boolean;
     species?: string;
 }
 
@@ -32,6 +34,8 @@ export interface ParticleStore {
     fy: Float32Array;
     radius: Float32Array;
     mass: Float32Array;
+    charge: Float32Array;
+    fixed: Uint8Array;
     species: string[];
     add(descriptor: ParticleDescriptor): number;
     remove(index: number): void;

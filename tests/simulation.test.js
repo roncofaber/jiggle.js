@@ -19,6 +19,26 @@ test('ParticleStore: growth, swap-remove, force reset', () => {
     assert.equal(s.fy[0], 0);
 });
 
+test('ParticleStore: charge and fixed survive growth and swap-remove', () => {
+    const s = new ParticleStore(2);
+    s.add({ x: 0, y: 0, charge: 1 });
+    s.add({ x: 1, y: 0, fixed: true });
+    s.add({ x: 2, y: 0, charge: -1 });          // forces _grow
+    assert.equal(s.charge[0], 1);
+    assert.equal(s.fixed[1], 1);
+    s.remove(0);                                 // last (charge -1) moves to slot 0
+    assert.equal(s.charge[0], -1);
+    assert.equal(s.fixed[0], 0);
+    assert.equal(s.count, 2);
+});
+
+test('ParticleStore: charge and fixed default to 0', () => {
+    const s = new ParticleStore(4);
+    s.add({ x: 0, y: 0 });
+    assert.equal(s.charge[0], 0);
+    assert.equal(s.fixed[0], 0);
+});
+
 test('PeriodicBoundary: position wrap and minimum image', () => {
     const sim = new Simulation({ count: 1, width: 100, height: 100 });
     sim.store.x[0] = 150; sim.store.y[0] = -10;

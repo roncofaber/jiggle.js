@@ -1,5 +1,5 @@
 // Structure-of-Arrays particle container.
-// Each field is a typed Float32Array; string species is a plain Array.
+// Numeric fields are typed arrays; string species is a plain Array.
 // Removal is O(1) swap-with-last; addition doubles capacity when full.
 export class ParticleStore {
     constructor(capacity = 256) {
@@ -13,12 +13,14 @@ export class ParticleStore {
         this.fy      = new Float32Array(capacity);
         this.radius  = new Float32Array(capacity);
         this.mass    = new Float32Array(capacity);
+        this.charge  = new Float32Array(capacity);
+        this.fixed   = new Uint8Array(capacity);
         this.species = new Array(capacity).fill('');
     }
 
     _grow() {
         const cap2 = this._cap * 2;
-        const grow = arr => { const n = new Float32Array(cap2); n.set(arr); return n; };
+        const grow = arr => { const n = new arr.constructor(cap2); n.set(arr); return n; };
         this.x       = grow(this.x);
         this.y       = grow(this.y);
         this.vx      = grow(this.vx);
@@ -27,12 +29,14 @@ export class ParticleStore {
         this.fy      = grow(this.fy);
         this.radius  = grow(this.radius);
         this.mass    = grow(this.mass);
+        this.charge  = grow(this.charge);
+        this.fixed   = grow(this.fixed);
         this.species.length = cap2;
         this.species.fill('', this._cap);
         this._cap = cap2;
     }
 
-    add({ x, y, vx = 0, vy = 0, radius = 2, mass = 1.0, species = 'default' }) {
+    add({ x, y, vx = 0, vy = 0, radius = 2, mass = 1.0, charge = 0, fixed = false, species = 'default' }) {
         if (this.count >= this._cap) this._grow();
         const i         = this.count++;
         this.x[i]       = x;
@@ -43,6 +47,8 @@ export class ParticleStore {
         this.fy[i]      = 0;
         this.radius[i]  = radius;
         this.mass[i]    = mass;
+        this.charge[i]  = charge;
+        this.fixed[i]   = fixed;
         this.species[i] = species;
         return i;
     }
@@ -59,6 +65,8 @@ export class ParticleStore {
         this.fy[i]      = this.fy[last];
         this.radius[i]  = this.radius[last];
         this.mass[i]    = this.mass[last];
+        this.charge[i]  = this.charge[last];
+        this.fixed[i]   = this.fixed[last];
         this.species[i] = this.species[last];
     }
 
