@@ -223,6 +223,9 @@ export interface WaterSlabOptions {
     ionBin?: number;
     waterBin?: number;
     window?: number;
+    selfRadius?: number;
+    probeCutoff?: number;
+    probeCore?: number;
     start?: WaterSlabState | null;
     healSteps?: number | null;
 }
@@ -318,6 +321,7 @@ export class DSFKernel implements ConstantPotentialKernel {
     alpha: number;
     probe: { x: number; y: number; q: number; sigma: number } | null;
     probeSkip: Uint8Array | null;
+    probeKernel: DSFKernel | null;
     energy(r: number): number;
     energyR2(r2: number): number;
     fOverR(r2: number): number;
@@ -493,6 +497,8 @@ export class ConstantPotential {
     setSites(mode: 'surface' | 'all'): void;
     constructor(options: ConstantPotentialOptions);
     setPotential(dV: number): void;
+    /** Marks the charges stale; they are re-solved at the next apply. */
+    invalidate(): void;
     update(store: ParticleStore, sim: Simulation): void;
     apply(store: ParticleStore, sim: Simulation): void;
 }

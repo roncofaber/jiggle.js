@@ -65,6 +65,8 @@ export class ConstantPotential {
         this._stale = true;
     }
 
+    invalidate() { this._stale = true; }
+
     apply(store, sim) {
         if (this._stale || ++this._since >= this.every) this.update(store, sim);
     }
@@ -230,11 +232,12 @@ export class ConstantPotential {
             }
             const p = coulomb.probe;
             if (p) {
+                const pk = coulomb.probeKernel ?? coulomb;
                 const dx = xi - p.x;
                 let dy = yi - p.y;
                 if (wrap) dy -= H * Math.round(dy / H);
                 const d2 = dx * dx + dy * dy;
-                if (d2 < rc2) v += p.q * coulomb.energyR2(d2);
+                if (d2 < pk.rc2) v += p.q * pk.energyR2(d2);
             }
             phi[a] = v;
         }

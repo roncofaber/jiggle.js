@@ -47,6 +47,7 @@ export class DSFKernel {
         this.eTable[tableSize] = 0;
         this.probe = null;
         this.probeSkip = null;
+        this.probeKernel = null;
     }
 
     energy(r) {
@@ -66,22 +67,23 @@ export class DSFKernel {
         return this.table[k] + (this.table[k + 1] - this.table[k]) * (u - k);
     }
 
-    // probe = { x, y, q, sigma }: DSF Coulomb on every charged site, soft repulsion on every site not in probeSkip.
+    // probe = { x, y, q, sigma }: Coulomb on every charged site from probeKernel (this kernel when unset), soft repulsion on every site not in probeSkip.
     applyProbe(store, sim) {
         const p = this.probe;
         if (!p) return;
         const { x, y, fx, fy, charge, count } = store;
         const H = sim.height;
         const rep = Math.max(p.sigma, 0), skip = this.probeSkip;
-        const reach = Math.max(this.rc, rep);
+        const pk = this.probeKernel ?? this, pc2 = pk.rc2;
+        const reach = Math.max(pk.rc, rep);
         for (let i = 0; i < count; i++) {
             const dx = x[i] - p.x;
             if (dx > reach || dx < -reach) continue;
             let dy = y[i] - p.y;
             dy -= H * Math.round(dy / H);
             const d2 = dx * dx + dy * dy;
-            if (charge[i] !== 0 && d2 < this.rc2) {
-                const f = charge[i] * p.q * this.fOverR(d2);
+            if (charge[i] !== 0 && d2 < pc2) {
+                const f = charge[i] * p.q * pk.fOverR(d2);
                 fx[i] += f * dx; fy[i] += f * dy;
             }
             if (d2 < rep * rep && !(skip && skip[i])) {

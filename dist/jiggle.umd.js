@@ -1477,6 +1477,7 @@
             this.eTable[tableSize] = 0;
             this.probe = null;
             this.probeSkip = null;
+            this.probeKernel = null;
         }
 
         energy(r) {
@@ -1496,22 +1497,23 @@
             return this.table[k] + (this.table[k + 1] - this.table[k]) * (u - k);
         }
 
-        // probe = { x, y, q, sigma }: DSF Coulomb on every charged site, soft repulsion on every site not in probeSkip.
+        // probe = { x, y, q, sigma }: Coulomb on every charged site from probeKernel (this kernel when unset), soft repulsion on every site not in probeSkip.
         applyProbe(store, sim) {
             const p = this.probe;
             if (!p) return;
             const { x, y, fx, fy, charge, count } = store;
             const H = sim.height;
             const rep = Math.max(p.sigma, 0), skip = this.probeSkip;
-            const reach = Math.max(this.rc, rep);
+            const pk = this.probeKernel ?? this, pc2 = pk.rc2;
+            const reach = Math.max(pk.rc, rep);
             for (let i = 0; i < count; i++) {
                 const dx = x[i] - p.x;
                 if (dx > reach || dx < -reach) continue;
                 let dy = y[i] - p.y;
                 dy -= H * Math.round(dy / H);
                 const d2 = dx * dx + dy * dy;
-                if (charge[i] !== 0 && d2 < this.rc2) {
-                    const f = charge[i] * p.q * this.fOverR(d2);
+                if (charge[i] !== 0 && d2 < pc2) {
+                    const f = charge[i] * p.q * pk.fOverR(d2);
                     fx[i] += f * dx; fy[i] += f * dy;
                 }
                 if (d2 < rep * rep && !(skip && skip[i])) {
@@ -1586,6 +1588,12 @@
             }
         }
 
+        _buf(name, Type, length) {
+            let b = this[name];
+            if (!b || b.length < length) b = this[name] = new Type(Math.max(length, b ? b.length * 2 : 0));
+            return b;
+        }
+
         build(store, sim) {
             const t0 = performance.now();
             const { x, y, charge, count } = store;
@@ -1596,8 +1604,9 @@
             const nx = Math.max(1, Math.floor(W / (rl / CELLS))), ny = Math.floor(H / (rl / CELLS));
             if (ny < 2 * CELLS + 1) throw new RangeError('height must be at least 3 times (cutoff + skin)');
             const cw = W / nx, ch = H / ny;
-            const cellOf = new Int32Array(count).fill(-1);
-            const cstart = new Int32Array(nx * ny + 1);
+            const nCells = nx * ny;
+            const cellOf = this._buf('_cellOf', Int32Array, count).fill(-1, 0, count);
+            const cstart = this._buf('_cstart', Int32Array, nCells + 1).fill(0, 0, nCells + 1);
             let n = 0;
             for (let i = 0; i < count; i++) {
                 if (ljType[i] < 0 && charge[i] === 0 && !alwaysCharged[i]) continue;
@@ -1607,18 +1616,16 @@
                 n++;
             }
             for (let c = 0; c < nx * ny; c++) cstart[c + 1] += cstart[c];
-            const fill = cstart.slice(0, nx * ny);
-            const map = new Int32Array(n);
+            const fill = this._buf('_fill', Int32Array, nCells);
+            for (let c = 0; c < nCells; c++) fill[c] = cstart[c];
+            const map = this._buf('map', Int32Array, n);
             for (let i = 0; i < count; i++) if (cellOf[i] >= 0) map[fill[cellOf[i]]++] = i;
             this.n = n;
             this.map = map;
-            this.lx = new Float64Array(n); this.ly = new Float64Array(n); this.yp = new Float64Array(n);
-            this.lx0 = new Float64Array(n); this.ly0 = new Float64Array(n);
-            this.lq = new Float64Array(n);
-            this.lfx = new Float64Array(n); this.lfy = new Float64Array(n);
-            this.lffx = new Float64Array(n); this.lffy = new Float64Array(n);
+            for (const name of ['lx', 'ly', 'yp', 'lx0', 'ly0', 'lq', 'lfx', 'lfy', 'lffx', 'lffy']) this._buf(name, Float64Array, n);
             const lx = this.lx, ly = this.ly;
-            const lc = new Uint8Array(n), lt = new Int32Array(n), lm = new Int32Array(n), lfix = new Uint8Array(n), lcell = new Int32Array(n);
+            const lc = this._buf('_lc', Uint8Array, n), lt = this._buf('_lt', Int32Array, n), lm = this._buf('_lm', Int32Array, n);
+            const lfix = this._buf('_lfix', Uint8Array, n), lcell = this._buf('_lcell', Int32Array, n);
             for (let a = 0; a < n; a++) {
                 const m = map[a];
                 lx[a] = x[m]; ly[a] = y[m]; this.yp[a] = y[m]; this.lx0[a] = x[m]; this.ly0[a] = y[m];
@@ -1626,9 +1633,7 @@
                 lc[a] = charge[m] !== 0 || alwaysCharged[m] ? 1 : 0;
                 lt[a] = ljType[m]; lm[a] = molId[m]; lfix[a] = anchored[m]; lcell[a] = cellOf[m];
             }
-            this.cStart = new Int32Array(n + 1);
-            this.fStart = new Int32Array(n + 1);
-            this.lStart = new Int32Array(n + 1);
+            this._buf('cStart', Int32Array, n + 1); this._buf('fStart', Int32Array, n + 1); this._buf('lStart', Int32Array, n + 1);
             let nC = 0, nF = 0, nL = 0;
             const nearLim = this.nearRadius > 0 ? (this.nearRadius + this.skin) ** 2 : Infinity;
             for (let a = 0; a < n; a++) {
@@ -1865,6 +1870,8 @@
             this._stale = true;
         }
 
+        invalidate() { this._stale = true; }
+
         apply(store, sim) {
             if (this._stale || ++this._since >= this.every) this.update(store, sim);
         }
@@ -2030,11 +2037,12 @@
                 }
                 const p = coulomb.probe;
                 if (p) {
+                    const pk = coulomb.probeKernel ?? coulomb;
                     const dx = xi - p.x;
                     let dy = yi - p.y;
                     if (wrap) dy -= H * Math.round(dy / H);
                     const d2 = dx * dx + dy * dy;
-                    if (d2 < rc2) v += p.q * coulomb.energyR2(d2);
+                    if (d2 < pk.rc2) v += p.q * pk.energyR2(d2);
                 }
                 phi[a] = v;
             }
@@ -3115,9 +3123,10 @@
         electrodeMode = 'anchored', charge = 0.5,
         chargeMode = 'potential', potential = 0, cpmEvery = 4, cpmSites = 'surface',
         ionBin = 1.0, waterBin = 0.5, window = 900,
+        selfRadius = 1.0, probeCutoff = 16, probeCore = 2.5,
         start = null, healSteps = null,
     } = {}) {
-        for (const [name, v] of Object.entries({ width, height, dt, latticeA, coulombCutoff, ljCutoff, maxSpeed, ionMassScale })) positive(name, v);
+        for (const [name, v] of Object.entries({ width, height, dt, latticeA, coulombCutoff, ljCutoff, maxSpeed, ionMassScale, probeCutoff, probeCore })) positive(name, v);
         for (const [name, v] of Object.entries({ temperature, gamma, ionGamma, waterDensity, pairsPerWater, waterScale, ionScale, skin, nearRadius })) nonNegative(name, v);
         for (const [name, v] of Object.entries({ auLayers, cpmEvery, farEvery, thermostatEvery })) positiveInt(name, v);
         if (!Number.isFinite(charge)) throw new RangeError('charge must be finite');
@@ -3239,6 +3248,7 @@
         const siteIndex = (b, k) => k === 0 ? oIndex[b] : hIndex[2 * b + k - 1];
 
         const coulomb = new DSFKernel({ cutoff: coulombCutoff });
+        coulomb.probeKernel = new DSFKernel({ cutoff: probeCutoff, rMin: probeCore });
         coulomb.probeSkip = new Uint8Array(total);
         for (let i = 0; i < nAu; i++) coulomb.probeSkip[i] = 1;
         const pairs = new PackedPairForce({
@@ -3248,7 +3258,7 @@
         const meanX = list => list.reduce((t, i) => t + store.x[i], 0) / list.length;
         const cpm = chargeMode === 'potential'
             ? new ConstantPotential({
-                coulomb, left: electrodes.left, right: electrodes.right, potential, every: cpmEvery, sites: cpmSites,
+                coulomb, left: electrodes.left, right: electrodes.right, potential, every: cpmEvery, sites: cpmSites, selfRadius,
                 planeLeft: surfXL - rowGap / 2 - meanX(electrodes.left),
                 planeRight: surfXR + rowGap / 2 - meanX(electrodes.right),
             })
@@ -3448,7 +3458,7 @@
                 for (const k of ['x', 'y', 'q', 'sigma']) if (!Number.isFinite(p[k])) throw new RangeError(`probe ${k} must be finite`);
                 coulomb.probe = { x: p.x, y: p.y, q: p.q, sigma: p.sigma };
             }
-            if (cpm) cpm.update(store, sim);
+            if (cpm) { cpm.invalidate(); pairs.invalidateFar(); }
         };
 
         const initVelocities = () => {

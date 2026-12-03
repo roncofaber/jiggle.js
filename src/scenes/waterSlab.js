@@ -115,9 +115,10 @@ export function createWaterSlab({
     electrodeMode = 'anchored', charge = 0.5,
     chargeMode = 'potential', potential = 0, cpmEvery = 4, cpmSites = 'surface',
     ionBin = 1.0, waterBin = 0.5, window = 900,
+    selfRadius = 1.0, probeCutoff = 16, probeCore = 2.5,
     start = null, healSteps = null,
 } = {}) {
-    for (const [name, v] of Object.entries({ width, height, dt, latticeA, coulombCutoff, ljCutoff, maxSpeed, ionMassScale })) positive(name, v);
+    for (const [name, v] of Object.entries({ width, height, dt, latticeA, coulombCutoff, ljCutoff, maxSpeed, ionMassScale, probeCutoff, probeCore })) positive(name, v);
     for (const [name, v] of Object.entries({ temperature, gamma, ionGamma, waterDensity, pairsPerWater, waterScale, ionScale, skin, nearRadius })) nonNegative(name, v);
     for (const [name, v] of Object.entries({ auLayers, cpmEvery, farEvery, thermostatEvery })) positiveInt(name, v);
     if (!Number.isFinite(charge)) throw new RangeError('charge must be finite');
@@ -239,6 +240,7 @@ export function createWaterSlab({
     const siteIndex = (b, k) => k === 0 ? oIndex[b] : hIndex[2 * b + k - 1];
 
     const coulomb = new DSFKernel({ cutoff: coulombCutoff });
+    coulomb.probeKernel = new DSFKernel({ cutoff: probeCutoff, rMin: probeCore });
     coulomb.probeSkip = new Uint8Array(total);
     for (let i = 0; i < nAu; i++) coulomb.probeSkip[i] = 1;
     const pairs = new PackedPairForce({
@@ -248,7 +250,7 @@ export function createWaterSlab({
     const meanX = list => list.reduce((t, i) => t + store.x[i], 0) / list.length;
     const cpm = chargeMode === 'potential'
         ? new ConstantPotential({
-            coulomb, left: electrodes.left, right: electrodes.right, potential, every: cpmEvery, sites: cpmSites,
+            coulomb, left: electrodes.left, right: electrodes.right, potential, every: cpmEvery, sites: cpmSites, selfRadius,
             planeLeft: surfXL - rowGap / 2 - meanX(electrodes.left),
             planeRight: surfXR + rowGap / 2 - meanX(electrodes.right),
         })
@@ -448,7 +450,7 @@ export function createWaterSlab({
             for (const k of ['x', 'y', 'q', 'sigma']) if (!Number.isFinite(p[k])) throw new RangeError(`probe ${k} must be finite`);
             coulomb.probe = { x: p.x, y: p.y, q: p.q, sigma: p.sigma };
         }
-        if (cpm) cpm.update(store, sim);
+        if (cpm) { cpm.invalidate(); pairs.invalidateFar(); }
     };
 
     const initVelocities = () => {

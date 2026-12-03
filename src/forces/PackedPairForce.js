@@ -63,6 +63,12 @@ export class PackedPairForce {
         }
     }
 
+    _buf(name, Type, length) {
+        let b = this[name];
+        if (!b || b.length < length) b = this[name] = new Type(Math.max(length, b ? b.length * 2 : 0));
+        return b;
+    }
+
     build(store, sim) {
         const t0 = performance.now();
         const { x, y, charge, count } = store;
@@ -73,8 +79,9 @@ export class PackedPairForce {
         const nx = Math.max(1, Math.floor(W / (rl / CELLS))), ny = Math.floor(H / (rl / CELLS));
         if (ny < 2 * CELLS + 1) throw new RangeError('height must be at least 3 times (cutoff + skin)');
         const cw = W / nx, ch = H / ny;
-        const cellOf = new Int32Array(count).fill(-1);
-        const cstart = new Int32Array(nx * ny + 1);
+        const nCells = nx * ny;
+        const cellOf = this._buf('_cellOf', Int32Array, count).fill(-1, 0, count);
+        const cstart = this._buf('_cstart', Int32Array, nCells + 1).fill(0, 0, nCells + 1);
         let n = 0;
         for (let i = 0; i < count; i++) {
             if (ljType[i] < 0 && charge[i] === 0 && !alwaysCharged[i]) continue;
@@ -84,18 +91,16 @@ export class PackedPairForce {
             n++;
         }
         for (let c = 0; c < nx * ny; c++) cstart[c + 1] += cstart[c];
-        const fill = cstart.slice(0, nx * ny);
-        const map = new Int32Array(n);
+        const fill = this._buf('_fill', Int32Array, nCells);
+        for (let c = 0; c < nCells; c++) fill[c] = cstart[c];
+        const map = this._buf('map', Int32Array, n);
         for (let i = 0; i < count; i++) if (cellOf[i] >= 0) map[fill[cellOf[i]]++] = i;
         this.n = n;
         this.map = map;
-        this.lx = new Float64Array(n); this.ly = new Float64Array(n); this.yp = new Float64Array(n);
-        this.lx0 = new Float64Array(n); this.ly0 = new Float64Array(n);
-        this.lq = new Float64Array(n);
-        this.lfx = new Float64Array(n); this.lfy = new Float64Array(n);
-        this.lffx = new Float64Array(n); this.lffy = new Float64Array(n);
+        for (const name of ['lx', 'ly', 'yp', 'lx0', 'ly0', 'lq', 'lfx', 'lfy', 'lffx', 'lffy']) this._buf(name, Float64Array, n);
         const lx = this.lx, ly = this.ly;
-        const lc = new Uint8Array(n), lt = new Int32Array(n), lm = new Int32Array(n), lfix = new Uint8Array(n), lcell = new Int32Array(n);
+        const lc = this._buf('_lc', Uint8Array, n), lt = this._buf('_lt', Int32Array, n), lm = this._buf('_lm', Int32Array, n);
+        const lfix = this._buf('_lfix', Uint8Array, n), lcell = this._buf('_lcell', Int32Array, n);
         for (let a = 0; a < n; a++) {
             const m = map[a];
             lx[a] = x[m]; ly[a] = y[m]; this.yp[a] = y[m]; this.lx0[a] = x[m]; this.ly0[a] = y[m];
@@ -103,9 +108,7 @@ export class PackedPairForce {
             lc[a] = charge[m] !== 0 || alwaysCharged[m] ? 1 : 0;
             lt[a] = ljType[m]; lm[a] = molId[m]; lfix[a] = anchored[m]; lcell[a] = cellOf[m];
         }
-        this.cStart = new Int32Array(n + 1);
-        this.fStart = new Int32Array(n + 1);
-        this.lStart = new Int32Array(n + 1);
+        this._buf('cStart', Int32Array, n + 1); this._buf('fStart', Int32Array, n + 1); this._buf('lStart', Int32Array, n + 1);
         let nC = 0, nF = 0, nL = 0;
         const nearLim = this.nearRadius > 0 ? (this.nearRadius + this.skin) ** 2 : Infinity;
         for (let a = 0; a < n; a++) {

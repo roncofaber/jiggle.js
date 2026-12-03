@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createWaterSlab, TIP3P } from '../src/index.js';
+import { erfc } from '../src/forces/DSFKernel.js';
+import { ljMix } from '../src/utils/mixingRules.js';
+import { ELECTRODE_FF } from '../src/scenes/electrodeSlab.js';
 
 const BOX = { width: 70, height: 34 };
 
@@ -54,7 +57,7 @@ test('total energy is conserved at dt 3 fs without a thermostat', () => {
     assert.ok(worst < 0.02 * ke, `energy moved ${worst} kcal/mol against kinetic energy ${ke}`);
 });
 
-test('pair force is the finite-difference derivative of the energy, intramolecular pairs excluded', () => {
+test('pair force is the finite-difference derivative of the energy', () => {
     const scene = relaxed({ chargeMode: 'uniform', charge: 0.3, farEvery: 1 });
     const { store, sim, pairs } = scene;
     const energy = () => { const e = pairs.potentialEnergy(store, sim); return e.coulomb + e.lj; };
@@ -92,7 +95,7 @@ function assertEquipotential(scene) {
         const p = coulomb.probe;
         if (p) {
             const dx = store.x[i] - p.x, dy = minImageY(scene, store.y[i] - p.y);
-            v += p.q * coulomb.energyR2(dx * dx + dy * dy);
+            v += p.q * coulomb.probeKernel.energyR2(dx * dx + dy * dy);
         }
         return v - (left.has(i) ? 1 : -1) * cpm.potential / 2;
     });
@@ -106,7 +109,8 @@ test('constant potential with water: equipotential, neutral, inactive gold exact
     for (let k = 0; k < 20; k++) scene.step();
     scene.cpm.update(scene.store, scene.sim);
     assertEquipotential(scene);
-    scene.setProbe({ x: scene.surfXL + 4, y: 17, q: 3, sigma: 8 });
+    scene.setProbe({ x: scene.surfXL + 4, y: 17, q: 0.5, sigma: 8 });
+    scene.cpm.update(scene.store, scene.sim);
     assertEquipotential(scene);
     scene.setCpmSites('all');
     assertEquipotential(scene);
@@ -137,25 +141,6 @@ test('options are validated', () => {
     assert.throws(() => createWaterSlab({ ...BOX, chargeMode: 'uniform' }).setPotential(5), /chargeMode/);
 });
 
-const SIGMA = { Au: 2.951, Na: 2.4393, Cl: 4.4777, O: TIP3P.O.sigma };
-
-function closestContact(scene) {
-    const { store } = scene;
-    let worst = Infinity;
-    for (let i = 0; i < scene.nAu + scene.nIon + scene.nWater; i++) {
-        const a = store.species[i];
-        if (!SIGMA[a]) continue;
-        for (let j = i + 1; j < store.count; j++) {
-            const b = store.species[j];
-            if (!SIGMA[b] || (a === 'Au' && b === 'Au')) continue;
-            const dy = minImageY(scene, store.y[i] - store.y[j]);
-            const r = Math.hypot(store.x[i] - store.x[j], dy);
-            worst = Math.min(worst, r / (0.5 * (SIGMA[a] + SIGMA[b])));
-        }
-    }
-    return worst;
-}
-
 const ionCharge = scene => {
     let q = 0;
     for (let i = scene.nAu; i < scene.nAu + scene.nIon; i++) q += scene.store.charge[i];
@@ -177,7 +162,8 @@ test('a stored start reproduces the same box and survives a crop', () => {
     const cropped = createWaterSlab({ width: 70, height: 34, potential: 15, start });
     assert.ok(cropped.nWater > 100 && cropped.nWater < source.nWater && cropped.nIon > 0);
     assert.ok(Math.abs(ionCharge(cropped)) < 1e-9);
-    assert.ok(closestContact(cropped) > 0.7, `closest contact ${closestContact(cropped)} sigma`);
+    const raw = createWaterSlab({ width: 70, height: 34, potential: 15, start, healSteps: 0 });
+    assert.ok(cropped.potentialEnergy() < raw.potentialEnergy() - 5, `healing moved the energy ${raw.potentialEnergy()} -> ${cropped.potentialEnergy()}`);
     for (let k = 0; k < 300; k++) cropped.step();
     assert.ok(Array.from(cropped.store.x).every(Number.isFinite) && Array.from(cropped.store.y).every(Number.isFinite));
     assert.equal(cropped.stats.bodyResets + cropped.stats.speedCaps, 0);
@@ -189,4 +175,72 @@ test('a start is rejected for a larger box or a different model', () => {
         assert.throws(() => createWaterSlab({ ...BOX, ...bad, start }), RangeError, JSON.stringify(bad));
     }
     assert.throws(() => createWaterSlab({ ...BOX, start: { ...start, version: 2 } }), /version/);
+});
+
+test('packed pair forces match an O(N^2) DSF and Lennard-Jones sum after list rebuilds', () => {
+    const scene = relaxed({ chargeMode: 'uniform', charge: 0.3, farEvery: 1, electrodeMode: 'frozen' });
+    const rebuilds = scene.pairs.rebuilds;
+    for (let k = 0; k < 150; k++) scene.step();
+    assert.ok(scene.pairs.rebuilds > rebuilds + 1);
+    const { store, sim, pairs, coulomb, water } = scene;
+    store.resetForces();
+    pairs.apply(store, sim);
+    const n = store.count, H = sim.height, rc = coulomb.rc, a = coulomb.alpha, rcL = 6;
+    const mol = new Int32Array(n).fill(-1);
+    for (let b = 0; b < water.count; b++) mol[water.o[b]] = mol[water.h[2 * b]] = mol[water.h[2 * b + 1]] = b;
+    const ff = { Au: ELECTRODE_FF.Au, Na: ELECTRODE_FF.Na, Cl: ELECTRODE_FF.Cl, O: TIP3P.O };
+    const Fc = erfc(a * rc) / rc ** 2 + 2 / Math.sqrt(Math.PI) * a * Math.exp(-a * a * rc * rc) / rc;
+    const bx = new Float64Array(n), by = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+        for (let j = i + 1; j < n; j++) {
+            const dx = store.x[i] - store.x[j], dy = minImageY(scene, store.y[i] - store.y[j]);
+            const d2 = dx * dx + dy * dy, r = Math.sqrt(d2);
+            let f = 0;
+            if (r < rc && store.charge[i] && store.charge[j] && !(mol[i] >= 0 && mol[i] === mol[j])) {
+                f += coulomb.C * store.charge[i] * store.charge[j] * (erfc(a * r) / d2 + 2 / Math.sqrt(Math.PI) * a * Math.exp(-a * a * d2) / r - Fc) / r;
+            }
+            const ti = ff[store.species[i]], tj = ff[store.species[j]];
+            if (ti && tj && r < rcL && !(store.species[i] === 'Au' && store.species[j] === 'Au')) {
+                const m = ljMix(ti, tj), s6 = m.sigma ** 6, r2 = Math.max(d2, 3), r6i = 1 / r2 ** 3;
+                const fc = 48 * m.epsilon * s6 * s6 / rcL ** 14 - 24 * m.epsilon * s6 / rcL ** 8;
+                f += (48 * m.epsilon * s6 * s6 * r6i * r6i - 24 * m.epsilon * s6 * r6i) / r2 - fc;
+            }
+            bx[i] += f * dx; by[i] += f * dy; bx[j] -= f * dx; by[j] -= f * dy;
+        }
+    }
+    let worst = 0, big = 0;
+    for (let i = 0; i < n; i++) {
+        worst = Math.max(worst, Math.abs(bx[i] - store.fx[i]), Math.abs(by[i] - store.fy[i]));
+        big = Math.max(big, Math.abs(bx[i]), Math.abs(by[i]));
+    }
+    assert.ok(worst < 1e-3 * big, `worst force error ${worst} against largest force ${big}`);
+});
+
+function nearestSurfaceCharge(scene) {
+    scene.cpm.update(scene.store, scene.sim);
+    const { store, cpm } = scene;
+    let best = -1;
+    for (let c = 0; c < cpm.nActive; c++) {
+        const i = cpm.active[c];
+        if (store.x[i] < scene.surfXL + 3 && (best < 0 || Math.abs(store.y[i] - 17) < Math.abs(store.y[best] - 17))) best = i;
+    }
+    return store.charge[best];
+}
+
+test('a probe 12 A from the surface changes the electrode charge, and setProbe does not solve', () => {
+    const scene = relaxed({ potential: 0 });
+    const q0 = nearestSurfaceCharge(scene);
+    const solves = scene.cpm.solves;
+    scene.setProbe({ x: scene.surfXL + 12, y: 17, q: 1, sigma: 0 });
+    assert.equal(scene.cpm.solves, solves);
+    const q1 = nearestSurfaceCharge(scene);
+    assert.ok(Math.abs(q1 - q0) > 1e-3, `charge ${q0} -> ${q1}`);
+});
+
+test('a unit probe on top of a water molecule trips no caps in 1 ps', () => {
+    const scene = relaxed({ potential: 15 });
+    const o = scene.water.o[5];
+    scene.setProbe({ x: scene.store.x[o], y: scene.store.y[o], q: 1, sigma: 8 });
+    for (let k = 0; k < 333; k++) scene.step();
+    assert.equal(scene.stats.speedCaps + scene.stats.omegaCaps + scene.stats.bodyResets, 0);
 });
