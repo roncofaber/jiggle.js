@@ -61,6 +61,22 @@ test('SlabBoundary: wraps y, reflects x, minimum image only along y', () => {
     assert.equal(mi[0], 90); assert.equal(mi[1], 5);
 });
 
+test('SlabBoundary: folds repeated x reflections and resets non-finite positions', () => {
+    const sim = new Simulation({ count: 1, width: 100, height: 50, boundary: new SlabBoundary() });
+    const s = sim.store;
+    s.x[0] = 550; s.y[0] = 25; s.vx[0] = 1; s.vy[0] = 1;
+    sim.boundary.applyPosition(s, 0, sim);
+    assert.equal(s.x[0], 50); assert.equal(s.vx[0], -1);
+
+    s.y[0] = Infinity; s.vy[0] = 1;
+    sim.boundary.applyPosition(s, 0, sim);
+    assert.equal(s.y[0], 25); assert.equal(s.vy[0], 0);
+
+    s.x[0] = Infinity; s.vx[0] = 1;
+    sim.boundary.applyPosition(s, 0, sim);
+    assert.equal(s.x[0], 50); assert.equal(s.vx[0], 0);
+});
+
 test('SlabBoundary: LJForce pairs across y but not across x', () => {
     const lj = () => new LJForce({ species: { A: { epsilon: 1, sigma: 3 } } });
     const a = new Simulation({ count: 0, width: 100, height: 50, boundary: new SlabBoundary() });

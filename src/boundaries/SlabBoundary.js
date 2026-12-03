@@ -6,9 +6,22 @@ export class SlabBoundary {
     }
 
     applyPosition(store, i, sim) {
-        while (store.x[i] < 0)         { store.x[i] = -store.x[i];                 store.vx[i] =  Math.abs(store.vx[i]); }
-        while (store.x[i] > sim.width) { store.x[i] = 2 * sim.width - store.x[i]; store.vx[i] = -Math.abs(store.vx[i]); }
-        store.y[i] = ((store.y[i] % sim.height) + sim.height) % sim.height;
+        const x = store.x[i];
+        if (Number.isFinite(x)) {
+            const period = 2 * sim.width;
+            const fold = ((x % period) + period) % period;
+            store.x[i] = fold > sim.width ? period - fold : fold;
+            if (fold > sim.width) store.vx[i] = -store.vx[i];
+        } else {
+            store.x[i] = sim.width / 2;
+            store.vx[i] = 0;
+        }
+        if (Number.isFinite(store.y[i])) {
+            store.y[i] = ((store.y[i] % sim.height) + sim.height) % sim.height;
+        } else {
+            store.y[i] = sim.height / 2;
+            store.vy[i] = 0;
+        }
     }
 
     // Returns a reused Float64Array - read immediately, do not store the reference.
