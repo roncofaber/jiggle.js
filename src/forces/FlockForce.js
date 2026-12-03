@@ -2,24 +2,29 @@ import { CellGrid } from '../utils/CellGrid.js';
 
 // Boid-style flocking: separation (avoid crowding), alignment (match heading),
 // cohesion (steer toward group centre).  Uses CellGrid for O(n) pair detection.
+//
+// Runs in the Langevin (O) slot so that weights act as direct per-step velocity
+// changes, not as forces attenuated by FORCE_CONV.  At typical thermal velocities
+// (~0.02 Å/fs at 300 K) the default weights give gentle, responsive boid behaviour.
 export class FlockForce {
     constructor({
         perceptionRadius = 80,
         separationRadius = 25,
-        separationWeight = 0.25,
-        alignmentWeight  = 0.08,
-        cohesionWeight   = 0.04,
+        separationWeight = 0.002,
+        alignmentWeight  = 0.1,
+        cohesionWeight   = 0.0002,
     } = {}) {
         this.perceptionRadius = perceptionRadius;
         this.separationRadius = separationRadius;
         this.separationWeight = separationWeight;
         this.alignmentWeight  = alignmentWeight;
         this.cohesionWeight   = cohesionWeight;
+        this.isLangevin = true;
         this._grid = new CellGrid();
     }
 
     apply(store, sim) {
-        const { x, y, vx, vy, fx, fy, count } = store;
+        const { x, y, vx, vy, count } = store;
         if (count < 2) return;
 
         const { perceptionRadius: pr, separationRadius: sr,
@@ -69,15 +74,15 @@ export class FlockForce {
             const bi = i * 7;
             const nb = buf[bi + 6];
 
-            fx[i] += sw * buf[bi    ];
-            fy[i] += sw * buf[bi + 1];
+            vx[i] += sw * buf[bi    ];
+            vy[i] += sw * buf[bi + 1];
 
             if (nb > 0) {
                 const invNb = 1 / nb;
-                fx[i] += cw * buf[bi + 4] * invNb;
-                fy[i] += cw * buf[bi + 5] * invNb;
-                fx[i] += aw * (buf[bi + 2] * invNb - vx[i]);
-                fy[i] += aw * (buf[bi + 3] * invNb - vy[i]);
+                vx[i] += cw * buf[bi + 4] * invNb;
+                vy[i] += cw * buf[bi + 5] * invNb;
+                vx[i] += aw * (buf[bi + 2] * invNb - vx[i]);
+                vy[i] += aw * (buf[bi + 3] * invNb - vy[i]);
             }
         }
     }

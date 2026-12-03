@@ -2,6 +2,18 @@ import { ParticleStore }     from './ParticleStore.js';
 import { PeriodicBoundary }  from '../boundaries/PeriodicBoundary.js';
 import { FORCE_CONV, KB }    from '../utils/units.js';
 
+// Box-Muller Gaussian sampler (mean=0, std=1)
+let _spare = null;
+function randG() {
+    if (_spare !== null) { const s = _spare; _spare = null; return s; }
+    let u, v;
+    do { u = Math.random(); } while (u === 0);
+    do { v = Math.random(); } while (v === 0);
+    const mag = Math.sqrt(-2 * Math.log(u));
+    _spare = mag * Math.sin(2 * Math.PI * v);
+    return       mag * Math.cos(2 * Math.PI * v);
+}
+
 export class Simulation {
     constructor({ count = 60, width = 800, height = 600, boundary = new PeriodicBoundary(), maxSpeed = 50, dt = 1 } = {}) {
         this.width           = width;
@@ -151,6 +163,27 @@ export class Simulation {
     temperature() {
         const n = this.store.count;
         return n ? this.kineticEnergy() / (n * KB * FORCE_CONV) : 0;
+    }
+
+    // Assign velocities from the Maxwell-Boltzmann distribution at `temperature` K.
+    // Each component drawn from N(0, √(kBT/m)).  COM velocity is zeroed afterward
+    // so the system starts with no bulk drift.
+    initVelocities(temperature) {
+        const { vx, vy, mass, count } = this.store;
+        const kBT = KB * temperature * FORCE_CONV; // amu·(Å/fs)²
+        for (let i = 0; i < count; i++) {
+            const sig = Math.sqrt(kBT / mass[i]);
+            vx[i] = sig * randG();
+            vy[i] = sig * randG();
+        }
+        // subtract COM velocity
+        let px = 0, py = 0, M = 0;
+        for (let i = 0; i < count; i++) { px += mass[i] * vx[i]; py += mass[i] * vy[i]; M += mass[i]; }
+        if (M > 0) {
+            const vcx = px / M, vcy = py / M;
+            for (let i = 0; i < count; i++) { vx[i] -= vcx; vy[i] -= vcy; }
+        }
+        return this;
     }
 
     // ── Resize ────────────────────────────────────────────────────────

@@ -234,7 +234,7 @@
     <div id="tab-physics" class="tab-panel">
         <div class="tab-content">
             <div class="sub-label">THERMAL</div>
-            <div class="row">
+            <div class="row" id="row-kbt">
                 <span class="row-label">T (K)</span>
                 <input type="range" id="kbt" min="0" max="2000" step="10" value="300">
                 <input type="number" class="row-val" id="v-kbt" value="300">
@@ -246,6 +246,7 @@
                     <option value="berendsen">Berendsen</option>
                     <option value="andersen">Andersen</option>
                     <option value="nosehoovert">Nosé-Hoover</option>
+                    <option value="none">None (NVE)</option>
                 </select>
             </div>
             <div class="row" id="row-gamma">
@@ -331,18 +332,18 @@
             </div>
             <div class="row">
                 <span class="row-label">separation</span>
-                <input type="range" id="fl-sep" min="0" max="1" step="0.01" value="0.25">
-                <input type="number" class="row-val" id="v-fl-sep" value="0.25">
+                <input type="range" id="fl-sep" min="0" max="0.02" step="0.001" value="0.002">
+                <input type="number" class="row-val" id="v-fl-sep" value="0.002">
             </div>
             <div class="row">
                 <span class="row-label">alignment</span>
-                <input type="range" id="fl-ali" min="0" max="0.5" step="0.005" value="0.08">
-                <input type="number" class="row-val" id="v-fl-ali" value="0.08">
+                <input type="range" id="fl-ali" min="0" max="0.5" step="0.01" value="0.1">
+                <input type="number" class="row-val" id="v-fl-ali" value="0.1">
             </div>
             <div class="row">
                 <span class="row-label">cohesion</span>
-                <input type="range" id="fl-coh" min="0" max="0.2" step="0.002" value="0.04">
-                <input type="number" class="row-val" id="v-fl-coh" value="0.04">
+                <input type="range" id="fl-coh" min="0" max="0.002" step="0.0001" value="0.0002">
+                <input type="number" class="row-val" id="v-fl-coh" value="0.0002">
             </div>
         </div>
     </div>
@@ -571,9 +572,9 @@ function restoreVars() {
     if (s.vxEnabled  != null) vortex.enabled        = s.vxEnabled;
     if (s.vxStrength != null) vortex.strength       = s.vxStrength;
     if (s.flEnabled  != null) flock.enabled          = s.flEnabled;
-    if (s.flSep      != null) flock.separationWeight = s.flSep;
-    if (s.flAli      != null) flock.alignmentWeight  = s.flAli;
-    if (s.flCoh      != null) flock.cohesionWeight   = s.flCoh;
+    if (s.flSep      != null) flock.separationWeight = Math.min(s.flSep, 0.02);
+    if (s.flAli      != null) flock.alignmentWeight  = Math.min(s.flAli, 0.5);
+    if (s.flCoh      != null) flock.cohesionWeight   = Math.min(s.flCoh, 0.002);
     if (s.mouseEnabled != null) mouse.enabled  = s.mouseEnabled;
     if (s.mouseStr     != null) mouse.strength = s.mouseStr;
     if (s.mouseDist    != null) mouse.dist     = s.mouseDist;
@@ -670,6 +671,7 @@ function buildSim() {
     s.addForce(thermal).addForce(berendsen).addForce(andersen).addForce(noseHoover)
      .addForce(lj).addForce(mouse).addForce(gravity)
      .addForce(boundary_f).addForce(attractor).addForce(vortex).addForce(flock);
+    s.initVelocities(thermal.temperature);
     return s;
 }
 function rebuildLJ() {
@@ -967,6 +969,7 @@ wire('box-h',        v => { boxH = v; sim.resize(sim.width, boxH); clampView(); 
 wire('lj-cutoff',    v => { ljCutoff = v; rebuildLJ(); });
 wire('kbt',          v => {
     thermal.temperature = berendsen.temperature = andersen.temperature = noseHoover.temperature = v;
+    if (noseHoover.enabled) noseHoover.xi = 0; // prevent xi mismatch stall on T change
 });
 wire('gamma',        v => thermal.gamma           = v);
 wire('thermo-tau',   v => { berendsen.tau = v; noseHoover.tau = v; });
@@ -981,6 +984,7 @@ function setThermostat(t) {
     document.getElementById('row-gamma').style.display = t === 'langevin'    ? '' : 'none';
     document.getElementById('row-tau').style.display   = (t === 'berendsen' || t === 'nosehoovert') ? '' : 'none';
     document.getElementById('row-nu').style.display    = t === 'andersen'    ? '' : 'none';
+    document.getElementById('row-kbt').style.display   = t === 'none'        ? 'none' : '';
 }
 document.getElementById('thermo-type').addEventListener('change', e => { setThermostat(e.target.value); saveState(); });
 wire('steps',        v => { stepsPerFrame = v; clock.stepsPerSecond = v * 60; });

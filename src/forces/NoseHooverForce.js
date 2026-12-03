@@ -9,15 +9,24 @@
 //   2. recompute KE, then xi += dt · (2·KE − N_f·kBT_amu) / Q
 //   3. scale v by exp(-xi · dt/2)
 //
+// Stability: xi is clamped to ±10/tau after each update.  In equilibrium
+// |xi| ~ O(1/tau), so the clamp has a ≥10× margin and never activates;
+// during transients (LJ blow-up, cold start) it bounds the velocity scaling
+// per half-sub-step to exp(10·dts/(2·tau)) ≈ 1 + small, preventing the
+// freeze cycle where xi → ±∞ zeros all velocities for thousands of steps.
+//
 // Parameters:
 //   temperature  — target temperature in Kelvin
 //   tau          — relaxation time in fs; characteristic oscillation period ≈ 2π·tau
+//   nRespa       — number of NH sub-steps per O slot (default 4); more sub-steps keep
+//                  each velocity scaling small and prevent runaway when xi is large.
 import { KB, FORCE_CONV } from '../utils/units.js';
 
 export class NoseHooverForce {
-    constructor({ temperature = 300, tau = 100 } = {}) {
+    constructor({ temperature = 300, tau = 100, nRespa = 4 } = {}) {
         this.temperature = temperature; // K
         this.tau         = tau;         // fs
+        this.nRespa      = nRespa;
         this.xi          = 0;           // thermostat friction, 1/fs
         this.isLangevin  = true;
         this.enabled     = false;
@@ -28,19 +37,37 @@ export class NoseHooverForce {
         const dt    = sim?.dt ?? 1;
         const Nf    = 2 * count;                           // DOF in 2D
         const kBT_a = KB * this.temperature * FORCE_CONV; // kBT in [amu·Å²/fs²]
-        const Q     = Nf * kBT_a * this.tau * this.tau;   // thermostat mass [amu·Å²]
 
-        // first half-friction kick
-        const s1 = Math.exp(-this.xi * 0.5 * dt);
-        for (let i = 0; i < count; i++) { vx[i] *= s1; vy[i] *= s1; }
+        // T = 0: freeze all velocities and reset xi; Q = 0 would cause NaN otherwise.
+        if (kBT_a < 1e-30) {
+            this.xi = 0;
+            for (let i = 0; i < count; i++) { vx[i] = 0; vy[i] = 0; }
+            return;
+        }
 
-        // update xi from current KE
-        let KE = 0;
-        for (let i = 0; i < count; i++) KE += 0.5 * mass[i] * (vx[i] * vx[i] + vy[i] * vy[i]);
-        this.xi += dt * (2 * KE - Nf * kBT_a) / Q;
+        const Q      = Nf * kBT_a * this.tau * this.tau;  // thermostat mass [amu·Å²]
+        const n      = this.nRespa;
+        const dts    = dt / n;                             // sub-step size
+        const xiMax  = 10 / this.tau;                      // runaway guard; equilibrium |xi| << xiMax
 
-        // second half-friction kick
-        const s2 = Math.exp(-this.xi * 0.5 * dt);
-        for (let i = 0; i < count; i++) { vx[i] *= s2; vy[i] *= s2; }
+        // Clamp any xi that arrived in a bad state before the first sub-step.
+        if (this.xi >  xiMax) this.xi =  xiMax;
+        if (this.xi < -xiMax) this.xi = -xiMax;
+
+        // v-NHVE with nRespa sub-steps: keeps each half-step scaling exp(±|xi|·dts/2)
+        // small and prevents the single-step runaway that occurs when xi is large.
+        for (let r = 0; r < n; r++) {
+            const s1 = Math.exp(-this.xi * 0.5 * dts);
+            for (let i = 0; i < count; i++) { vx[i] *= s1; vy[i] *= s1; }
+
+            let KE = 0;
+            for (let i = 0; i < count; i++) KE += 0.5 * mass[i] * (vx[i] * vx[i] + vy[i] * vy[i]);
+            this.xi += dts * (2 * KE - Nf * kBT_a) / Q;
+            if (this.xi >  xiMax) this.xi =  xiMax;
+            if (this.xi < -xiMax) this.xi = -xiMax;
+
+            const s2 = Math.exp(-this.xi * 0.5 * dts);
+            for (let i = 0; i < count; i++) { vx[i] *= s2; vy[i] *= s2; }
+        }
     }
 }

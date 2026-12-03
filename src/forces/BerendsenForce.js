@@ -23,7 +23,10 @@ export class BerendsenForce {
         for (let i = 0; i < count; i++) KE += 0.5 * mass[i] * (vx[i] * vx[i] + vy[i] * vy[i]);
         if (KE < 1e-30) return;
         const KE_target = count * KB * this.temperature * FORCE_CONV; // [amu·(Å/fs)²]
-        const lam = Math.sqrt(Math.max(0, 1 + (dt / this.tau) * (KE_target / KE - 1)));
+        // Exact solution of dT/dt = (T_target − T)/τ — always real and positive,
+        // unlike the Euler form (1 + dt/τ·(KE_target/KE − 1)) which can go negative.
+        const decay = Math.exp(-dt / this.tau);
+        const lam   = Math.sqrt(decay + (1 - decay) * (KE_target / KE));
         for (let i = 0; i < count; i++) { vx[i] *= lam; vy[i] *= lam; }
     }
 }
