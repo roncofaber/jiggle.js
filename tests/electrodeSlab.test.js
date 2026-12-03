@@ -261,6 +261,15 @@ test('constant-potential sites follow the gold atoms across the surface plane', 
     assertEquipotential(scene);
 });
 
+test('a failed solve still zeroes gold that left the charged set', () => {
+    const scene = potentialScene({ cpmSites: 'all' });
+    const { store } = scene;
+    store.charge[[...Array(store.count).keys()].find(i => store.species[i] === 'Na')] = NaN;
+    scene.setCpmSites('surface');
+    assert.equal(scene.cpm.failures, 1);
+    assert.equal(store.charge[scene.electrodes.left[0]], 0);
+});
+
 test('cpmSites all charges every gold atom and neutrality holds', () => {
     assert.throws(() => createElectrodeSlab({ ...BOX, chargeMode: 'potential', cpmSites: 'some' }), RangeError);
     const scene = potentialScene({ cpmSites: 'all' });

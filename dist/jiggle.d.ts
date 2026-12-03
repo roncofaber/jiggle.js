@@ -322,13 +322,14 @@ export class ConstantPotential {
     iterations: number;
     failures: number;
     sites: 'surface' | 'all';
+    planeLeft: number;
+    planeRight: number;
     active: Int32Array;
     nActive: number;
     siteChanges: number;
     setSites(mode: 'surface' | 'all'): void;
     constructor(options: ConstantPotentialOptions);
     setPotential(dV: number): void;
-    setCpmSites(mode: 'surface' | 'all'): void;
     update(store: ParticleStore, sim: Simulation): void;
     apply(store: ParticleStore, sim: Simulation): void;
 }

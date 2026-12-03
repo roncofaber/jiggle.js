@@ -2,11 +2,14 @@
 
 ## [0.5.0]
 
+### Breaking
+- `ConstantPotential` takes all gold of each electrode in `left` and `right` plus required `planeLeft` and `planeRight`, and recomputes the charged set at every update. Upgrade: pass every gold index and the plane offsets from each electrode's mean x (see the README).
+
 ### Added
 - Electrode scene option `cpmSites` (`'surface'` default, `'all'`) and the `setCpmSites(mode)` method.
 
 ### Changed
-- `ConstantPotential` takes all gold of each electrode plus `sites`, `planeLeft` and `planeRight`, and recomputes the charged set at every update from the current positions; gold outside it has charge exactly 0.
+- Gold outside the charged set has charge exactly 0.
 
 ## [0.4.0]
 

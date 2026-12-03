@@ -76,6 +76,7 @@ export class ConstantPotential {
         }
         const m = this._selectSites(store);
         const { charge } = store;
+        for (let a = 0; a < this.n; a++) if (!this._mask[a]) charge[this.gold[a]] = 0;
         if (m === 0) {
             for (let a = 0; a < this.n; a++) charge[this.gold[a]] = 0;
             this._stale = false;
@@ -126,7 +127,7 @@ export class ConstantPotential {
         let m = 0, changed = false;
         for (let a = 0; a < n; a++) {
             const xi = x[gold[a]];
-            const on = all || (a < nLeft ? xi > comL : xi < comR) ? 1 : 0;
+            const on = (all || (a < nLeft ? xi > comL : xi < comR)) ? 1 : 0;
             if (on !== mask[a]) {
                 changed = true;
                 mask[a] = on;
