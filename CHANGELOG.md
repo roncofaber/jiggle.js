@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+- The electrode scene's probe repulsion no longer acts on gold atoms; the probe's Coulomb term still does.
+
 ## [0.4.0]
 
 ### Added

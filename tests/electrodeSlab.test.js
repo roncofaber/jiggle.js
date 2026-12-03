@@ -268,3 +268,24 @@ test('setPotential re-solves the charges and relax still runs', () => {
     scene.relax(50);
     assertFinite(scene.store);
 });
+
+test('probe repulsion skips gold but still pushes ions', () => {
+    const scene = createElectrodeSlab({ ...BOX, pairsPerWater: 1 / 6 });
+    const { store, coulomb, sim } = scene;
+    const au = scene.electrodes.left.at(-1);
+    const ion = [...Array(store.count).keys()].find(i => store.species[i] === 'Na');
+    const force = i => {
+        store.resetForces();
+        coulomb.apply(store, sim);
+        return [store.fx[i], store.fy[i]];
+    };
+    const push = i => {
+        const [bx, by] = force(i);
+        coulomb.probe = { x: store.x[i] + 1, y: store.y[i], q: 0, sigma: 5 };
+        const [fx, fy] = force(i);
+        coulomb.probe = null;
+        return Math.hypot(fx - bx, fy - by);
+    };
+    assert.equal(push(au), 0);
+    assert.ok(push(ion) > 1);
+});

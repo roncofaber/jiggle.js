@@ -109,6 +109,7 @@ export function createElectrodeSlab({
 
     const lj = new LJForce({ species: ELECTRODE_FF, cutoff: ljCutoff, skin: ljSkin });
     const coulomb = new ScreenedCoulomb2DForce({ coupling, lambda });
+    coulomb.probeRepulsionSkip = new Set([...electrodes.left, ...electrodes.right]);
     const thermostat = new ThermalForce({ temperature, gamma });
     const cpm = chargeMode === 'potential'
         ? new ConstantPotential({ coulomb, left: electrodes.left, right: electrodes.right, potential, every: cpmEvery })

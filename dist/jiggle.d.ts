@@ -287,6 +287,7 @@ export interface ScreenedCoulomb2DForceOptions {
 export class ScreenedCoulomb2DForce {
     rc: number;
     probe: { x: number; y: number; q: number; sigma: number } | null;
+    probeRepulsionSkip: Set<number> | null;
     constructor(options: ScreenedCoulomb2DForceOptions);
     fOverR(r2: number): number;
     energy(r: number): number;

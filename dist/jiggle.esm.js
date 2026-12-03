@@ -1299,6 +1299,7 @@ class ScreenedCoulomb2DForce {
         for (let k = 0; k <= tableSize + 1; k++) this.eTable[k] = this.energy(Math.sqrt(k / tableSize * this.rc2));
         this.sites  = [];
         this.probe  = null;
+        this.probeRepulsionSkip = null;
     }
 
     energyR2(r2) {
@@ -1412,7 +1413,7 @@ class ScreenedCoulomb2DForce {
                 fx[i] += f * dx; fy[i] += f * dy;
             }
             const s = p.sigma;
-            if (d2 < s * s) {
+            if (d2 < s * s && !this.probeRepulsionSkip?.has(i)) {
                 const d = Math.sqrt(d2) || 0.1;
                 const f = 2.0 * (s - d) / d;
                 fx[i] += f * dx; fy[i] += f * dy;
@@ -2445,6 +2446,7 @@ function createElectrodeSlab({
 
     const lj = new LJForce({ species: ELECTRODE_FF, cutoff: ljCutoff, skin: ljSkin });
     const coulomb = new ScreenedCoulomb2DForce({ coupling, lambda });
+    coulomb.probeRepulsionSkip = new Set([...electrodes.left, ...electrodes.right]);
     const thermostat = new ThermalForce({ temperature, gamma });
     const cpm = chargeMode === 'potential'
         ? new ConstantPotential({ coulomb, left: electrodes.left, right: electrodes.right, potential, every: cpmEvery })
