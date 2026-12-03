@@ -3029,6 +3029,72 @@
         return mag * Math.cos(2 * Math.PI * v);
     }
 
+    const STATE_VERSION = 1;
+    const OVERLAP = 0.7;
+
+    function validateStart(start, p) {
+        if (!start || typeof start !== 'object') throw new TypeError('start must be an object from exportState()');
+        if (start.version !== STATE_VERSION) throw new RangeError(`Unsupported start version: ${start.version}`);
+        for (const k of ['latticeA', 'auLayers', 'waterScale', 'ionScale']) {
+            if (start[k] !== p[k]) throw new RangeError(`start was built with ${k} ${start[k]}, not ${p[k]}`);
+        }
+        if (!(start.width > 0 && start.height > 0)) throw new RangeError('start has no box');
+        if (p.width > start.width || p.height > start.height) {
+            throw new RangeError(`Box ${p.width} x ${p.height} is larger than the start ${start.width} x ${start.height}`);
+        }
+        const { water, ions, ionSpecies } = start;
+        if (!Array.isArray(water) || water.length % 3 || !Array.isArray(ions) || !Array.isArray(ionSpecies) || ions.length !== 2 * ionSpecies.length) {
+            throw new RangeError('start has malformed water or ion lists');
+        }
+        if (ionSpecies.some(k => k !== 'Na' && k !== 'Cl')) throw new RangeError('start has an unknown ion species');
+        if (![...water, ...ions].every(Number.isFinite)) throw new RangeError('start has non-finite coordinates');
+    }
+
+    function cropStart(start, { width, height, xMin, xMax, gold }) {
+        const half = width / 2, shift = width - start.width;
+        const mapX = x => x < half ? x : x >= start.width - half ? x + shift : null;
+        const items = [];
+        for (let m = 0; m < start.water.length; m += 3) {
+            const x = mapX(start.water[m]), y = start.water[m + 1];
+            if (x !== null && y >= 0 && y < height) items.push({ kind: 'W', x, y, theta: start.water[m + 2] });
+        }
+        start.ionSpecies.forEach((kind, n) => {
+            const x = mapX(start.ions[2 * n]), y = start.ions[2 * n + 1];
+            if (x !== null && y >= 0 && y < height) items.push({ kind, x, y });
+        });
+        const typeOf = it => LJ_INDEX[it.kind === 'W' ? 'O' : it.kind];
+        const alive = new Uint8Array(items.length).fill(1);
+        const close = (a, b, dx, dy) => {
+            dy -= height * Math.round(dy / height);
+            const r = OVERLAP * 0.5 * (LJ_TYPES[a].sigma + LJ_TYPES[b].sigma);
+            return dx * dx + dy * dy < r * r;
+        };
+        items.forEach((it, i) => {
+            const t = typeOf(it);
+            if (it.x < xMin || it.x > xMax) { alive[i] = 0; return; }
+            for (const g of gold) if (close(t, 0, it.x - g.x, it.y - g.y)) { alive[i] = 0; break; }
+        });
+        for (let i = 0; i < items.length; i++) {
+            if (!alive[i]) continue;
+            for (let j = i + 1; j < items.length; j++) {
+                if (!alive[j] || !alive[i]) continue;
+                const a = items[i], b = items[j];
+                if (!close(typeOf(a), typeOf(b), a.x - b.x, a.y - b.y)) continue;
+                if (a.kind !== 'W' && b.kind === 'W') alive[j] = 0; else alive[i] = 0;
+            }
+        }
+        const waterPos = [], ionList = [];
+        items.forEach((it, i) => { if (alive[i]) (it.kind === 'W' ? waterPos : ionList).push(it); });
+        const excess = ionList.filter(it => it.kind === 'Na').length - ionList.filter(it => it.kind === 'Cl').length;
+        if (excess !== 0) {
+            const species = excess > 0 ? 'Na' : 'Cl';
+            const drop = new Set(ionList.filter(it => it.kind === species)
+                .sort((p, q) => Math.abs(p.x - half) - Math.abs(q.x - half)).slice(0, Math.abs(excess)));
+            return { waterPos, ionList: ionList.filter(it => !drop.has(it)) };
+        }
+        return { waterPos, ionList };
+    }
+
     const positive = (name, v) => {
         if (!Number.isFinite(v) || v <= 0) throw new RangeError(`${name} must be finite and positive`);
     };
@@ -3049,6 +3115,7 @@
         electrodeMode = 'anchored', charge = 0.5,
         chargeMode = 'potential', potential = 0, cpmEvery = 4, cpmSites = 'surface',
         ionBin = 1.0, waterBin = 0.5, window = 900,
+        start = null, healSteps = null,
     } = {}) {
         for (const [name, v] of Object.entries({ width, height, dt, latticeA, coulombCutoff, ljCutoff, maxSpeed, ionMassScale })) positive(name, v);
         for (const [name, v] of Object.entries({ temperature, gamma, ionGamma, waterDensity, pairsPerWater, waterScale, ionScale, skin, nearRadius })) nonNegative(name, v);
@@ -3058,6 +3125,8 @@
         if (!['uniform', 'potential'].includes(chargeMode)) throw new RangeError(`Unknown charge mode: ${chargeMode}`);
         if (!['surface', 'all'].includes(cpmSites)) throw new RangeError(`Unknown cpmSites: ${cpmSites}`);
         if (!['anchored', 'frozen', 'recenter'].includes(electrodeMode)) throw new RangeError(`Unknown electrode mode: ${electrodeMode}`);
+        if (healSteps !== null) nonNegative('healSteps', healSteps);
+        if (start) validateStart(start, { width, height, latticeA, auLayers, waterScale, ionScale });
         if (height < 3 * (Math.max(coulombCutoff, ljCutoff) + skin)) {
             throw new RangeError('height must be at least 3 times (largest cutoff + skin)');
         }
@@ -3088,30 +3157,41 @@
         for (let layer = 0; layer < auLayers; layer++) addAu(width - x0 - layer * rowGap, layer, 'right');
         const nAu = store.count;
 
-        const fx0 = surfXL + 2.6, fx1 = surfXR - 2.6;
-        const nW = Math.round((fx1 - fx0) * height * waterDensity), nPair = Math.round(nW * pairsPerWater);
-        const kinds = [];
-        for (let i = 0; i < nPair; i++) kinds.push('Na', 'Cl');
-        for (let i = 0; i < nW; i++) kinds.push('W');
-        for (let i = kinds.length - 1; i > 0; i--) {
-            const j = (Math.random() * (i + 1)) | 0;
-            [kinds[i], kinds[j]] = [kinds[j], kinds[i]];
+        let waterPos, ionList;
+        if (start) {
+            const gold = [];
+            for (let i = 0; i < nAu; i++) gold.push({ x: store.x[i], y: store.y[i] });
+            ({ waterPos, ionList } = cropStart(start, { width, height, xMin: surfXL, xMax: surfXR, gold }));
+        } else {
+            const fx0 = surfXL + 2.6, fx1 = surfXR - 2.6;
+            const nW0 = Math.round((fx1 - fx0) * height * waterDensity), nPair = Math.round(nW0 * pairsPerWater);
+            const kinds = [];
+            for (let i = 0; i < nPair; i++) kinds.push('Na', 'Cl');
+            for (let i = 0; i < nW0; i++) kinds.push('W');
+            for (let i = kinds.length - 1; i > 0; i--) {
+                const j = (Math.random() * (i + 1)) | 0;
+                [kinds[i], kinds[j]] = [kinds[j], kinds[i]];
+            }
+            const cols = Math.ceil(Math.sqrt(kinds.length * (fx1 - fx0) / height));
+            const rows = Math.ceil(kinds.length / cols);
+            const slot = n => ({
+                x: fx0 + ((n % cols) + 0.5 + (Math.random() - 0.5) * 0.3) * (fx1 - fx0) / cols,
+                y: (((n / cols) | 0) + 0.5 + (Math.random() - 0.5) * 0.3) * height / rows,
+            });
+            waterPos = [];
+            ionList = [];
+            kinds.forEach((kind, n) => {
+                const p = slot(n);
+                if (kind === 'W') waterPos.push(p); else ionList.push({ kind, ...p });
+            });
         }
-        const cols = Math.ceil(Math.sqrt(kinds.length * (fx1 - fx0) / height));
-        const rows = Math.ceil(kinds.length / cols);
-        const slot = n => ({
-            x: fx0 + ((n % cols) + 0.5 + (Math.random() - 0.5) * 0.3) * (fx1 - fx0) / cols,
-            y: (((n / cols) | 0) + 0.5 + (Math.random() - 0.5) * 0.3) * height / rows,
-        });
-        const waterPos = [];
-        kinds.forEach((kind, n) => {
-            const p = slot(n);
-            if (kind === 'W') { waterPos.push(p); return; }
+        const nW = waterPos.length;
+        for (const { kind, x: ix, y: iy } of ionList) {
             store.add({
-                ...p, mass: FF[kind].mass * ionMassScale, species: kind, radius: FF[kind].sigma / 2,
+                x: ix, y: iy, mass: FF[kind].mass * ionMassScale, species: kind, radius: FF[kind].sigma / 2,
                 charge: FF[kind].q * ionScale, fixed: false,
             });
-        });
+        }
         const nPoint = store.count;
         const nIon = nPoint - nAu;
 
@@ -3155,7 +3235,7 @@
         const { x: bx, y: by, theta: th, vx: bvx, vy: bvy, omega: om } = body;
         const cb = new Float64Array(nW), sb = new Float64Array(nW);
         const bfx = new Float64Array(nW), bfy = new Float64Array(nW), btau = new Float64Array(nW);
-        waterPos.forEach((p, b) => { bx[b] = p.x; by[b] = p.y; th[b] = Math.random() * 2 * Math.PI; });
+        waterPos.forEach((p, b) => { bx[b] = p.x; by[b] = p.y; th[b] = p.theta ?? Math.random() * 2 * Math.PI; });
         const siteIndex = (b, k) => k === 0 ? oIndex[b] : hIndex[2 * b + k - 1];
 
         const coulomb = new DSFKernel({ cutoff: coulombCutoff });
@@ -3393,11 +3473,40 @@
         computeForces();
         siteVelocities();
 
+        const relax = (steps = 3000) => {
+            const dt0 = sim.dt, g0 = state.gamma, gi0 = thermostat.gamma, mv0 = sim.maxSpeed, mo0 = state.maxOmega;
+            sim.dt = 0.5;
+            state.gamma = 0.1;
+            thermostat.gamma = 0.1;
+            sim.maxSpeed = 0.02;
+            state.maxOmega = 0.1;
+            try {
+                for (let k = 0; k < steps; k++) advance();
+            } finally {
+                sim.dt = dt0;
+                state.gamma = g0;
+                thermostat.gamma = gi0;
+                sim.maxSpeed = mv0;
+                state.maxOmega = mo0;
+            }
+            stats.speedCaps = stats.omegaCaps = stats.bodyResets = 0;
+        };
+
         const step = () => {
             advance();
             timeFs += sim.dt;
         };
         sim.step = step;
+
+        if (start) {
+            const cropped = width < start.width || height < start.height;
+            const steps = healSteps ?? (cropped ? 500 : 0);
+            if (steps > 0) {
+                relax(steps);
+                initVelocities();
+                siteVelocities();
+            }
+        }
 
         const kinetic = () => {
             let gold = 0, ions = 0, trans = 0, rot = 0, nGold = 0;
@@ -3414,28 +3523,21 @@
             return { gold: gold * c, ions: ions * c, trans: trans * c, rot: rot * c, nGold, total: (gold + ions + trans + rot) * c };
         };
 
+        const round = v => Math.round(v * 1000) / 1000;
+        const exportState = () => {
+            const water = [], ions = [], ionSpecies = [];
+            for (let b = 0; b < nW; b++) {
+                water.push(round(bx[b]), round(by[b]), round(((th[b] % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI)));
+            }
+            for (let i = nAu; i < nPoint; i++) { ionSpecies.push(store.species[i]); ions.push(round(x[i]), round(y[i])); }
+            return { version: STATE_VERSION, width, height, latticeA, auLayers, waterScale, ionScale, electrodeMode, water, ions, ionSpecies };
+        };
+
         return {
             sim, store, coulomb, pairs, cpm, thermostat, profiles, stats, state,
             water: body, electrodes, surfXL, surfXR, nAu, nIon, nWater: nW,
-            step, setCharge, setPotential, setCpmSites, setElectrodeMode, setProbe,
-            relax(steps = 3000) {
-                const dt0 = sim.dt, g0 = state.gamma, gi0 = thermostat.gamma, mv0 = sim.maxSpeed, mo0 = state.maxOmega;
-                sim.dt = 0.5;
-                state.gamma = 0.1;
-                thermostat.gamma = 0.1;
-                sim.maxSpeed = 0.02;
-                state.maxOmega = 0.1;
-                try {
-                    for (let k = 0; k < steps; k++) advance();
-                } finally {
-                    sim.dt = dt0;
-                    state.gamma = g0;
-                    thermostat.gamma = gi0;
-                    sim.maxSpeed = mv0;
-                    state.maxOmega = mo0;
-                }
-                stats.speedCaps = stats.omegaCaps = stats.bodyResets = 0;
-            },
+            step, exportState, setCharge, setPotential, setCpmSites, setElectrodeMode, setProbe,
+            relax,
             sample() {
                 profiles.ions.sample(store);
                 profiles.water.sample(store);

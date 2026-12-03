@@ -136,3 +136,57 @@ test('options are validated', () => {
     assert.throws(() => createWaterSlab({ ...BOX }).setCharge(0.5), /chargeMode/);
     assert.throws(() => createWaterSlab({ ...BOX, chargeMode: 'uniform' }).setPotential(5), /chargeMode/);
 });
+
+const SIGMA = { Au: 2.951, Na: 2.4393, Cl: 4.4777, O: TIP3P.O.sigma };
+
+function closestContact(scene) {
+    const { store } = scene;
+    let worst = Infinity;
+    for (let i = 0; i < scene.nAu + scene.nIon + scene.nWater; i++) {
+        const a = store.species[i];
+        if (!SIGMA[a]) continue;
+        for (let j = i + 1; j < store.count; j++) {
+            const b = store.species[j];
+            if (!SIGMA[b] || (a === 'Au' && b === 'Au')) continue;
+            const dy = minImageY(scene, store.y[i] - store.y[j]);
+            const r = Math.hypot(store.x[i] - store.x[j], dy);
+            worst = Math.min(worst, r / (0.5 * (SIGMA[a] + SIGMA[b])));
+        }
+    }
+    return worst;
+}
+
+const ionCharge = scene => {
+    let q = 0;
+    for (let i = scene.nAu; i < scene.nAu + scene.nIon; i++) q += scene.store.charge[i];
+    return q;
+};
+
+test('a stored start reproduces the same box and survives a crop', () => {
+    const source = relaxed({ width: 90, height: 40, potential: 15 });
+    const start = JSON.parse(JSON.stringify(source.exportState()));
+
+    const same = createWaterSlab({ width: 90, height: 40, potential: 15, start });
+    assert.equal(same.nWater, source.nWater);
+    assert.equal(same.nIon, source.nIon);
+    const back = same.exportState();
+    assert.equal(back.water.length, start.water.length);
+    for (const k of ['water', 'ions']) back[k].forEach((v, n) => assert.ok(Math.abs(v - start[k][n]) < 1.5e-3));
+    assert.deepEqual(back.ionSpecies, start.ionSpecies);
+
+    const cropped = createWaterSlab({ width: 70, height: 34, potential: 15, start });
+    assert.ok(cropped.nWater > 100 && cropped.nWater < source.nWater && cropped.nIon > 0);
+    assert.ok(Math.abs(ionCharge(cropped)) < 1e-9);
+    assert.ok(closestContact(cropped) > 0.7, `closest contact ${closestContact(cropped)} sigma`);
+    for (let k = 0; k < 300; k++) cropped.step();
+    assert.ok(Array.from(cropped.store.x).every(Number.isFinite) && Array.from(cropped.store.y).every(Number.isFinite));
+    assert.equal(cropped.stats.bodyResets + cropped.stats.speedCaps, 0);
+});
+
+test('a start is rejected for a larger box or a different model', () => {
+    const start = createWaterSlab({ width: 70, height: 34 }).exportState();
+    for (const bad of [{ width: 71 }, { height: 35 }, { waterScale: 0.8 }, { ionScale: 0.5 }, { latticeA: 3.3 }, { auLayers: 2 }]) {
+        assert.throws(() => createWaterSlab({ ...BOX, ...bad, start }), RangeError, JSON.stringify(bad));
+    }
+    assert.throws(() => createWaterSlab({ ...BOX, start: { ...start, version: 2 } }), /version/);
+});

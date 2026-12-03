@@ -223,6 +223,24 @@ export interface WaterSlabOptions {
     ionBin?: number;
     waterBin?: number;
     window?: number;
+    start?: WaterSlabState | null;
+    healSteps?: number | null;
+}
+
+export interface WaterSlabState {
+    version: number;
+    width: number;
+    height: number;
+    latticeA: number;
+    auLayers: number;
+    waterScale: number;
+    ionScale: number;
+    electrodeMode: ElectrodeMode;
+    /** Flat triples: centre of mass x, y and angle of each water. */
+    water: number[];
+    /** Flat pairs: x, y of each ion, in the order of ionSpecies. */
+    ions: number[];
+    ionSpecies: ('Na' | 'Cl')[];
 }
 
 export const TIP3P: {
@@ -275,6 +293,7 @@ export interface WaterSlabScene {
     setElectrodeMode(mode: ElectrodeMode): void;
     setProbe(p: { x: number; y: number; q: number; sigma: number } | null): void;
     relax(steps?: number): void;
+    exportState(): WaterSlabState;
     sample(): void;
     kinetic(): { gold: number; ions: number; trans: number; rot: number; nGold: number; total: number };
     temperatures(): { waterTrans: number; waterRot: number; ions: number; gold: number };
