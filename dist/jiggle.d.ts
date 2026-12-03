@@ -157,6 +157,7 @@ export interface ElectrodeSlabOptions {
     coupling?: number;
     lambda?: number;
     ljCutoff?: number;
+    ljSkin?: number;
     auLayers?: number;
     latticeA?: number;
     electrodeMode?: ElectrodeMode;
@@ -259,10 +260,13 @@ export interface LJForceOptions {
     cutoff?: number | null;
     minDistMult?: number;
     overrides?: Record<string, SpeciesParams>;
+    skin?: number;
 }
 
 export class LJForce {
     constructor(options?: LJForceOptions);
+    skin: number;
+    rebuilds: number;
     apply(store: ParticleStore, sim: Simulation, context?: object): void;
     potentialEnergy(store: ParticleStore, sim: Simulation): number;
 }

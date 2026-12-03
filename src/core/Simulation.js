@@ -134,6 +134,7 @@ export class Simulation {
     removeParticle(index) {
         const last = this.store.count - 1;
         for (const c of this.constraints) c.onRemove?.(index, last, this.store);
+        for (const f of this.forces) f.onRemove?.(index, last, this.store);
         this.store.remove(index);
         return this;
     }

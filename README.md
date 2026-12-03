@@ -196,6 +196,7 @@ new LJForce({
 | `species` | `{}` | Per-species `{ epsilon, sigma }` |
 | `cutoffMult` | `2.5` | Cutoff as a multiple of σ |
 | `overrides` | `{}` | Manual cross-pair params, keyed `'A-B'` |
+| `skin` | `0` | Verlet list skin in Å; `0` rebuilds the cell list every step, `> 0` reuses a pair list until a particle moves more than `skin / 2` |
 
 Mixing: `σ_AB = (σ_A + σ_B) / 2`, `ε_AB = √(ε_A × ε_B)`.
 
@@ -319,6 +320,7 @@ electrode.sample();
 | `coupling` | `2.0` | Coulomb coupling in kcal/mol |
 | `lambda` | `6.0` | Screening length in Å |
 | `ljCutoff` | `10` | Lennard-Jones cutoff in Å |
+| `ljSkin` | `1.5` | Lennard-Jones Verlet list skin in Å (`0` disables the list) |
 | `auLayers` | `3` | Gold layers per electrode |
 | `latticeA` | `3.28` | Gold lattice spacing in Å |
 | `electrodeMode` | `'anchored'` | `'anchored'`, `'frozen'`, or `'recenter'` |

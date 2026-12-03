@@ -329,3 +329,53 @@ test('Simulation: temperature ignores fixed particles', () => {
         assert.equal(sim.store.vy[i], 0);
     }
 });
+
+function ljPair(skin) {
+    let s = 7;
+    const rng = () => (s = (Math.imul(1664525, s) + 1013904223) >>> 0) / 0x100000000;
+    Math.random = rng;
+    const sim = new Simulation({ count: 0, width: 60, height: 40, dt: 1, boundary: new SlabBoundary() });
+    for (let i = 0; i < 160; i++) sim.store.add({ x: Math.random() * 60, y: Math.random() * 40, species: 'A', mass: 20 });
+    const lj = new LJForce({ species: { A: { epsilon: 0.05, sigma: 3 } }, skin });
+    sim.addForce(lj).addForce(new ThermalForce({ temperature: 300, gamma: 0.05 }));
+    const step = () => { Math.random = rng; sim.step(); };
+    return { sim, lj, step };
+}
+
+function maxAbs(a, b, n) {
+    let d = 0, m = 0;
+    for (let i = 0; i < n; i++) { d = Math.max(d, Math.abs(a[i] - b[i])); m = Math.max(m, Math.abs(a[i])); }
+    return [d, m];
+}
+
+// Same positions, both force paths: only summation order and Float32 storage (6e-8 relative per term) differ.
+function assertSameForces({ sim, lj }) {
+    const st = sim.store, n = st.count;
+    st.resetForces(); lj.apply(st, sim);
+    const fx = st.fx.slice(0, n), fy = st.fy.slice(0, n);
+    st.resetForces(); new LJForce({ species: { A: { epsilon: 0.05, sigma: 3 } } }).apply(st, sim);
+    for (const [a, b] of [[fx, st.fx], [fy, st.fy]]) {
+        const [d, m] = maxAbs(a, b, n);
+        assert.ok(d <= 1e-5 * m, `force mismatch ${d} vs max ${m}`);
+    }
+}
+
+test('LJForce: Verlet list reproduces the cell-list forces across rebuilds', () => {
+    const ref = ljPair(0), ver = ljPair(1.5);
+    for (let s = 0; s < 400; s++) { ref.step(); ver.step(); }
+    assert.ok(ver.lj.rebuilds >= 2 && ver.lj.rebuilds < 200, `rebuilds ${ver.lj.rebuilds}`);
+    assertSameForces(ver);
+    for (const k of ['x', 'y']) {
+        const [d] = maxAbs(ref.sim.store[k], ver.sim.store[k], ref.sim.store.count);
+        assert.ok(d < 0.05, `${k} trajectories differ by ${d}`);
+    }
+});
+
+test('LJForce: Verlet list survives removing a particle mid-run', () => {
+    const ver = ljPair(1.5);
+    for (let s = 0; s < 50; s++) ver.step();
+    ver.sim.removeParticle(3);
+    ver.sim.addParticle({ x: 30, y: 20, species: 'A', mass: 20 });
+    ver.step();
+    assertSameForces(ver);
+});
