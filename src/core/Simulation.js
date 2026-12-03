@@ -152,16 +152,21 @@ export class Simulation {
     get particleCount() { return this.store.count; }
 
     kineticEnergy() {
-        const { vx, vy, mass, count } = this.store;
+        const { vx, vy, mass, fixed, count } = this.store;
         let ke = 0;
-        for (let i = 0; i < count; i++) ke += 0.5 * mass[i] * (vx[i] * vx[i] + vy[i] * vy[i]);
+        for (let i = 0; i < count; i++) {
+            if (fixed[i]) continue;
+            ke += 0.5 * mass[i] * (vx[i] * vx[i] + vy[i] * vy[i]);
+        }
         return ke;
     }
 
     // Instantaneous temperature in Kelvin (2D equipartition: KE = N·kBT).
     // KE is in amu·(Å/fs)²; kB in those units = KB * FORCE_CONV.
     temperature() {
-        const n = this.store.count;
+        const { fixed, count } = this.store;
+        let n = 0;
+        for (let i = 0; i < count; i++) if (!fixed[i]) n++;
         return n ? this.kineticEnergy() / (n * KB * FORCE_CONV) : 0;
     }
 
@@ -169,19 +174,26 @@ export class Simulation {
     // Each component drawn from N(0, √(kBT/m)).  COM velocity is zeroed afterward
     // so the system starts with no bulk drift.
     initVelocities(temperature) {
-        const { vx, vy, mass, count } = this.store;
+        const { vx, vy, mass, fixed, count } = this.store;
         const kBT = KB * temperature * FORCE_CONV; // amu·(Å/fs)²
         for (let i = 0; i < count; i++) {
+            if (fixed[i]) { vx[i] = 0; vy[i] = 0; continue; }
             const sig = Math.sqrt(kBT / mass[i]);
             vx[i] = sig * randG();
             vy[i] = sig * randG();
         }
         // subtract COM velocity
         let px = 0, py = 0, M = 0;
-        for (let i = 0; i < count; i++) { px += mass[i] * vx[i]; py += mass[i] * vy[i]; M += mass[i]; }
+        for (let i = 0; i < count; i++) {
+            if (fixed[i]) continue;
+            px += mass[i] * vx[i]; py += mass[i] * vy[i]; M += mass[i];
+        }
         if (M > 0) {
             const vcx = px / M, vcy = py / M;
-            for (let i = 0; i < count; i++) { vx[i] -= vcx; vy[i] -= vcy; }
+            for (let i = 0; i < count; i++) {
+                if (fixed[i]) continue;
+                vx[i] -= vcx; vy[i] -= vcy;
+            }
         }
         return this;
     }
@@ -211,19 +223,21 @@ export class Simulation {
 
     step(context = {}) {
         const store = this.store;
-        const { x, y, vx, vy, fx, fy, mass } = store;
+        const { x, y, vx, vy, fx, fy, mass, fixed } = store;
         const n     = store.count;
         const dt    = this.dt;
         const fconv = this._fconv;
 
         // ── B: first half-kick ───────────────────────────────────────
         for (let i = 0; i < n; i++) {
+            if (fixed[i]) { vx[i] = 0; vy[i] = 0; continue; }
             vx[i] += 0.5 * dt * fconv * fx[i] / mass[i];
             vy[i] += 0.5 * dt * fconv * fy[i] / mass[i];
         }
 
         // ── A: first half-drift ──────────────────────────────────────
         for (let i = 0; i < n; i++) {
+            if (fixed[i]) continue;
             x[i] += 0.5 * dt * vx[i];
             y[i] += 0.5 * dt * vy[i];
         }
@@ -236,6 +250,7 @@ export class Simulation {
 
         // ── A: second half-drift + boundary ──────────────────────────
         for (let i = 0; i < n; i++) {
+            if (fixed[i]) continue;
             x[i] += 0.5 * dt * vx[i];
             y[i] += 0.5 * dt * vy[i];
             this.boundary.applyPosition(store, i, this);
@@ -255,7 +270,10 @@ export class Simulation {
         // ── B: second half-kick + guards ─────────────────────────────
         const maxSpeed2 = this.maxSpeed * this.maxSpeed;
         const n2 = store.count; // may differ after filterParticles
+        let nFree = 0;
         for (let i = 0; i < n2; i++) {
+            if (fixed[i]) { vx[i] = 0; vy[i] = 0; continue; }
+            nFree++;
             vx[i] += 0.5 * dt * fconv * fx[i] / mass[i];
             vy[i] += 0.5 * dt * fconv * fy[i] / mass[i];
 
@@ -269,19 +287,29 @@ export class Simulation {
         }
 
         // ── COM velocity + angular momentum removal ───────────────────
-        if (this.zeroCOMVelocity && n2 > 0) {
+        if (this.zeroCOMVelocity && nFree > 0) {
             // 1. Linear momentum: subtract COM velocity
             let px = 0, py = 0, M = 0;
-            for (let i = 0; i < n2; i++) { px += mass[i] * vx[i]; py += mass[i] * vy[i]; M += mass[i]; }
+            for (let i = 0; i < n2; i++) {
+                if (fixed[i]) continue;
+                px += mass[i] * vx[i]; py += mass[i] * vy[i]; M += mass[i];
+            }
             const vcx = px / M, vcy = py / M;
-            for (let i = 0; i < n2; i++) { vx[i] -= vcx; vy[i] -= vcy; }
+            for (let i = 0; i < n2; i++) {
+                if (fixed[i]) continue;
+                vx[i] -= vcx; vy[i] -= vcy;
+            }
 
             // 2. Angular momentum: subtract rigid-body rotation about COM
             let comX = 0, comY = 0;
-            for (let i = 0; i < n2; i++) { comX += mass[i] * x[i]; comY += mass[i] * y[i]; }
+            for (let i = 0; i < n2; i++) {
+                if (fixed[i]) continue;
+                comX += mass[i] * x[i]; comY += mass[i] * y[i];
+            }
             comX /= M; comY /= M;
             let L = 0, I = 0;
             for (let i = 0; i < n2; i++) {
+                if (fixed[i]) continue;
                 const rx = x[i] - comX, ry = y[i] - comY;
                 L += mass[i] * (rx * vy[i] - ry * vx[i]);
                 I += mass[i] * (rx * rx   + ry * ry);
@@ -289,6 +317,7 @@ export class Simulation {
             if (I > 1e-12) {
                 const omega = L / I;
                 for (let i = 0; i < n2; i++) {
+                    if (fixed[i]) continue;
                     const rx = x[i] - comX, ry = y[i] - comY;
                     vx[i] += omega * ry;
                     vy[i] -= omega * rx;

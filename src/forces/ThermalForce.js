@@ -26,11 +26,12 @@ export class ThermalForce {
     }
 
     apply(store, sim) {
-        const { vx, vy, mass, count } = store;
+        const { vx, vy, mass, fixed, count } = store;
         const kBT  = KB * this.temperature;                        // kcal/mol
         const c1   = Math.exp(-this.gamma * (sim?.dt ?? 1));
         const c2sq = (1 - c1 * c1) * kBT * (sim?._fconv ?? FORCE_CONV); // Å²/fs² (mass-free)
         for (let i = 0; i < count; i++) {
+            if (fixed[i]) continue;
             const c2 = Math.sqrt(c2sq / mass[i]);
             vx[i] = c1 * vx[i] + c2 * randG();
             vy[i] = c1 * vy[i] + c2 * randG();

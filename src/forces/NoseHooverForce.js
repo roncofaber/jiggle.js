@@ -33,15 +33,21 @@ export class NoseHooverForce {
     }
 
     apply(store, sim) {
-        const { vx, vy, mass, count } = store;
-        const dt    = sim?.dt ?? 1;
-        const Nf    = 2 * count;                           // DOF in 2D
+        const { vx, vy, mass, fixed, count } = store;
+        const dt = sim?.dt ?? 1;
+        let nFree = 0;
+        for (let i = 0; i < count; i++) if (!fixed[i]) nFree++;
+        const Nf    = 2 * nFree;                           // DOF in 2D
         const kBT_a = KB * this.temperature * FORCE_CONV; // kBT in [amu·Å²/fs²]
+        if (Nf === 0) return;
 
         // T = 0: freeze all velocities and reset xi; Q = 0 would cause NaN otherwise.
         if (kBT_a < 1e-30) {
             this.xi = 0;
-            for (let i = 0; i < count; i++) { vx[i] = 0; vy[i] = 0; }
+            for (let i = 0; i < count; i++) {
+                if (fixed[i]) continue;
+                vx[i] = 0; vy[i] = 0;
+            }
             return;
         }
 
@@ -58,16 +64,25 @@ export class NoseHooverForce {
         // small and prevents the single-step runaway that occurs when xi is large.
         for (let r = 0; r < n; r++) {
             const s1 = Math.exp(-this.xi * 0.5 * dts);
-            for (let i = 0; i < count; i++) { vx[i] *= s1; vy[i] *= s1; }
+            for (let i = 0; i < count; i++) {
+                if (fixed[i]) continue;
+                vx[i] *= s1; vy[i] *= s1;
+            }
 
             let KE = 0;
-            for (let i = 0; i < count; i++) KE += 0.5 * mass[i] * (vx[i] * vx[i] + vy[i] * vy[i]);
+            for (let i = 0; i < count; i++) {
+                if (fixed[i]) continue;
+                KE += 0.5 * mass[i] * (vx[i] * vx[i] + vy[i] * vy[i]);
+            }
             this.xi += dts * (2 * KE - Nf * kBT_a) / Q;
             if (this.xi >  xiMax) this.xi =  xiMax;
             if (this.xi < -xiMax) this.xi = -xiMax;
 
             const s2 = Math.exp(-this.xi * 0.5 * dts);
-            for (let i = 0; i < count; i++) { vx[i] *= s2; vy[i] *= s2; }
+            for (let i = 0; i < count; i++) {
+                if (fixed[i]) continue;
+                vx[i] *= s2; vy[i] *= s2;
+            }
         }
     }
 }

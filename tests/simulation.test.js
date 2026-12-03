@@ -196,3 +196,29 @@ test('MouseForce: stirring drag off by default (backward compatible)', () => {
     mouse.apply(sim.store, sim);
     assert.equal(sim.store.vx[0], 0); // velocities untouched without the drag option
 });
+
+test('Simulation: fixed particles do not move under forces and Langevin', () => {
+    const sim = new Simulation({ count: 0, width: 50, height: 50, dt: 1 });
+    sim.store.add({ x: 25, y: 25, mass: 197, species: 'A', fixed: true });
+    sim.store.add({ x: 28, y: 25, mass: 18, species: 'A' });
+    sim.addForce(new LJForce({ species: { A: { epsilon: 1, sigma: 3 } } }))
+       .addForce(new ThermalForce({ temperature: 300, gamma: 0.1 }));
+    for (let k = 0; k < 500; k++) sim.step();
+    assert.equal(sim.store.x[0], 25);
+    assert.equal(sim.store.y[0], 25);
+    assert.equal(sim.store.vx[0], 0);
+});
+
+test('Simulation: temperature ignores fixed particles', () => {
+    const sim = new Simulation({ count: 0, width: 50, height: 50 });
+    for (let i = 0; i < 200; i++) sim.store.add({ x: i % 50, y: (i / 50 | 0) * 5, mass: 18 });
+    for (let i = 0; i < 200; i++) sim.store.add({ x: i % 50, y: 40, mass: 197, fixed: true });
+    const v0 = Math.sqrt(2 * KB * FORCE_CONV * 300 / 18);
+    for (let i = 0; i < 200; i++) sim.store.vx[i] = v0;
+    assert.ok(Math.abs(sim.temperature() - 300) < 1e-3);
+    sim.initVelocities(300);
+    for (let i = 200; i < 400; i++) {
+        assert.equal(sim.store.vx[i], 0);
+        assert.equal(sim.store.vy[i], 0);
+    }
+});

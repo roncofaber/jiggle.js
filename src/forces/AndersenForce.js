@@ -28,11 +28,12 @@ export class AndersenForce {
     }
 
     apply(store, sim) {
-        const { vx, vy, mass, count } = store;
+        const { vx, vy, mass, fixed, count } = store;
         const dt     = sim?.dt ?? 1;
         const kBT_fc = KB * this.temperature * FORCE_CONV; // [amu·Å²/fs²]
         const p      = Math.min(1, this.nu * dt);
         for (let i = 0; i < count; i++) {
+            if (fixed[i]) continue;
             if (Math.random() < p) {
                 const sig = Math.sqrt(kBT_fc / mass[i]);
                 vx[i] = sig * randG();
