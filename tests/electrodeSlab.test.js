@@ -204,10 +204,15 @@ function potentialScene(extra = {}) {
 test('constant potential makes each electrode an equipotential and neutral', () => {
     const scene = potentialScene();
     const { store, sim, coulomb, cpm } = scene;
-    const gold = [...scene.electrodes.left, ...scene.electrodes.right];
+    const gold = [...cpm.gold];
+    const charged = new Set(gold);
+    for (const i of [...scene.electrodes.left, ...scene.electrodes.right]) {
+        if (!charged.has(i)) assert.equal(store.charge[i], 0);
+    }
+    assert.ok(gold.length < scene.electrodes.left.length + scene.electrodes.right.length);
     let left = 0, right = 0;
-    for (const i of scene.electrodes.left) left += store.charge[i];
-    for (const i of scene.electrodes.right) right += store.charge[i];
+    for (const i of gold.slice(0, cpm.nLeft)) left += store.charge[i];
+    for (const i of gold.slice(cpm.nLeft)) right += store.charge[i];
     const total = left + right;
     assert.ok(Math.abs(total) < 1e-5, `net electrode charge ${total}`);
     assert.ok(left > 0 && right < 0, `left ${left}, right ${right}`);

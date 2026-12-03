@@ -8,6 +8,6 @@
 ## [0.4.0]
 
 ### Added
-- `ConstantPotential` force: constant-potential electrodes solved by warm-started conjugate gradients.
+- `ConstantPotential` force (surface gold layer only in the scene): constant-potential electrodes solved by warm-started conjugate gradients.
 - Electrode scene options `chargeMode`, `potential` and `cpmEvery`, and the `setPotential(dV)` method.
 - `ScreenedCoulomb2DForce.energyR2(r2)`, a tabulated energy lookup.

@@ -1422,7 +1422,7 @@ class ScreenedCoulomb2DForce {
     }
 }
 
-// Constant-potential electrodes: every electrode atom carries a variable charge chosen so that each
+// Constant-potential electrodes: every atom in left and right carries a variable charge chosen so that each
 // electrode is an equipotential (+dV/2 left, -dV/2 right) and the electrodes are neutral overall.
 // With A_ij = coulomb.energy(r_ij) the forces from ScreenedCoulomb2DForce at the solved charges are
 // the exact derivatives of E = U_coul - sum q_i V_i. A_ii = e(1 A) (selfRadius) is about a 0.7 A Gaussian smearing:
@@ -2449,7 +2449,7 @@ function createElectrodeSlab({
     coulomb.probeRepulsionSkip = new Set([...electrodes.left, ...electrodes.right]);
     const thermostat = new ThermalForce({ temperature, gamma });
     const cpm = chargeMode === 'potential'
-        ? new ConstantPotential({ coulomb, left: electrodes.left, right: electrodes.right, potential, every: cpmEvery })
+        ? new ConstantPotential({ coulomb, left: surfL, right: surfR, potential, every: cpmEvery })
         : null;
     sim.addForce(lj);
     if (cpm) sim.addForce(cpm);

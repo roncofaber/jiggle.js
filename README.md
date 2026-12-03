@@ -299,7 +299,7 @@ const sodium = ions.mean('Na');
 
 ## Constant-potential electrodes
 
-`ConstantPotential` gives every gold atom a variable charge so that each electrode is an equipotential at `+dV/2` (left) or `-dV/2` (right) with the electrodes neutral overall. Every `every` steps it rebuilds the gold-gold matrix `A_ij = coulomb.energy(r_ij)` (diagonal: the kernel at `selfRadius`, default 1 Å), adds the electrolyte and probe potential from a cell list, and solves by warm-started conjugate gradients, so the Coulomb forces are exact derivatives of the constant-potential energy. `createElectrodeSlab({ chargeMode: 'potential', potential })` adds it before the Coulomb force.
+`ConstantPotential` gives each atom in its `left` and `right` lists a variable charge (the scene passes the surface layer facing the liquid; deeper gold stays at zero charge) so that each electrode is an equipotential at `+dV/2` (left) or `-dV/2` (right) with the electrodes neutral overall. Every `every` steps it rebuilds the matrix over those atoms `A_ij = coulomb.energy(r_ij)` (diagonal: the kernel at `selfRadius`, default 1 Å), adds the electrolyte and probe potential from a cell list, and solves by warm-started conjugate gradients, so the Coulomb forces are exact derivatives of the constant-potential energy. `createElectrodeSlab({ chargeMode: 'potential', potential })` adds it before the Coulomb force.
 
 ## Electrode slab scene
 
@@ -329,7 +329,7 @@ electrode.sample();
 | `latticeA` | `3.28` | Gold lattice spacing in Å |
 | `electrodeMode` | `'anchored'` | `'anchored'`, `'frozen'`, or `'recenter'` |
 | `charge` | `0.5` | Positive left and negative right surface charge per atom in e |
-| `chargeMode` | `'uniform'` | `'uniform'` fixes the surface charge; `'potential'` solves every gold charge at a set electrode potential |
+| `chargeMode` | `'uniform'` | `'uniform'` fixes the surface charge; `'potential'` solves the surface-layer charges at a set electrode potential |
 | `potential` | `0` | Left minus right electrode potential in kcal/(mol e) when `chargeMode` is `'potential'` (1 V = 23.06) |
 | `cpmEvery` | `4` | Steps between constant-potential charge updates |
 | `ionBin` | `1.0` | Ion profile bin width in Å |

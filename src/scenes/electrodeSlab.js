@@ -112,7 +112,7 @@ export function createElectrodeSlab({
     coulomb.probeRepulsionSkip = new Set([...electrodes.left, ...electrodes.right]);
     const thermostat = new ThermalForce({ temperature, gamma });
     const cpm = chargeMode === 'potential'
-        ? new ConstantPotential({ coulomb, left: electrodes.left, right: electrodes.right, potential, every: cpmEvery })
+        ? new ConstantPotential({ coulomb, left: surfL, right: surfR, potential, every: cpmEvery })
         : null;
     sim.addForce(lj);
     if (cpm) sim.addForce(cpm);
