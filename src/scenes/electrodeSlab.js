@@ -19,12 +19,12 @@ export function createElectrodeSlab({
     temperature = 300, gamma = 0.01,
     waterDensity = 0.060,
     pairsPerWater = 1 / 22,
-    coupling = 2.0, lambda = 6.0,
+    coupling = 2.0, lambda = 6.0, ljCutoff = 10,
     auLayers = 3, latticeA = 3.28,
     electrodeMode = 'anchored', charge = 0.5,
     ionBin = 1.0, waterBin = 0.5, window = 900,
 } = {}) {
-    for (const [name, value] of Object.entries({ width, height, latticeA, lambda })) {
+    for (const [name, value] of Object.entries({ width, height, latticeA, lambda, ljCutoff })) {
         if (!Number.isFinite(value) || value <= 0) {
             throw new RangeError(`${name} must be finite and positive`);
         }
@@ -93,7 +93,7 @@ export function createElectrodeSlab({
         });
     });
 
-    const lj = new LJForce({ species: ELECTRODE_FF, cutoff: 10 });
+    const lj = new LJForce({ species: ELECTRODE_FF, cutoff: ljCutoff });
     const coulomb = new ScreenedCoulomb2DForce({ coupling, lambda });
     const thermostat = new ThermalForce({ temperature, gamma });
     sim.addForce(lj).addForce(coulomb).addForce(thermostat);

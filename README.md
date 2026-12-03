@@ -318,6 +318,7 @@ electrode.sample();
 | `pairsPerWater` | `1 / 22` | NaCl ion pairs per water particle |
 | `coupling` | `2.0` | Coulomb coupling in kcal/mol |
 | `lambda` | `6.0` | Screening length in Å |
+| `ljCutoff` | `10` | Lennard-Jones cutoff in Å |
 | `auLayers` | `3` | Gold layers per electrode |
 | `latticeA` | `3.28` | Gold lattice spacing in Å |
 | `electrodeMode` | `'anchored'` | `'anchored'`, `'frozen'`, or `'recenter'` |

@@ -95,6 +95,10 @@ test('scene rejects zero lattice spacing', () => {
     );
 });
 
+test('scene rejects a non-positive Lennard-Jones cutoff', () => {
+    assert.throws(() => createElectrodeSlab({ ...BOX, ljCutoff: 0 }), RangeError);
+});
+
 test('scene is electroneutral', () => {
     const scene = createElectrodeSlab({ ...BOX, charge: 0.5 });
     let charge = 0;

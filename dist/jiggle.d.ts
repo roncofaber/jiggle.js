@@ -156,6 +156,7 @@ export interface ElectrodeSlabOptions {
     pairsPerWater?: number;
     coupling?: number;
     lambda?: number;
+    ljCutoff?: number;
     auLayers?: number;
     latticeA?: number;
     electrodeMode?: ElectrodeMode;
