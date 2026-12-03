@@ -7,6 +7,7 @@ import { GroupRecenter }      from '../constraints/GroupRecenter.js';
 import { SlabBoundary }       from '../boundaries/SlabBoundary.js';
 import { RollingProfile }     from '../utils/RollingProfile.js';
 import { ELECTRODE_FF }       from './electrodeSlab.js';
+import { ljMix }              from '../utils/mixingRules.js';
 import { KB, FORCE_CONV }     from '../utils/units.js';
 
 export const TIP3P = {
@@ -101,31 +102,37 @@ const positive = (name, v) => {
 const nonNegative = (name, v) => {
     if (!Number.isFinite(v) || v < 0) throw new RangeError(`${name} must be finite and non-negative`);
 };
+const positiveInt0 = (name, v) => {
+    if (!Number.isInteger(v) || v < 0) throw new RangeError(`${name} must be a non-negative integer`);
+};
 const positiveInt = (name, v) => {
     if (!Number.isInteger(v) || v <= 0) throw new RangeError(`${name} must be a positive integer`);
 };
 
 export function createWaterSlab({
     width, height,
-    dt = 3.0, temperature = 300, gamma = 0.005, ionGamma = 0.01, maxSpeed = 0.05,
+    dt = 2.4, temperature = 300, gamma = 0.005, ionGamma = 0.01, maxSpeed = 0.05,
     waterDensity = 0.08, pairsPerWater = 1 / 22,
-    waterScale = 0.7, ionScale = 0.7, ionMassScale = 1,
-    coulombCutoff = 6, ljCutoff = 6, skin = 2.0, nearRadius = 3.5, farEvery = 2, thermostatEvery = 4,
+    waterScale = 0.6, ionScale = 0.6, ionMassScale = 1,
+    coulombCutoff = 6, ljCutoff = 6, skin = 2.0, nearRadius = 3.5, farEvery = 2, thermostatEvery = 5,
     auLayers = 3, latticeA = 3.28,
     electrodeMode = 'anchored', charge = 0.5,
     chargeMode = 'potential', potential = 0, cpmEvery = 4, cpmSites = 'surface',
     ionBin = 1.0, waterBin = 0.5, window = 900,
-    selfRadius = 1.0, probeCutoff = 16, probeCore = 2.5, probeLiquidScale = 1, probeStiffness = 2,
+    selfRadius = 1.0,
+    cursorSigma = 4.0, cursorEpsilon = 3.0, cursorCharge = 1, cursorCutoff = 8, cursorGrowSteps = 40,
     start = null, healSteps = null,
 } = {}) {
-    for (const [name, v] of Object.entries({ width, height, dt, latticeA, coulombCutoff, ljCutoff, maxSpeed, ionMassScale, probeCutoff, probeCore, probeStiffness })) positive(name, v);
-    for (const [name, v] of Object.entries({ temperature, probeLiquidScale, gamma, ionGamma, waterDensity, pairsPerWater, waterScale, ionScale, skin, nearRadius })) nonNegative(name, v);
+    for (const [name, v] of Object.entries({ width, height, dt, latticeA, coulombCutoff, ljCutoff, maxSpeed, ionMassScale, cursorSigma, cursorCutoff })) positive(name, v);
+    for (const [name, v] of Object.entries({ temperature, cursorEpsilon, gamma, ionGamma, waterDensity, pairsPerWater, waterScale, ionScale, skin, nearRadius })) nonNegative(name, v);
     for (const [name, v] of Object.entries({ auLayers, cpmEvery, farEvery, thermostatEvery })) positiveInt(name, v);
     if (!Number.isFinite(charge)) throw new RangeError('charge must be finite');
     if (!Number.isFinite(potential)) throw new RangeError('potential must be finite');
     if (!['uniform', 'potential'].includes(chargeMode)) throw new RangeError(`Unknown charge mode: ${chargeMode}`);
     if (!['surface', 'all'].includes(cpmSites)) throw new RangeError(`Unknown cpmSites: ${cpmSites}`);
     if (!['anchored', 'frozen', 'recenter'].includes(electrodeMode)) throw new RangeError(`Unknown electrode mode: ${electrodeMode}`);
+    if (!Number.isFinite(cursorCharge)) throw new RangeError('cursorCharge must be finite');
+    positiveInt0('cursorGrowSteps', cursorGrowSteps);
     if (healSteps !== null) nonNegative('healSteps', healSteps);
     if (start) validateStart(start, { width, height, latticeA, auLayers, waterScale, ionScale });
     if (height < 3 * (Math.max(coulombCutoff, ljCutoff) + skin)) {
@@ -193,8 +200,12 @@ export function createWaterSlab({
             charge: FF[kind].q * ionScale, fixed: false,
         });
     }
+    const nIon = store.count - nAu;
+    const cur = store.add({
+        x: 0, y: 0, mass: 1, species: 'P', radius: cursorSigma / 2,
+        charge: 0, fixed: true,
+    });
     const nPoint = store.count;
-    const nIon = nPoint - nAu;
 
     const { rOH, angle, mO, mH } = TIP3P;
     const qO = TIP3P.qO * waterScale, qH = TIP3P.qH * waterScale;
@@ -239,12 +250,12 @@ export function createWaterSlab({
     waterPos.forEach((p, b) => { bx[b] = p.x; by[b] = p.y; th[b] = p.theta ?? Math.random() * 2 * Math.PI; });
     const siteIndex = (b, k) => k === 0 ? oIndex[b] : hIndex[2 * b + k - 1];
 
+    for (const t of LJ_TYPES) {
+        if (0.5 * (t.sigma + cursorSigma) * 2 ** (1 / 6) >= cursorCutoff) throw new RangeError('cursorSigma puts the repulsive core beyond cursorCutoff');
+    }
     const coulomb = new DSFKernel({ cutoff: coulombCutoff });
-    coulomb.probeLiquidScale = probeLiquidScale;
-    coulomb.probeStiffness = probeStiffness;
-    coulomb.probeKernel = new DSFKernel({ cutoff: probeCutoff, rMin: probeCore });
-    coulomb.probeSkip = new Uint8Array(total);
-    for (let i = 0; i < nAu; i++) coulomb.probeSkip[i] = 1;
+    const cursorKernel = new DSFKernel({ cutoff: cursorCutoff });
+    coulomb.probeKernel = cursorKernel;
     const pairs = new PackedPairForce({
         kernel: coulomb, ljCutoff, skin, nearRadius, farEvery, ljType, ljTypes: LJ_TYPES, molId, alwaysCharged, anchored,
     });
@@ -330,7 +341,7 @@ export function createWaterSlab({
             if (cpm.solves + cpm.failures !== before) pairs.invalidateFar();
         }
         pairs.apply(store, sim);
-        coulomb.applyProbe(store, sim);
+        if (cursorState.on) cursorForces();
         gatherForces();
     };
 
@@ -421,6 +432,7 @@ export function createWaterSlab({
         wrap();
         for (const c of recenterConstraints) c.apply(store, sim);
         syncSites();
+        moveCursor();
         computeForces();
         kick(h);
         guards();
@@ -446,13 +458,89 @@ export function createWaterSlab({
         cpm.update(store, sim);
         pairs.invalidateFar();
     };
-    const setProbe = p => {
-        if (p === null || p === undefined) coulomb.probe = null;
-        else {
-            for (const k of ['x', 'y', 'q', 'sigma']) if (!Number.isFinite(p[k])) throw new RangeError(`probe ${k} must be finite`);
-            coulomb.probe = { x: p.x, y: p.y, q: p.q, sigma: p.sigma };
+    const cursorRc2 = cursorCutoff * cursorCutoff;
+    const cA12 = new Float64Array(4), cA6 = new Float64Array(4), cFc = new Float64Array(4);
+    const cursorState = { on: false, grow: 1, scale: 1, tx: 0, ty: 0, left: 0, dx: 0, dy: 0 };
+    const probe = { x: 0, y: 0, q: 0 };
+
+    const setCursorScale = s => {
+        cursorState.scale = s;
+        const sig = cursorSigma * s;
+        for (let t = 0; t < 4; t++) {
+            const m = ljMix(LJ_TYPES[t], { sigma: sig, epsilon: cursorEpsilon });
+            const s6 = m.sigma ** 6;
+            cA12[t] = 48 * m.epsilon * s6 * s6;
+            cA6[t] = 24 * m.epsilon * s6;
+            cFc[t] = cA12[t] / cursorRc2 ** 7 - cA6[t] / cursorRc2 ** 4;
         }
-        if (cpm) { cpm.invalidate(); pairs.invalidateFar(); }
+        probe.q = cursorCharge * ionScale * s;
+    };
+
+    const cursorForces = () => {
+        const px = x[cur], py = y[cur], q = probe.q;
+        const tab = cursorKernel.table, tn = cursorKernel.n, scale = tn / cursorRc2;
+        for (let i = 0; i < total; i++) {
+            if (i === cur) continue;
+            const dx = x[i] - px;
+            if (dx * dx >= cursorRc2) continue;
+            let dy = y[i] - py;
+            dy -= height * Math.round(dy / height);
+            const d2 = dx * dx + dy * dy;
+            if (d2 >= cursorRc2) continue;
+            let f = 0;
+            const t = ljType[i];
+            if (t >= 0) {
+                const r2 = d2 < 3 ? 3 : d2, r2i = 1 / r2, r6i = r2i * r2i * r2i;
+                f += r2i * (cA12[t] * r6i * r6i - cA6[t] * r6i) - cFc[t];
+            }
+            if (store.charge[i] !== 0) {
+                const u = d2 * scale, k = u | 0;
+                f += q * store.charge[i] * (tab[k] + (tab[k + 1] - tab[k]) * (u - k));
+            }
+            fx[i] += f * dx; fy[i] += f * dy;
+        }
+    };
+
+    const moveCursor = () => {
+        const c = cursorState;
+        if (!c.on) return;
+        if (c.left > 0) {
+            c.left--;
+            x[cur] = c.left === 0 ? c.tx : x[cur] + c.dx;
+            y[cur] = c.left === 0 ? c.ty : y[cur] + c.dy;
+        }
+        if (c.grow < cursorGrowSteps) setCursorScale(++c.grow / cursorGrowSteps);
+        probe.x = x[cur]; probe.y = y[cur];
+    };
+
+    const setProbe = (p, steps = 1) => {
+        const c = cursorState;
+        if (p === null || p === undefined) {
+            if (!c.on) return;
+            c.on = false;
+            coulomb.probe = null;
+        } else {
+            for (const k of ['x', 'y']) if (!Number.isFinite(p[k])) throw new RangeError(`probe ${k} must be finite`);
+            positiveInt('steps', steps);
+            c.tx = Math.min(width, Math.max(0, p.x));
+            c.ty = ((p.y % height) + height) % height;
+            if (c.on) {
+                let dy = c.ty - y[cur];
+                dy -= height * Math.round(dy / height);
+                c.left = steps; c.dx = (c.tx - x[cur]) / steps; c.dy = dy / steps;
+                return;
+            }
+            c.on = true;
+            c.left = 0;
+            x[cur] = c.tx; y[cur] = c.ty;
+            c.grow = 0;
+            setCursorScale(cursorGrowSteps > 0 ? 0 : 1);
+            if (cursorGrowSteps === 0) c.grow = 1;
+            probe.x = c.tx; probe.y = c.ty;
+            coulomb.probe = probe;
+        }
+        pairs.invalidateFar();
+        if (cpm) cpm.invalidate();
     };
 
     const initVelocities = () => {
@@ -533,13 +621,18 @@ export function createWaterSlab({
         for (let b = 0; b < nW; b++) {
             water.push(round(bx[b]), round(by[b]), round(((th[b] % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI)));
         }
-        for (let i = nAu; i < nPoint; i++) { ionSpecies.push(store.species[i]); ions.push(round(x[i]), round(y[i])); }
+        for (let i = nAu; i < nAu + nIon; i++) { ionSpecies.push(store.species[i]); ions.push(round(x[i]), round(y[i])); }
         return { version: STATE_VERSION, width, height, latticeA, auLayers, waterScale, ionScale, electrodeMode, water, ions, ionSpecies };
     };
 
     return {
         sim, store, coulomb, pairs, cpm, thermostat, profiles, stats, state,
-        water: body, electrodes, surfXL, surfXR, nAu, nIon, nWater: nW,
+        water: body, electrodes, cursor: {
+            index: cur, sigma: cursorSigma,
+            get active() { return cursorState.on; },
+            get x() { return x[cur]; },
+            get y() { return y[cur]; },
+        }, surfXL, surfXR, nAu, nIon, nWater: nW,
         step, exportState, setCharge, setPotential, setCpmSites, setElectrodeMode, setProbe,
         relax,
         sample() {

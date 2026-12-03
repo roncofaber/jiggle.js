@@ -224,10 +224,11 @@ export interface WaterSlabOptions {
     waterBin?: number;
     window?: number;
     selfRadius?: number;
-    probeCutoff?: number;
-    probeCore?: number;
-    probeLiquidScale?: number;
-    probeStiffness?: number;
+    cursorSigma?: number;
+    cursorEpsilon?: number;
+    cursorCharge?: number;
+    cursorCutoff?: number;
+    cursorGrowSteps?: number;
     start?: WaterSlabState | null;
     healSteps?: number | null;
 }
@@ -296,7 +297,9 @@ export interface WaterSlabScene {
     setPotential(dV: number): void;
     setCpmSites(mode: 'surface' | 'all'): void;
     setElectrodeMode(mode: ElectrodeMode): void;
-    setProbe(p: { x: number; y: number; q: number; sigma: number } | null): void;
+    /** Pins the cursor to (x, y), moving there over `steps` steps; null removes it. */
+    setProbe(p: { x: number; y: number } | null, steps?: number): void;
+    cursor: { readonly index: number; readonly sigma: number; readonly active: boolean; readonly x: number; readonly y: number };
     relax(steps?: number): void;
     exportState(): WaterSlabState;
     sample(): void;
@@ -324,8 +327,6 @@ export class DSFKernel implements ConstantPotentialKernel {
     probe: { x: number; y: number; q: number; sigma: number } | null;
     probeSkip: Uint8Array | null;
     probeKernel: DSFKernel | null;
-    probeLiquidScale: number;
-    probeStiffness: number;
     energy(r: number): number;
     energyR2(r2: number): number;
     fOverR(r2: number): number;

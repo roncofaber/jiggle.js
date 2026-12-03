@@ -3,9 +3,9 @@
 ## [0.6.0]
 
 ### Added
-- `createWaterSlab`: gold electrodes with rigid two-dimensional TIP3P water and NaCl, damped shifted force Coulomb, constant-potential electrodes, and a probe. `scene.step()` advances one `dt` (default 3 fs); `scene.water` lists each molecule's O and H store indices.
+- `createWaterSlab`: gold electrodes (defaults: `dt` 2.4 fs, water and ion charge scale 0.6, thermostat every 5th step) with rigid two-dimensional TIP3P water and NaCl, damped shifted force Coulomb, constant-potential electrodes, and a probe. `scene.step()` advances one `dt` (default 3 fs); `scene.water` lists each molecule's O and H store indices.
 - `scene.exportState()` and the `start` and `healSteps` options of `createWaterSlab`: build the scene from a stored equilibrated state for any box up to the stored size, cropped, neutralised and softly healed.
-- `createWaterSlab` options `selfRadius` (constant-potential capacitance), `probeCutoff` and `probeCore`: the probe has its own 16 Å damped shifted force kernel with a clamped core, used in the constant-potential solve; `setProbe` only marks the charges stale. `probeLiquidScale` and `probeStiffness` tune the probe's pull on the liquid and its soft repulsion.
+- `createWaterSlab` option `selfRadius` (constant-potential capacitance) and a cursor: `setProbe({ x, y }, steps)` pins an extra Lennard-Jones and Coulomb site (options `cursorSigma`, `cursorEpsilon`, `cursorCharge`, `cursorCutoff`, `cursorGrowSteps`) that acts on every species alike and enters the constant-potential solve; `setProbe` only marks the charges stale.
 - `DSFKernel` (damped shifted force 1/r Coulomb, usable as the `ConstantPotential` kernel) and `PackedPairForce` (cell-sorted Verlet-list Coulomb and Lennard-Jones).
 - `ConstantPotential` accepts any kernel with `rc`, `rc2`, `probe`, `energy` and `energyR2`.
 

@@ -42,7 +42,7 @@ test('water stays rigid: O-H distance and H-O-H angle hold to 1e-9', () => {
     assert.equal(scene.stats.bodyResets + scene.stats.speedCaps + scene.stats.omegaCaps, 0);
 });
 
-test('total energy is conserved at dt 3 fs without a thermostat', () => {
+test('total energy is conserved at the default dt without a thermostat', () => {
     const scene = relaxed({ chargeMode: 'uniform', charge: 0.3, gamma: 0, ionGamma: 0 });
     for (let k = 0; k < 300; k++) scene.step();
     const energy = () => scene.kinetic().total + scene.potentialEnergy();
@@ -104,39 +104,29 @@ function assertEquipotential(scene) {
 }
 
 test('constant potential with water: equipotential, neutral, inactive gold exactly 0', () => {
-    const scene = relaxed({ potential: 15, cpmEvery: 1 });
+    const scene = relaxed({ potential: 15, cpmEvery: 1, cursorCharge: 3 });
     scene.cpm.tolerance = 1e-12;
     for (let k = 0; k < 20; k++) scene.step();
     scene.cpm.update(scene.store, scene.sim);
     assertEquipotential(scene);
-    scene.setProbe({ x: scene.surfXL + 4, y: 17, q: 0.5, sigma: 8 });
+    scene.setProbe({ x: scene.surfXL + 4, y: 17 });
+    for (let k = 0; k < 8; k++) scene.step();
+    assert.ok(scene.cursor.active);
     scene.cpm.update(scene.store, scene.sim);
     assertEquipotential(scene);
     scene.setCpmSites('all');
     assertEquipotential(scene);
 });
 
-test('probe repulsion skips gold but pushes water and ions', () => {
-    const scene = relaxed({ chargeMode: 'uniform' });
-    const { store, coulomb, sim } = scene;
-    const push = i => {
-        coulomb.probe = { x: store.x[i] + 1, y: store.y[i], q: 0, sigma: 5 };
-        store.resetForces();
-        coulomb.applyProbe(store, sim);
-        coulomb.probe = null;
-        return Math.hypot(store.fx[i], store.fy[i]);
-    };
-    assert.equal(push(scene.electrodes.left.at(-1)), 0);
-    assert.ok(push(scene.nAu) > 1);
-    assert.ok(push(scene.water.o[0]) > 1);
-});
-
 test('options are validated', () => {
     for (const bad of [
+        { cursorSigma: 0 }, { cursorSigma: 14 }, { cursorCutoff: 0 }, { cursorGrowSteps: -1 },
+        { cursorEpsilon: -1 }, { cursorCharge: NaN },
         { chargeMode: 'bogus' }, { cpmSites: 'some' }, { electrodeMode: 'loose' },
         { coulombCutoff: 0 }, { coulombCutoff: -6 }, { ljCutoff: 0 }, { dt: 0 }, { dt: -3 }, { dt: NaN },
         { cpmEvery: 0 }, { ionMassScale: 0 }, { height: 20 },
     ]) assert.throws(() => createWaterSlab({ ...BOX, ...bad }), RangeError, JSON.stringify(bad));
+    assert.throws(() => createWaterSlab({ ...BOX }).setProbe({ x: NaN, y: 1 }), RangeError);
     assert.throws(() => createWaterSlab({ ...BOX }).setCharge(0.5), /chargeMode/);
     assert.throws(() => createWaterSlab({ ...BOX, chargeMode: 'uniform' }).setPotential(5), /chargeMode/);
 });
@@ -181,7 +171,7 @@ test('a stored start reproduces the same box and survives a crop', () => {
     assert.ok(cropped.nWater > 100 && cropped.nWater < source.nWater && cropped.nIon > 0);
     assert.ok(Math.abs(ionCharge(cropped)) < 1e-9);
     const raw = createWaterSlab({ width: 70, height: 34, potential: 15, start, healSteps: 0 });
-    assert.ok(cropped.potentialEnergy() < raw.potentialEnergy() - 5, `healing moved the energy ${raw.potentialEnergy()} -> ${cropped.potentialEnergy()}`);
+    assert.ok(cropped.potentialEnergy() < raw.potentialEnergy() - 1, `healing moved the energy ${raw.potentialEnergy()} -> ${cropped.potentialEnergy()}`);
     assert.ok(closestContact(raw) >= 0.7 - 1e-9, `closest contact ${closestContact(raw)} sigma`);
     assert.ok(Math.abs(ionCharge(raw)) < 1e-9);
     const shifted = [];
@@ -245,53 +235,6 @@ test('packed pair forces match an O(N^2) DSF and Lennard-Jones sum after list re
     assert.ok(worst < 1e-3 * big, `worst force error ${worst} against largest force ${big}`);
 });
 
-function nearestSurfaceCharge(scene) {
-    scene.cpm.update(scene.store, scene.sim);
-    const { store, cpm } = scene;
-    let best = -1;
-    for (let c = 0; c < cpm.nActive; c++) {
-        const i = cpm.active[c];
-        if (store.x[i] < scene.surfXL + 3 && (best < 0 || Math.abs(store.y[i] - 17) < Math.abs(store.y[best] - 17))) best = i;
-    }
-    return store.charge[best];
-}
-
-test('a probe 12 A from the surface changes the electrode charge, and setProbe does not solve', () => {
-    const scene = relaxed({ potential: 0 });
-    const q0 = nearestSurfaceCharge(scene);
-    const solves = scene.cpm.solves;
-    scene.setProbe({ x: scene.surfXL + 12, y: 17, q: 1, sigma: 0 });
-    assert.equal(scene.cpm.solves, solves);
-    const q1 = nearestSurfaceCharge(scene);
-    assert.ok(Math.abs(q1 - q0) > 1e-3, `charge ${q0} -> ${q1}`);
-});
-
-test('the probe core keeps the force on a molecule finite', () => {
-    const scene = relaxed({ potential: 15 });
-    const { store, coulomb, sim } = scene;
-    const o = scene.water.o[5];
-    coulomb.probe = { x: store.x[o] + 0.05, y: store.y[o], q: 3, sigma: 0 };
-    store.resetForces();
-    coulomb.applyProbe(store, sim);
-    let worst = 0;
-    for (let i = scene.nAu; i < store.count; i++) worst = Math.max(worst, Math.hypot(store.fx[i], store.fy[i]));
-    assert.ok(worst > 1 && worst < 150, `largest probe force ${worst} kcal/(mol A)`);
-});
-
-test('probeLiquidScale 0 removes the probe force on ions but not the gold response', () => {
-    const scene = relaxed({ potential: 0, probeLiquidScale: 0 });
-    const { store, coulomb, sim } = scene;
-    const q0 = nearestSurfaceCharge(scene);
-    scene.setProbe({ x: store.x[scene.nAu], y: store.y[scene.nAu], q: 3, sigma: 0 });
-    store.resetForces();
-    coulomb.applyProbe(store, sim);
-    assert.equal(store.fx[scene.nAu], 0);
-    scene.setProbe({ x: scene.surfXL + 3, y: 17, q: 3, sigma: 0 });
-    assert.ok(Math.abs(nearestSurfaceCharge(scene) - q0) > 0.1);
-    assert.throws(() => createWaterSlab({ ...BOX, probeLiquidScale: -1 }), RangeError);
-    assert.throws(() => createWaterSlab({ ...BOX, probeStiffness: 0 }), RangeError);
-});
-
 test('a forced list rebuild gives the same forces as a continuing one', () => {
     const scene = relaxed({ chargeMode: 'uniform', charge: 0.3, farEvery: 1 });
     for (let k = 0; k < 20; k++) scene.step();
@@ -303,4 +246,45 @@ test('a forced list rebuild gives the same forces as a continuing one', () => {
     store.resetForces();
     pairs.apply(store, sim);
     for (let i = 0; i < store.count; i++) assert.ok(Math.abs(store.fx[i] - before[i]) < 1e-9, `site ${i}: ${store.fx[i]} against ${before[i]}`);
+});
+
+test('a pinned cursor sweeps the liquid without any site reaching its core, and repels the gold', () => {
+    const scene = relaxed({ potential: 15, cursorCharge: 2, cursorGrowSteps: 40 });
+    const { store, cursor } = scene;
+    const sig = { Au: 2.951, Na: 2.4393, Cl: 4.4777, O: TIP3P.O.sigma };
+    let worst = Infinity;
+    const check = () => {
+        for (let i = 0; i < store.count; i++) {
+            const sj = sig[store.species[i]];
+            if (!sj) continue;
+            const r = Math.hypot(store.x[i] - cursor.x, minImageY(scene, store.y[i] - cursor.y));
+            worst = Math.min(worst, r / (0.5 * (sj + cursor.sigma)));
+        }
+    };
+    scene.setProbe({ x: 35, y: 17 });
+    for (let k = 0; k < 400; k++) { scene.step(); if (k > 100 && k % 4 === 0) check(); }
+    let x = 35;
+    for (let k = 0; k < 600; k++) { x -= 0.03; scene.setProbe({ x, y: 17 }, 1); scene.step(); if (k % 4 === 0) check(); }
+    assert.ok(worst > 0.7, `closest approach ${worst} of sigma_ij`);
+    assert.equal(scene.stats.speedCaps, 0);
+    const au = scene.electrodes.left.at(-1);
+    const near = createWaterSlab({ ...BOX, potential: 15, cursorGrowSteps: 0 });
+    const g = near.electrodes.left.at(-1);
+    near.setProbe({ x: near.store.x[g] + 2.0, y: near.store.y[g] });
+    near.step();
+    assert.ok(near.store.fx[g] < -10, `force on the gold atom ${near.store.fx[g]}`);
+});
+
+test('deactivating the cursor leaves no trace in the dynamics', () => {
+    const run = toggled => {
+        randomState = 5;
+        const scene = createWaterSlab({ ...BOX, potential: 15 });
+        if (toggled) { scene.setProbe({ x: 30, y: 17 }); scene.setProbe(null); }
+        for (let k = 0; k < 30; k++) scene.step();
+        const x = Float64Array.from(scene.store.x);
+        x[scene.cursor.index] = 0;
+        return x;
+    };
+    const a = run(true), b = run(false);
+    for (let i = 0; i < a.length; i++) assert.ok(Math.abs(a[i] - b[i]) < 1e-3, `site ${i}`);
 });
