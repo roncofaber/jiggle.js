@@ -307,6 +307,7 @@ export interface ConstantPotentialOptions {
     selfRadius?: number;
 }
 
+/** Caches particle indices: the electrode atoms must not be removed from the simulation. */
 export class ConstantPotential {
     potential: number;
     every: number;
@@ -314,6 +315,7 @@ export class ConstantPotential {
     diag: number;
     solves: number;
     iterations: number;
+    failures: number;
     constructor(options: ConstantPotentialOptions);
     setPotential(dV: number): void;
     update(store: ParticleStore, sim: Simulation): void;

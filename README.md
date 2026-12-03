@@ -299,7 +299,7 @@ const sodium = ions.mean('Na');
 
 ## Constant-potential electrodes
 
-`ConstantPotential` gives each atom in its `left` and `right` lists a variable charge (the scene passes the surface layer facing the liquid; deeper gold stays at zero charge) so that each electrode is an equipotential at `+dV/2` (left) or `-dV/2` (right) with the electrodes neutral overall. Every `every` steps it rebuilds the matrix over those atoms `A_ij = coulomb.energy(r_ij)` (diagonal: the kernel at `selfRadius`, default 1 Å), adds the electrolyte and probe potential from a cell list, and solves by warm-started conjugate gradients, so the Coulomb forces are exact derivatives of the constant-potential energy. `createElectrodeSlab({ chargeMode: 'potential', potential })` adds it before the Coulomb force.
+`ConstantPotential` gives each atom in its `left` and `right` lists a variable charge (the scene passes the surface layer facing the liquid; deeper gold stays at zero charge) so that each electrode is an equipotential at `+dV/2` (left) or `-dV/2` (right) with the electrodes neutral overall. Every `every` steps it rebuilds the matrix over those atoms `A_ij = coulomb.energy(r_ij)` (diagonal: the kernel at `selfRadius`, default 1 Å), adds the electrolyte and probe potential from a cell list, and solves by warm-started conjugate gradients, so the Coulomb forces are exact derivatives of the constant-potential energy. `createElectrodeSlab({ chargeMode: 'potential', potential })` adds it before the Coulomb force. A solve that fails to converge is retried from zero, and if it fails again the previous charges are kept and `failures` is incremented. The scene's gold atoms must not be removed: the force and the probe-repulsion skip cache their indices.
 
 ## Electrode slab scene
 

@@ -201,8 +201,7 @@ function potentialScene(extra = {}) {
     return scene;
 }
 
-test('constant potential makes each electrode an equipotential and neutral', () => {
-    const scene = potentialScene();
+function assertEquipotential(scene) {
     const { store, sim, coulomb, cpm } = scene;
     const gold = [...cpm.gold];
     const charged = new Set(gold);
@@ -213,8 +212,7 @@ test('constant potential makes each electrode an equipotential and neutral', () 
     let left = 0, right = 0;
     for (const i of gold.slice(0, cpm.nLeft)) left += store.charge[i];
     for (const i of gold.slice(cpm.nLeft)) right += store.charge[i];
-    const total = left + right;
-    assert.ok(Math.abs(total) < 1e-5, `net electrode charge ${total}`);
+    assert.ok(Math.abs(left + right) < 1e-5, `net electrode charge ${left + right}`);
     assert.ok(left > 0 && right < 0, `left ${left}, right ${right}`);
 
     const shifts = gold.map((i, a) => {
@@ -225,10 +223,34 @@ test('constant potential makes each electrode an equipotential and neutral', () 
             const dy = sim.boundary.minImage(0, store.y[i] - store.y[j], sim)[1];
             v += store.charge[j] * coulomb.energyR2(dx * dx + dy * dy);
         }
+        const p = coulomb.probe;
+        if (p) {
+            const dx = store.x[i] - p.x;
+            const dy = sim.boundary.minImage(0, store.y[i] - p.y, sim)[1];
+            v += p.q * coulomb.energyR2(dx * dx + dy * dy);
+        }
         return v - cpm.volt[a];
     });
     const spread = Math.max(...shifts) - Math.min(...shifts);
     assert.ok(spread < 1e-6, `potential spread ${spread} kcal/(mol e)`);
+}
+
+test('constant potential makes each electrode an equipotential and neutral', () => {
+    const scene = potentialScene();
+    assertEquipotential(scene);
+    scene.setProbe({ x: scene.surfXL + 4, y: 18, q: 3, sigma: 8 });
+    scene.cpm.update(scene.store, scene.sim);
+    assertEquipotential(scene);
+});
+
+test('constant potential keeps the previous charges when the solve fails', () => {
+    const scene = potentialScene();
+    const { store, cpm } = scene;
+    const before = Array.from(cpm.gold, i => store.charge[i]);
+    store.charge[[...Array(store.count).keys()].find(i => store.species[i] === 'Na')] = NaN;
+    cpm.update(store, scene.sim);
+    assert.equal(cpm.failures, 1);
+    assert.deepEqual(Array.from(cpm.gold, i => store.charge[i]), before);
 });
 
 test('constant-potential forces are derivatives of the constant-potential energy', () => {
@@ -253,7 +275,7 @@ test('constant-potential forces are derivatives of the constant-potential energy
     store.x[ion] = x0 - h; const em = energy();
     store.x[ion] = x0; cpm.update(store, sim);
     const fd = -(ep - em) / (2 * h), f = force();
-    assert.ok(Math.abs(f - fd) < 0.02 * Math.abs(fd) + 1e-3, `force ${f}, finite difference ${fd}`);
+    assert.ok(Math.abs(f - fd) < 0.005 * Math.abs(fd) + 1e-3, `force ${f}, finite difference ${fd}`);
 });
 
 test('constant potential rejects bad options and the wrong setter', () => {

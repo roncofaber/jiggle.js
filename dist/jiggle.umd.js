@@ -1428,12 +1428,8 @@
         }
     }
 
-    // Constant-potential electrodes: every atom in left and right carries a variable charge chosen so that each
-    // electrode is an equipotential (+dV/2 left, -dV/2 right) and the electrodes are neutral overall.
-    // With A_ij = coulomb.energy(r_ij) the forces from ScreenedCoulomb2DForce at the solved charges are
-    // the exact derivatives of E = U_coul - sum q_i V_i. A_ii = e(1 A) (selfRadius) is about a 0.7 A Gaussian smearing:
-    // it keeps A positive definite (lambda_min 1.1 on the initial lattice) and sets the capacitance. The upper triangle of A is stored.
-    // Add it to sim.forces before the Coulomb force; it contributes no force itself.
+    // A_ii = e(selfRadius = 1 A) keeps A positive definite (lambda_min 1.1 on the initial lattice) and sets the capacitance.
+    // Add before the Coulomb force: the charges it solves make that force the exact derivative of E = U_coul - sum q V.
     class ConstantPotential {
         constructor({ coulomb, left, right, potential = 0, every = 4, tolerance = 1e-6,
                       maxIterations = 200, selfRadius = 1.0 }) {
@@ -1466,6 +1462,8 @@
             this._stale = true;
             this.solves = 0;
             this.iterations = 0;
+            this.failures = 0;
+            this._ys = new Int32Array(3);
             this.setPotential(potential);
         }
 
@@ -1490,7 +1488,15 @@
             this._electrolytePotential(store, sim);
             const { n, x, y, _b, _ones, phi, volt } = this;
             for (let a = 0; a < n; a++) _b[a] = volt[a] - phi[a];
-            this.iterations += this._cg(x, _b) + this._cg(y, _ones);
+            const ix = this._solve(x, _b), iy = this._solve(y, _ones);
+            this._since = 0;
+            if (ix < 0 || iy < 0) {
+                this.failures++;
+                x.fill(0);
+                y.fill(0);
+                return;
+            }
+            this.iterations += ix + iy;
             this.solves++;
             let sx = 0, sy = 0;
             for (let a = 0; a < n; a++) { sx += x[a]; sy += y[a]; }
@@ -1498,7 +1504,15 @@
             const { charge } = store;
             for (let a = 0; a < n; a++) charge[this.gold[a]] = x[a] - mu * y[a];
             this._stale = false;
-            this._since = 0;
+        }
+
+        onResize() { this._stale = true; }
+
+        _solve(q, b) {
+            const it = this._cg(q, b);
+            if (it >= 0) return it;
+            q.fill(0);
+            return this._cg(q, b);
         }
 
         _assemble(store, sim) {
@@ -1553,7 +1567,7 @@
                 head[c] = j;
             }
 
-            const ys = new Int32Array(3);
+            const ys = this._ys;
             for (let a = 0; a < n; a++) {
                 const i = gold[a], xi = x[i], yi = y[i];
                 const ci = cx(xi), cj = cy(yi);
@@ -1615,12 +1629,14 @@
                 rr += r[a] * r[a];
                 bb += b[a] * b[a];
             }
+            if (!Number.isFinite(rr + bb)) return -1;
             const target = this.tolerance * this.tolerance * bb;
             let it = 0;
             while (rr > target && rr > 1e-300 && it < this.maxIterations) {
                 this._matvec(p, Ap);
                 let pAp = 0;
                 for (let a = 0; a < n; a++) pAp += p[a] * Ap[a];
+                if (!(pAp > 0) || !Number.isFinite(pAp)) return -1;
                 const alpha = rr / pAp;
                 let rn = 0;
                 for (let a = 0; a < n; a++) {
@@ -1630,10 +1646,11 @@
                 }
                 const beta = rn / rr;
                 for (let a = 0; a < n; a++) p[a] = r[a] + beta * p[a];
+                if (!Number.isFinite(rn)) return -1;
                 rr = rn;
                 it++;
             }
-            return it;
+            return rr > target && rr > 1e-300 ? -1 : it;
         }
     }
 
