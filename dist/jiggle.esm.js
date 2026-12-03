@@ -1470,7 +1470,6 @@ class DSFKernel {
         this.table[tableSize] = 0;
         this.eTable[tableSize] = 0;
         this.probe = null;
-        this.probeSkip = null;
     }
 
     energy(r) {
@@ -1488,32 +1487,6 @@ class DSFKernel {
         const u = r2 / this.rc2 * this.n, k = u | 0;
         if (k >= this.n) return 0;
         return this.table[k] + (this.table[k + 1] - this.table[k]) * (u - k);
-    }
-
-    // probe = { x, y, q, sigma }: DSF Coulomb on every charged site, soft repulsion on every site not in probeSkip.
-    applyProbe(store, sim) {
-        const p = this.probe;
-        if (!p) return;
-        const { x, y, fx, fy, charge, count } = store;
-        const H = sim.height;
-        const rep = Math.max(p.sigma, 0), skip = this.probeSkip;
-        const reach = Math.max(this.rc, rep);
-        for (let i = 0; i < count; i++) {
-            const dx = x[i] - p.x;
-            if (dx > reach || dx < -reach) continue;
-            let dy = y[i] - p.y;
-            dy -= H * Math.round(dy / H);
-            const d2 = dx * dx + dy * dy;
-            if (charge[i] !== 0 && d2 < this.rc2) {
-                const f = charge[i] * p.q * this.fOverR(d2);
-                fx[i] += f * dx; fy[i] += f * dy;
-            }
-            if (d2 < rep * rep && !(skip && skip[i])) {
-                const d = Math.sqrt(d2) || 0.1;
-                const f = 2.0 * (rep - d) / d;
-                fx[i] += f * dx; fy[i] += f * dy;
-            }
-        }
     }
 }
 
@@ -3250,6 +3223,7 @@ function createWaterSlab({
     waterPos.forEach((p, b) => { bx[b] = p.x; by[b] = p.y; th[b] = p.theta ?? Math.random() * 2 * Math.PI; });
     const siteIndex = (b, k) => k === 0 ? oIndex[b] : hIndex[2 * b + k - 1];
 
+    if (cursorCutoff > height / 2) throw new RangeError('cursorCutoff must not exceed height / 2');
     for (const t of LJ_TYPES) {
         if (0.5 * (t.sigma + cursorSigma) * 2 ** (1 / 6) >= cursorCutoff) throw new RangeError('cursorSigma puts the repulsive core beyond cursorCutoff');
     }

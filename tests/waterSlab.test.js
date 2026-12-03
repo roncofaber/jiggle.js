@@ -288,3 +288,21 @@ test('deactivating the cursor leaves no trace in the dynamics', () => {
     const a = run(true), b = run(false);
     for (let i = 0; i < a.length; i++) assert.ok(Math.abs(a[i] - b[i]) < 1e-3, `site ${i}`);
 });
+
+test('the cursor force on a gold atom is minus the derivative of its pair energy, also beyond the liquid cutoff', () => {
+    const scene = relaxed({ chargeMode: 'uniform', charge: 0.3, cursorEpsilon: 0, cursorGrowSteps: 0, gamma: 0, ionGamma: 0 });
+    const { store, coulomb } = scene;
+    const g = scene.electrodes.left.at(-1);
+    scene.sim.dt = 1e-9;
+    const force = () => { scene.step(); return store.fx[g]; };
+    for (const d of [5, 7]) {
+        scene.setProbe(null);
+        const base = force();
+        scene.setProbe({ x: store.x[g] + d, y: store.y[g] });
+        const f = force() - base;
+        const qq = coulomb.probe.q * store.charge[g], h = 1e-4;
+        const energy = r => qq * coulomb.probeKernel.energyR2(r * r);
+        const fd = -(energy(d - h) - energy(d + h)) / (2 * h);
+        assert.ok(Math.abs(f) > 0.01 && Math.abs(f - fd) < 1e-3 * Math.abs(fd) + 1e-6, `d ${d}: force ${f}, finite difference ${fd}`);
+    }
+});

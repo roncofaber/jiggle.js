@@ -324,13 +324,11 @@ export class DSFKernel implements ConstantPotentialKernel {
     rc: number;
     rc2: number;
     alpha: number;
-    probe: { x: number; y: number; q: number; sigma: number } | null;
-    probeSkip: Uint8Array | null;
+    probe: { x: number; y: number; q: number } | null;
     probeKernel: DSFKernel | null;
     energy(r: number): number;
     energyR2(r2: number): number;
     fOverR(r2: number): number;
-    applyProbe(store: ParticleStore, sim: Simulation): void;
 }
 
 export interface PackedPairForceOptions {
