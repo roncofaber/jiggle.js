@@ -1426,12 +1426,17 @@ class ScreenedCoulomb2DForce {
 // Add before the Coulomb force: the charges it solves make that force the exact derivative of E = U_coul - sum q V.
 class ConstantPotential {
     constructor({ coulomb, left, right, potential = 0, every = 4, tolerance = 1e-6,
-                  maxIterations = 200, selfRadius = 1.0 }) {
+                  maxIterations = 200, selfRadius = 1.0, sites = 'surface', planeLeft, planeRight }) {
         if (!Number.isInteger(every) || every <= 0) throw new RangeError('every must be a positive integer');
         if (!Number.isFinite(tolerance) || tolerance <= 0) throw new RangeError('tolerance must be finite and positive');
         if (!Number.isInteger(maxIterations) || maxIterations <= 0) throw new RangeError('maxIterations must be a positive integer');
         if (!Number.isFinite(selfRadius) || selfRadius < 0) throw new RangeError('selfRadius must be finite and non-negative');
+        if (!['surface', 'all'].includes(sites)) throw new RangeError(`Unknown cpmSites: ${sites}`);
+        if (!Number.isFinite(planeLeft) || !Number.isFinite(planeRight)) throw new RangeError('planeLeft and planeRight must be finite');
         this.coulomb       = coulomb;
+        this.sites         = sites;
+        this.planeLeft     = planeLeft;
+        this.planeRight    = planeRight;
         this.every         = every;
         this.tolerance     = tolerance;
         this.maxIterations = maxIterations;
@@ -1444,6 +1449,13 @@ class ConstantPotential {
         this.phi  = new Float64Array(n);
         this.x    = new Float64Array(n);
         this.y    = new Float64Array(n);
+        this.active  = new Int32Array(n);
+        this.nActive = 0;
+        this.siteChanges = 0;
+        this._actA = new Int32Array(n);
+        this._mask = new Uint8Array(n);
+        this._cx = new Float64Array(n);
+        this._cy = new Float64Array(n);
         this._r   = new Float64Array(n);
         this._p   = new Float64Array(n);
         this._Ap  = new Float64Array(n);
@@ -1469,6 +1481,12 @@ class ConstantPotential {
         this._stale = true;
     }
 
+    setSites(mode) {
+        if (!['surface', 'all'].includes(mode)) throw new RangeError(`Unknown cpmSites: ${mode}`);
+        this.sites = mode;
+        this._stale = true;
+    }
+
     apply(store, sim) {
         if (this._stale || ++this._since >= this.every) this.update(store, sim);
     }
@@ -1478,11 +1496,23 @@ class ConstantPotential {
         if (bc?.isPeriodic && !(bc instanceof SlabBoundary)) {
             throw new Error('ConstantPotential needs a boundary that is not periodic in x');
         }
+        const m = this._selectSites(store);
+        const { charge } = store;
+        if (m === 0) {
+            for (let a = 0; a < this.n; a++) charge[this.gold[a]] = 0;
+            this._stale = false;
+            this._since = 0;
+            return;
+        }
         this._assemble(store, sim);
         this._electrolytePotential(store, sim);
-        const { n, x, y, _b, _ones, phi, volt } = this;
-        for (let a = 0; a < n; a++) _b[a] = volt[a] - phi[a];
-        const ix = this._solve(x, _b), iy = this._solve(y, _ones);
+        const { x, y, _cx: cx, _cy: cy, _b, _ones, phi, volt, _actA: actA } = this;
+        for (let c = 0; c < m; c++) {
+            _b[c] = volt[actA[c]] - phi[c];
+            cx[c] = x[actA[c]];
+            cy[c] = y[actA[c]];
+        }
+        const ix = this._solve(cx, _b), iy = this._solve(cy, _ones);
         this._since = 0;
         if (ix < 0 || iy < 0) {
             this.failures++;
@@ -1493,11 +1523,44 @@ class ConstantPotential {
         this.iterations += ix + iy;
         this.solves++;
         let sx = 0, sy = 0;
-        for (let a = 0; a < n; a++) { sx += x[a]; sy += y[a]; }
+        for (let c = 0; c < m; c++) { sx += cx[c]; sy += cy[c]; }
         const mu = sx / sy;
-        const { charge } = store;
-        for (let a = 0; a < n; a++) charge[this.gold[a]] = x[a] - mu * y[a];
+        for (let a = 0; a < this.n; a++) charge[this.gold[a]] = 0;
+        for (let c = 0; c < m; c++) {
+            x[actA[c]] = cx[c];
+            y[actA[c]] = cy[c];
+            charge[this.active[c]] = cx[c] - mu * cy[c];
+        }
         this._stale = false;
+    }
+
+    _selectSites(store) {
+        const { n, gold, nLeft, _mask: mask, _actA: actA, active } = this;
+        const { x } = store;
+        let comL = 0, comR = 0;
+        if (this.sites === 'surface') {
+            for (let a = 0; a < nLeft; a++) comL += x[gold[a]];
+            for (let a = nLeft; a < n; a++) comR += x[gold[a]];
+            comL = comL / nLeft + this.planeLeft;
+            comR = comR / (n - nLeft) + this.planeRight;
+        }
+        const all = this.sites === 'all';
+        let m = 0, changed = false;
+        for (let a = 0; a < n; a++) {
+            const xi = x[gold[a]];
+            const on = all || (a < nLeft ? xi > comL : xi < comR) ? 1 : 0;
+            if (on !== mask[a]) {
+                changed = true;
+                mask[a] = on;
+                this.x[a] = 0;
+                this.y[a] = 0;
+            }
+            if (on) { actA[m] = a; active[m++] = gold[a]; }
+        }
+        if (changed && this._selected) this.siteChanges++;
+        this._selected = true;
+        this.nActive = m;
+        return m;
     }
 
     onResize() { this._stale = true; }
@@ -1511,7 +1574,7 @@ class ConstantPotential {
 
     _assemble(store, sim) {
         const { x, y } = store;
-        const { n, gold, coulomb, _rowStart } = this;
+        const { nActive: n, active: gold, coulomb, _rowStart } = this;
         const rc2 = coulomb.rc2, H = sim.height;
         const bc = sim.boundary, wrap = bc?.isPeriodic ?? false;
         let cols = this._cols, vals = this._vals, nnz = 0;
@@ -1538,7 +1601,7 @@ class ConstantPotential {
 
     _electrolytePotential(store, sim) {
         const { x, y, charge, count } = store;
-        const { n, gold, coulomb, phi } = this;
+        const { n, gold, active, nActive, coulomb, phi } = this;
         const rc = coulomb.rc, rc2 = coulomb.rc2, H = sim.height;
         const bc = sim.boundary, wrap = bc?.isPeriodic ?? false;
 
@@ -1562,8 +1625,8 @@ class ConstantPotential {
         }
 
         const ys = this._ys;
-        for (let a = 0; a < n; a++) {
-            const i = gold[a], xi = x[i], yi = y[i];
+        for (let a = 0; a < nActive; a++) {
+            const i = active[a], xi = x[i], yi = y[i];
             const ci = cx(xi), cj = cy(yi);
             let nys = 0;
             if (wrap && ny < 3) for (let k = 0; k < ny; k++) ys[nys++] = k;
@@ -1599,7 +1662,7 @@ class ConstantPotential {
     }
 
     _matvec(v, out) {
-        const { n, diag, _rowStart, _cols, _vals } = this;
+        const { nActive: n, diag, _rowStart, _cols, _vals } = this;
         for (let a = 0; a < n; a++) out[a] = diag * v[a];
         for (let a = 0; a < n; a++) {
             const va = v[a];
@@ -1614,7 +1677,7 @@ class ConstantPotential {
     }
 
     _cg(q, b) {
-        const { n, _r: r, _p: p, _Ap: Ap } = this;
+        const { nActive: n, _r: r, _p: p, _Ap: Ap } = this;
         this._matvec(q, Ap);
         let rr = 0, bb = 0;
         for (let a = 0; a < n; a++) {
@@ -2377,7 +2440,7 @@ function createElectrodeSlab({
     coupling = 2.0, lambda = 6.0, ljCutoff = 10, ljSkin = 1.5,
     auLayers = 3, latticeA = 3.28,
     electrodeMode = 'anchored', charge = 0.5,
-    chargeMode = 'uniform', potential = 0, cpmEvery = 4,
+    chargeMode = 'uniform', potential = 0, cpmEvery = 4, cpmSites = 'surface',
     ionBin = 1.0, waterBin = 0.5, window = 900,
 } = {}) {
     for (const [name, value] of Object.entries({ width, height, latticeA, lambda, ljCutoff })) {
@@ -2396,6 +2459,9 @@ function createElectrodeSlab({
     }
     if (!['uniform', 'potential'].includes(chargeMode)) {
         throw new RangeError(`Unknown charge mode: ${chargeMode}`);
+    }
+    if (!['surface', 'all'].includes(cpmSites)) {
+        throw new RangeError(`Unknown cpmSites: ${cpmSites}`);
     }
     if (!Number.isFinite(potential)) {
         throw new RangeError('potential must be finite');
@@ -2465,8 +2531,13 @@ function createElectrodeSlab({
     const coulomb = new ScreenedCoulomb2DForce({ coupling, lambda });
     coulomb.probeRepulsionSkip = new Set([...electrodes.left, ...electrodes.right]);
     const thermostat = new ThermalForce({ temperature, gamma });
+    const meanX = list => list.reduce((t, i) => t + store.x[i], 0) / list.length;
     const cpm = chargeMode === 'potential'
-        ? new ConstantPotential({ coulomb, left: surfL, right: surfR, potential, every: cpmEvery })
+        ? new ConstantPotential({
+            coulomb, left: electrodes.left, right: electrodes.right, potential, every: cpmEvery, sites: cpmSites,
+            planeLeft: surfXL - rowGap / 2 - meanX(electrodes.left),
+            planeRight: surfXR + rowGap / 2 - meanX(electrodes.right),
+        })
         : null;
     sim.addForce(lj);
     if (cpm) sim.addForce(cpm);
@@ -2515,6 +2586,11 @@ function createElectrodeSlab({
         cpm.setPotential(dV);
         cpm.update(store, sim);
     };
+    const setCpmSites = mode => {
+        if (!cpm) throw new Error("setCpmSites needs chargeMode 'potential'");
+        cpm.setSites(mode);
+        cpm.update(store, sim);
+    };
     setElectrodeMode(electrodeMode);
     if (cpm) cpm.update(store, sim);
     else setCharge(charge);
@@ -2530,6 +2606,7 @@ function createElectrodeSlab({
         sim, store, coulomb, cpm, thermostat, profiles, surfXL, surfXR, electrodes,
         setCharge,
         setPotential,
+        setCpmSites,
         setElectrodeMode,
         setProbe(p) { coulomb.probe = p; },
         relax(steps = 500) {

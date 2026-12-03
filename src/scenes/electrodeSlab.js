@@ -23,7 +23,7 @@ export function createElectrodeSlab({
     coupling = 2.0, lambda = 6.0, ljCutoff = 10, ljSkin = 1.5,
     auLayers = 3, latticeA = 3.28,
     electrodeMode = 'anchored', charge = 0.5,
-    chargeMode = 'uniform', potential = 0, cpmEvery = 4,
+    chargeMode = 'uniform', potential = 0, cpmEvery = 4, cpmSites = 'surface',
     ionBin = 1.0, waterBin = 0.5, window = 900,
 } = {}) {
     for (const [name, value] of Object.entries({ width, height, latticeA, lambda, ljCutoff })) {
@@ -42,6 +42,9 @@ export function createElectrodeSlab({
     }
     if (!['uniform', 'potential'].includes(chargeMode)) {
         throw new RangeError(`Unknown charge mode: ${chargeMode}`);
+    }
+    if (!['surface', 'all'].includes(cpmSites)) {
+        throw new RangeError(`Unknown cpmSites: ${cpmSites}`);
     }
     if (!Number.isFinite(potential)) {
         throw new RangeError('potential must be finite');
@@ -111,8 +114,13 @@ export function createElectrodeSlab({
     const coulomb = new ScreenedCoulomb2DForce({ coupling, lambda });
     coulomb.probeRepulsionSkip = new Set([...electrodes.left, ...electrodes.right]);
     const thermostat = new ThermalForce({ temperature, gamma });
+    const meanX = list => list.reduce((t, i) => t + store.x[i], 0) / list.length;
     const cpm = chargeMode === 'potential'
-        ? new ConstantPotential({ coulomb, left: surfL, right: surfR, potential, every: cpmEvery })
+        ? new ConstantPotential({
+            coulomb, left: electrodes.left, right: electrodes.right, potential, every: cpmEvery, sites: cpmSites,
+            planeLeft: surfXL - rowGap / 2 - meanX(electrodes.left),
+            planeRight: surfXR + rowGap / 2 - meanX(electrodes.right),
+        })
         : null;
     sim.addForce(lj);
     if (cpm) sim.addForce(cpm);
@@ -161,6 +169,11 @@ export function createElectrodeSlab({
         cpm.setPotential(dV);
         cpm.update(store, sim);
     };
+    const setCpmSites = mode => {
+        if (!cpm) throw new Error("setCpmSites needs chargeMode 'potential'");
+        cpm.setSites(mode);
+        cpm.update(store, sim);
+    };
     setElectrodeMode(electrodeMode);
     if (cpm) cpm.update(store, sim);
     else setCharge(charge);
@@ -176,6 +189,7 @@ export function createElectrodeSlab({
         sim, store, coulomb, cpm, thermostat, profiles, surfXL, surfXR, electrodes,
         setCharge,
         setPotential,
+        setCpmSites,
         setElectrodeMode,
         setProbe(p) { coulomb.probe = p; },
         relax(steps = 500) {

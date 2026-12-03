@@ -299,7 +299,7 @@ const sodium = ions.mean('Na');
 
 ## Constant-potential electrodes
 
-`ConstantPotential` gives each atom in its `left` and `right` lists a variable charge (the scene passes the surface layer facing the liquid; deeper gold stays at zero charge) so that each electrode is an equipotential at `+dV/2` (left) or `-dV/2` (right) with the electrodes neutral overall. Every `every` steps it rebuilds the matrix over those atoms `A_ij = coulomb.energy(r_ij)` (diagonal: the kernel at `selfRadius`, default 1 Å), adds the electrolyte and probe potential from a cell list, and solves by warm-started conjugate gradients, so the Coulomb forces are exact derivatives of the constant-potential energy. `createElectrodeSlab({ chargeMode: 'potential', potential })` adds it before the Coulomb force. A solve that fails to converge is retried from zero, and if it fails again the previous charges are kept and `failures` is incremented. The scene's gold atoms must not be removed: the force and the probe-repulsion skip cache their indices.
+`ConstantPotential` gives its charged sites a variable charge (by default the atoms beyond a plane halfway between the outermost gold layer and the next, measured from each electrode's centre of mass and recomputed at every update, so adatoms in the liquid count; all other gold has charge exactly 0; `sites: 'all'` charges every gold atom) so that each electrode is an equipotential at `+dV/2` (left) or `-dV/2` (right) with the electrodes neutral overall. Every `every` steps it rebuilds the matrix over those atoms `A_ij = coulomb.energy(r_ij)` (diagonal: the kernel at `selfRadius`, default 1 Å), adds the electrolyte and probe potential from a cell list, and solves by warm-started conjugate gradients, so the Coulomb forces are exact derivatives of the constant-potential energy. `createElectrodeSlab({ chargeMode: 'potential', potential })` adds it before the Coulomb force. A solve that fails to converge is retried from zero, and if it fails again the previous charges are kept and `failures` is incremented. The scene's gold atoms must not be removed: the force and the probe-repulsion skip cache their indices.
 
 ## Electrode slab scene
 
@@ -329,14 +329,15 @@ electrode.sample();
 | `latticeA` | `3.28` | Gold lattice spacing in Å |
 | `electrodeMode` | `'anchored'` | `'anchored'`, `'frozen'`, or `'recenter'` |
 | `charge` | `0.5` | Positive left and negative right surface charge per atom in e |
-| `chargeMode` | `'uniform'` | `'uniform'` fixes the surface charge; `'potential'` solves the surface-layer charges at a set electrode potential |
+| `chargeMode` | `'uniform'` | `'uniform'` fixes the surface charge; `'potential'` solves the charges of the charged gold sites at a set electrode potential |
 | `potential` | `0` | Left minus right electrode potential in kcal/(mol e) when `chargeMode` is `'potential'` (1 V = 23.06) |
 | `cpmEvery` | `4` | Steps between constant-potential charge updates |
+| `cpmSites` | `'surface'` | `'surface'` charges the gold atoms in the liquid-facing layer (recomputed at each update); `'all'` charges every gold atom |
 | `ionBin` | `1.0` | Ion profile bin width in Å |
 | `waterBin` | `0.5` | Water profile bin width in Å |
 | `window` | `900` | Profile window length in samples |
 
-The scene exposes `sim`, `store`, `coulomb`, `cpm` (the `ConstantPotential` force in potential mode, else `null`), `thermostat`, `profiles`, and `timeFs`. `setCharge(q)` updates both electrode surfaces (uniform mode only), `setPotential(dV)` sets the potential difference and re-solves the charges (potential mode only), `setElectrodeMode(mode)` switches anchoring, `relax(steps = 500)` equilibrates with stronger damping, and `sample()` updates the ion and water profiles.
+The scene exposes `sim`, `store`, `coulomb`, `cpm` (the `ConstantPotential` force in potential mode, else `null`), `thermostat`, `profiles`, and `timeFs`. `setCharge(q)` updates both electrode surfaces (uniform mode only), `setPotential(dV)` sets the potential difference and re-solves the charges (potential mode only), `setCpmSites(mode)` switches `cpmSites` and re-solves (potential mode only), `setElectrodeMode(mode)` switches anchoring, `relax(steps = 500)` equilibrates with stronger damping, and `sample()` updates the ion and water profiles.
 
 `ELECTRODE_FF` supplies the scene's Lennard-Jones, mass, and charge parameters:
 

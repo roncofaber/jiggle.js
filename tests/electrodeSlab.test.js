@@ -203,19 +203,18 @@ function potentialScene(extra = {}) {
 
 function assertEquipotential(scene) {
     const { store, sim, coulomb, cpm } = scene;
-    const gold = [...cpm.gold];
+    const gold = Array.from(cpm.active.slice(0, cpm.nActive));
     const charged = new Set(gold);
+    const left = new Set(scene.electrodes.left);
     for (const i of [...scene.electrodes.left, ...scene.electrodes.right]) {
         if (!charged.has(i)) assert.equal(store.charge[i], 0);
     }
-    assert.ok(gold.length < scene.electrodes.left.length + scene.electrodes.right.length);
-    let left = 0, right = 0;
-    for (const i of gold.slice(0, cpm.nLeft)) left += store.charge[i];
-    for (const i of gold.slice(cpm.nLeft)) right += store.charge[i];
-    assert.ok(Math.abs(left + right) < 1e-5, `net electrode charge ${left + right}`);
-    assert.ok(left > 0 && right < 0, `left ${left}, right ${right}`);
+    let qL = 0, qR = 0;
+    for (const i of gold) (left.has(i) ? (qL += store.charge[i]) : (qR += store.charge[i]));
+    assert.ok(Math.abs(qL + qR) < 1e-5, `net electrode charge ${qL + qR}`);
+    assert.ok(qL > 0 && qR < 0, `left ${qL}, right ${qR}`);
 
-    const shifts = gold.map((i, a) => {
+    const shifts = gold.map(i => {
         let v = cpm.diag * store.charge[i];
         for (let j = 0; j < store.count; j++) {
             if (j === i || store.charge[j] === 0) continue;
@@ -229,7 +228,7 @@ function assertEquipotential(scene) {
             const dy = sim.boundary.minImage(0, store.y[i] - p.y, sim)[1];
             v += p.q * coulomb.energyR2(dx * dx + dy * dy);
         }
-        return v - cpm.volt[a];
+        return v - (left.has(i) ? 1 : -1) * cpm.potential / 2;
     });
     const spread = Math.max(...shifts) - Math.min(...shifts);
     assert.ok(spread < 1e-6, `potential spread ${spread} kcal/(mol e)`);
@@ -240,6 +239,37 @@ test('constant potential makes each electrode an equipotential and neutral', () 
     assertEquipotential(scene);
     scene.setProbe({ x: scene.surfXL + 4, y: 18, q: 3, sigma: 8 });
     scene.cpm.update(scene.store, scene.sim);
+    assertEquipotential(scene);
+});
+
+test('constant-potential sites follow the gold atoms across the surface plane', () => {
+    const scene = potentialScene();
+    const { store, cpm, sim } = scene;
+    const L = scene.electrodes.left, nRows = L.length / 3;
+    const middle = L[nRows], surface = L[2 * nRows], back = L[0];
+    const active = () => new Set(cpm.active.slice(0, cpm.nActive));
+    assert.deepEqual([...active()].filter(i => L.includes(i)).sort((a, b) => a - b), L.slice(2 * nRows));
+    const changes = cpm.siteChanges;
+    store.x[middle] = store.x[surface] + 0.1;
+    store.x[surface] = store.x[back];
+    cpm.update(store, sim);
+    assert.ok(active().has(middle) && !active().has(surface));
+    assert.equal(cpm.siteChanges, changes + 1);
+    assert.equal(store.charge[surface], 0);
+    assert.equal(store.charge[back], 0);
+    assert.ok(Math.abs(store.charge[middle]) > 0.01);
+    assertEquipotential(scene);
+});
+
+test('cpmSites all charges every gold atom and neutrality holds', () => {
+    assert.throws(() => createElectrodeSlab({ ...BOX, chargeMode: 'potential', cpmSites: 'some' }), RangeError);
+    const scene = potentialScene({ cpmSites: 'all' });
+    const gold = [...scene.electrodes.left, ...scene.electrodes.right];
+    assert.equal(scene.cpm.nActive, gold.length);
+    assertEquipotential(scene);
+    scene.setCpmSites('surface');
+    assert.equal(scene.cpm.nActive, gold.length / 3 * 1);
+    assert.equal(scene.store.charge[scene.electrodes.left[0]], 0);
     assertEquipotential(scene);
 });
 

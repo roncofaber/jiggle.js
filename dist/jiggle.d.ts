@@ -165,6 +165,7 @@ export interface ElectrodeSlabOptions {
     chargeMode?: 'uniform' | 'potential';
     potential?: number;
     cpmEvery?: number;
+    cpmSites?: 'surface' | 'all';
     ionBin?: number;
     waterBin?: number;
     window?: number;
@@ -182,6 +183,7 @@ export interface ElectrodeSlabScene {
     electrodes: { left: number[]; right: number[] };
     setCharge(q: number): void;
     setPotential(dV: number): void;
+    setCpmSites(mode: 'surface' | 'all'): void;
     setElectrodeMode(mode: ElectrodeMode): void;
     setProbe(p: { x: number; y: number; q: number; sigma: number } | null): void;
     relax(steps?: number): void;
@@ -305,6 +307,9 @@ export interface ConstantPotentialOptions {
     tolerance?: number;
     maxIterations?: number;
     selfRadius?: number;
+    sites?: 'surface' | 'all';
+    planeLeft: number;
+    planeRight: number;
 }
 
 /** Caches particle indices: the electrode atoms must not be removed from the simulation. */
@@ -316,8 +321,14 @@ export class ConstantPotential {
     solves: number;
     iterations: number;
     failures: number;
+    sites: 'surface' | 'all';
+    active: Int32Array;
+    nActive: number;
+    siteChanges: number;
+    setSites(mode: 'surface' | 'all'): void;
     constructor(options: ConstantPotentialOptions);
     setPotential(dV: number): void;
+    setCpmSites(mode: 'surface' | 'all'): void;
     update(store: ParticleStore, sim: Simulation): void;
     apply(store: ParticleStore, sim: Simulation): void;
 }

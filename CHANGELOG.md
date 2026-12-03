@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.0]
+
+### Added
+- Electrode scene option `cpmSites` (`'surface'` default, `'all'`) and the `setCpmSites(mode)` method.
+
+### Changed
+- `ConstantPotential` takes all gold of each electrode plus `sites`, `planeLeft` and `planeRight`, and recomputes the charged set at every update from the current positions; gold outside it has charge exactly 0.
+
 ## [0.4.0]
 
 ### Changed
