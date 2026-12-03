@@ -53,6 +53,7 @@ const grid = Simulation.fromGrid(6, 4, { spacing: 30, particleRadius: 2 });
 | `sim.step(context?)` | Advance one fixed-`dt` tick (BAOAB) |
 | `sim.resize(width, height)` | Rescale the box and particle positions |
 | `sim.addForce(force)` / `removeForce(force)` | Chainable |
+| `sim.addConstraint(constraint)` / `sim.removeConstraint(constraint)` | Chainable; constraints run after each step |
 | `sim.addParticle(desc)` / `removeParticle(index)` | O(1) removal |
 | `sim.temperature()` | Instantaneous temperature in K (2D equipartition) |
 | `sim.kineticEnergy()` | Total kinetic energy |
@@ -61,6 +62,15 @@ const grid = Simulation.fromGrid(6, 4, { spacing: 30, particleRadius: 2 });
 | `sim.zeroCOMVelocity` | Subtract COM drift each step (off by default; meaningless with periodic boundaries) |
 | `sim.dt` | Timestep in fs (default `1`) |
 | `sim.maxSpeed` | Per-step speed guard (default `50` Å/fs) |
+
+### Charge and fixed particles
+
+Particle descriptors and the `ParticleStore.add` method accept `charge` in elementary charge units (e, default `0`) and `fixed` (boolean, default `false`). Fixed particles do not move and are excluded from temperature and kinetic energy. Charges and fixed flags can be changed directly in the store and take effect on the next step.
+
+```js
+const i = sim.store.add({ x: 20, y: 30, charge: -1, fixed: true });
+sim.store.fixed[i] = 0;
+```
 
 ### Particle store fields
 
@@ -74,6 +84,8 @@ in Å/fs.
 | `fx`, `fy` | Accumulated force (zeroed each step) |
 | `radius` | Radius in Å |
 | `mass` | Mass in amu |
+| `charge` | Charge in e |
+| `fixed` | `1` for a fixed particle, otherwise `0` |
 | `species` | String label (default `'default'`) |
 
 ## SimulationClock
@@ -97,6 +109,23 @@ function loop(now) {
 | `maxStepsPerFrame` | `5` | Catch-up cap after a stall or hidden tab |
 | `maxFrameSeconds` | `0.25` | Clamp for a single frame's elapsed time |
 
+## Constraints
+
+Register post-step constraints with `sim.addConstraint(constraint)` and unregister them with `sim.removeConstraint(constraint)`.
+
+### GroupRecenter
+
+`GroupRecenter` keeps the mass-weighted center of mass of a group of particle indices at its initial position and removes the group's center-of-mass velocity. It tracks periodic y crossings without introducing a box-sized jump. `offset(store, sim)` returns the current center-of-mass displacement in Å.
+
+```js
+const recenter = new GroupRecenter({ indices: [0, 1, 2, 3] });
+sim.addConstraint(recenter);
+```
+
+| Option | Description |
+|--------|-------------|
+| `indices` | Particle indices belonging to the group |
+
 ## Boundaries
 
 Pass a boundary to the constructor or the `from*` initialisers. Default is
@@ -107,6 +136,14 @@ Pass a boundary to the constructor or the `from*` initialisers. Default is
 | `PeriodicBoundary` | Wrap-around with minimum image convention in forces |
 | `ReflectiveBoundary` | Elastic bounce off walls |
 | `AbsorbingBoundary` | Particles that leave the box are removed |
+
+### SlabBoundary
+
+`SlabBoundary` reflects particles at the x walls and wraps them periodically in y. Pair interactions use the minimum-image convention only along y.
+
+```js
+const sim = new Simulation({ width: 160, height: 100, boundary: new SlabBoundary() });
+```
 
 ## Forces
 
@@ -160,6 +197,23 @@ new LJForce({
 | `overrides` | `{}` | Manual cross-pair params, keyed `'A-B'` |
 
 Mixing: `σ_AB = (σ_A + σ_B) / 2`, `ε_AB = √(ε_A × ε_B)`.
+
+### ScreenedCoulomb2DForce
+
+Two-dimensional screened Coulomb interactions between particles with nonzero `charge`: `U = coupling * qi * qj * K0(r / lambda)`. Charges are in e, energies in kcal/mol, and distances in Å. The force uses a shifted-force cutoff at `rcMult * lambda`, where both force and energy go smoothly to zero. Runtime charge changes are used on the next `apply()`.
+
+```js
+const coulomb = new ScreenedCoulomb2DForce({ coupling: 2.0, lambda: 6.0 });
+sim.addForce(coulomb);
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `coupling` | required | Coulomb coupling in kcal/mol |
+| `lambda` | required | Screening length in Å |
+| `rcMult` | `4` | Shifted-force cutoff at `rcMult * lambda` |
+| `rMin` | `1.5` | Minimum distance used by the force table (Å) |
+| `tableSize` | `4096` | Number of intervals in the force table |
 
 ### MorseForce
 
@@ -218,6 +272,70 @@ renderer.render(sim.store, mousePixels, sim);   // mousePixels: { x, y } in canv
 the canvas backing store to `cssWidth × dpr` — the renderer applies the
 transform internally, so all callbacks keep working in CSS pixels.
 
+## RollingProfile
+
+`RollingProfile` accumulates per-group position histograms and returns exact means over the most recent samples. `sample(store)` bins the current particles, `push(hists)` adds precomputed histograms, and `mean(group)` returns a `Float64Array`. `setWindow(window)` changes the window length and resets the buffer.
+
+```js
+const ions = new RollingProfile({
+    width: sim.width, bin: 1, window: 900,
+    groups: ['Na', 'Cl'], axis: 'x',
+    classify: (s, i) => s.species[i] === 'Na' || s.species[i] === 'Cl' ? s.species[i] : null,
+});
+ions.sample(sim.store);
+const sodium = ions.mean('Na');
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `width` | required | Profile domain length in Å |
+| `bin` | required | Bin width in Å |
+| `window` | required | Number of samples in the rolling window |
+| `groups` | required | Group names to accumulate |
+| `axis` | `'x'` | Position coordinate, `'x'` or `'y'` |
+| `classify` | required | `(store, i) => group`, or `null` to skip a particle |
+
+## Electrode slab scene
+
+`createElectrodeSlab` builds two gold electrodes with a water and NaCl electrolyte, using `SlabBoundary`, Lennard-Jones and screened Coulomb forces, and a Langevin thermostat. The defaults are `dt = 0.75` fs, `gamma = 0.001` fs^-1, opposite charges of `0.5` e per surface atom, and `electrodeMode = 'anchored'`, which fixes the outer gold layers.
+
+```js
+const electrode = createElectrodeSlab({ width: 160, height: 100 });
+electrode.relax();
+electrode.setCharge(0.5);
+electrode.sim.step();
+electrode.sample();
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `width`, `height` | required | Box size in Å |
+| `dt` | `0.75` | Timestep in fs |
+| `temperature` | `300` | Thermostat temperature in K |
+| `gamma` | `0.001` | Langevin friction in fs^-1 |
+| `waterDensity` | `0.060` | Water number density in Å^-2 |
+| `pairsPerWater` | `1 / 22` | NaCl ion pairs per water particle |
+| `coupling` | `2.0` | Coulomb coupling in kcal/mol |
+| `lambda` | `6.0` | Screening length in Å |
+| `auLayers` | `3` | Gold layers per electrode |
+| `latticeA` | `3.28` | Gold lattice spacing in Å |
+| `electrodeMode` | `'anchored'` | `'anchored'`, `'frozen'`, or `'recenter'` |
+| `charge` | `0.5` | Positive left and negative right surface charge per atom in e |
+| `ionBin` | `1.0` | Ion profile bin width in Å |
+| `waterBin` | `0.5` | Water profile bin width in Å |
+| `window` | `900` | Profile window length in samples |
+
+The scene exposes `sim`, `store`, `coulomb`, `thermostat`, `profiles`, and `timeFs`. `setCharge(q)` updates both electrode surfaces, `setElectrodeMode(mode)` switches anchoring, `relax(steps = 500)` equilibrates with stronger damping, and `sample()` updates the ion and water profiles.
+
+`ELECTRODE_FF` supplies the scene's Lennard-Jones, mass, and charge parameters:
+
+| Species | `epsilon` (kcal/mol) | `sigma` (Å) | `mass` (amu) | `q` (e) |
+|---------|----------------------|-------------|--------------|---------|
+| `Na` | `0.08744` | `2.4393` | `22.99` | `+1` |
+| `Cl` | `0.03559` | `4.4777` | `35.45` | `-1` |
+| `W` | `0.102` | `3.188` | `18.015` | `0` |
+| `Au` | `5.29` | `2.951` | `196.97` | `0` |
+
 ## Units
 
 LAMMPS "real": distance Å, time fs, energy kcal/mol, mass amu, force
@@ -230,9 +348,7 @@ kcal/(mol·Å).
 
 ## Demo
 
-Open `demo/index.html` (served) for the playground and five presets:
-binary mixture, crystal, flocking, ideal gas, and a full playground with
-live energy graphs and every force/thermostat wired to sliders.
+Open `demo/index.html` (served) for the binary mixture, crystal, flocking, and ideal gas demos, plus the full playground with live energy graphs, force and thermostat sliders, and the Electrode preset. The Electrode preset includes surface charge, screening length, coupling, and electrode-mode controls.
 
 ## Development
 
