@@ -1,0 +1,59 @@
+export class GroupRecenter {
+    constructor({ indices }) {
+        this.indices = indices;
+        this.x0      = null;
+        this.y0      = null;
+        this.yu      = null;
+        this.M       = 0;
+    }
+
+    _init(store) {
+        const n = this.indices.length;
+        this.x0 = new Float64Array(n);
+        this.y0 = new Float64Array(n);
+        this.yu = new Float64Array(n);
+        this.M  = 0;
+        for (let k = 0; k < n; k++) {
+            const i = this.indices[k];
+            this.x0[k] = store.x[i];
+            this.y0[k] = store.y[i];
+            this.yu[k] = store.y[i];
+            this.M += store.mass[i];
+        }
+    }
+
+    _measure(store, sim) {
+        let dx = 0, dy = 0, px = 0, py = 0;
+        for (let k = 0; k < this.indices.length; k++) {
+            const i = this.indices[k], m = store.mass[i];
+            let ddy = store.y[i] - this.yu[k];
+            if (sim.boundary.isPeriodic) ddy = sim.boundary.minImage(0, ddy, sim)[1];
+            this.yu[k] += ddy;
+            dx += m * (store.x[i] - this.x0[k]);
+            dy += m * (this.yu[k] - this.y0[k]);
+            px += m * store.vx[i];
+            py += m * store.vy[i];
+        }
+        return [dx / this.M, dy / this.M, px / this.M, py / this.M];
+    }
+
+    apply(store, sim) {
+        if (!this.x0) this._init(store);
+        const [dx, dy, vcx, vcy] = this._measure(store, sim);
+        for (let k = 0; k < this.indices.length; k++) {
+            const i = this.indices[k];
+            store.x[i] -= dx;
+            store.y[i] -= dy;
+            if (sim.boundary.isPeriodic) sim.boundary.applyPosition(store, i, sim);
+            this.yu[k] -= dy;
+            store.vx[i] -= vcx;
+            store.vy[i] -= vcy;
+        }
+    }
+
+    offset(store, sim) {
+        if (!this.x0) this._init(store);
+        const [dx, dy] = this._measure(store, sim);
+        return Math.hypot(dx, dy);
+    }
+}

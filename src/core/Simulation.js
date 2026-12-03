@@ -23,6 +23,7 @@ export class Simulation {
         this.dt              = dt;
         this._fconv          = FORCE_CONV;
         this.forces          = [];
+        this.constraints     = [];
         this.zeroCOMVelocity = false; // subtract COM drift every step (only meaningful without periodic boundaries)
         this.store           = new ParticleStore(Math.max(count, 32));
         for (let i = 0; i < count; i++) this.store.add(this._mkDesc());
@@ -144,6 +145,18 @@ export class Simulation {
 
     removeForce(force) {
         this.forces = this.forces.filter(f => f !== force);
+        return this;
+    }
+
+    // ── Constraint management ─────────────────────────────────────────
+
+    addConstraint(constraint) {
+        this.constraints.push(constraint);
+        return this;
+    }
+
+    removeConstraint(constraint) {
+        this.constraints = this.constraints.filter(c => c !== constraint);
         return this;
     }
 
@@ -324,5 +337,7 @@ export class Simulation {
                 }
             }
         }
+
+        for (const c of this.constraints) c.apply(this.store, this);
     }
 }

@@ -61,6 +61,10 @@ export interface MixtureGroup {
     mass?: number;
 }
 
+export interface Constraint {
+    apply(store: ParticleStore, sim: Simulation): void;
+}
+
 export class Simulation {
     width: number;
     height: number;
@@ -69,6 +73,7 @@ export class Simulation {
     zeroCOMVelocity: boolean;
     store: ParticleStore;
     forces: object[];
+    constraints: Constraint[];
     boundary: PeriodicBoundary | SlabBoundary | ReflectiveBoundary | AbsorbingBoundary;
 
     constructor(options?: SimulationOptions);
@@ -88,11 +93,20 @@ export class Simulation {
     resize(width: number, height: number): void;
     addForce(force: object): this;
     removeForce(force: object): this;
+    addConstraint(constraint: Constraint): this;
+    removeConstraint(constraint: Constraint): this;
     addParticle(descriptor: ParticleDescriptor): this;
     removeParticle(index: number): this;
     temperature(): number;
     kineticEnergy(): number;
     readonly particleCount: number;
+}
+
+export class GroupRecenter {
+    indices: number[];
+    constructor(options: { indices: number[] });
+    apply(store: ParticleStore, sim: Simulation): void;
+    offset(store: ParticleStore, sim: Simulation): number;
 }
 
 export class Particle {

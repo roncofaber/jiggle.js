@@ -12,6 +12,7 @@ export { MouseLJForce }       from './forces/MouseLJForce.js';
 export { GravityForce }       from './forces/GravityForce.js';
 export { LJForce }            from './forces/LJForce.js';
 export { ScreenedCoulomb2DForce } from './forces/ScreenedCoulomb2DForce.js';
+export { GroupRecenter }     from './constraints/GroupRecenter.js';
 export { MorseForce }         from './forces/MorseForce.js';
 export { SpringForce }        from './forces/SpringForce.js';
 export { AttractorForce }     from './forces/AttractorForce.js';
