@@ -1,0 +1,60 @@
+// Windowed histograms with O(bins) updates and exact current-window means.
+export class RollingProfile {
+    constructor({ width, bin, window, groups, axis = 'x', classify }) {
+        this.width    = width;
+        this.bin      = bin;
+        this.groups   = groups;
+        this.axis     = axis;
+        this.classify = classify;
+        this.bins     = Math.ceil(width / bin);
+        this.setWindow(window);
+    }
+
+    setWindow(window) {
+        this.window  = window;
+        this._cursor = 0;
+        this._filled = 0;
+        this._buffer = {};
+        this._sums   = {};
+        for (const group of this.groups) {
+            this._buffer[group] = new Float64Array(window * this.bins);
+            this._sums[group]   = new Float64Array(this.bins);
+        }
+    }
+
+    push(hists) {
+        const offset = this._cursor * this.bins;
+        for (const group of this.groups) {
+            const hist   = hists[group];
+            const buffer = this._buffer[group];
+            const sums   = this._sums[group];
+            for (let b = 0; b < this.bins; b++) {
+                sums[b] += hist[b] - buffer[offset + b];
+                buffer[offset + b] = hist[b];
+            }
+        }
+        this._cursor = (this._cursor + 1) % this.window;
+        this._filled = Math.min(this._filled + 1, this.window);
+    }
+
+    sample(store) {
+        const hists = {};
+        for (const group of this.groups) hists[group] = new Float64Array(this.bins);
+        const positions = store[this.axis];
+        for (let i = 0; i < store.count; i++) {
+            const group = this.classify(store, i);
+            if (group === null) continue;
+            const position = positions[i];
+            if (!(position >= 0 && position < this.width)) continue;
+            hists[group][Math.floor(position / this.bin)]++;
+        }
+        this.push(hists);
+    }
+
+    mean(group) {
+        const sums = this._sums[group];
+        const out  = new Float64Array(this.bins);
+        for (let b = 0; b < this.bins; b++) out[b] = sums[b] / (this._filled || 1);
+        return out;
+    }
+}

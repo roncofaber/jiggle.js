@@ -109,6 +109,24 @@ export class GroupRecenter {
     offset(store: ParticleStore, sim: Simulation): number;
 }
 
+export interface RollingProfileOptions {
+    width: number;
+    bin: number;
+    window: number;
+    groups: string[];
+    axis?: 'x' | 'y';
+    classify: (store: ParticleStore, index: number) => string | null;
+}
+
+export class RollingProfile {
+    bins: number;
+    constructor(options: RollingProfileOptions);
+    setWindow(n: number): void;
+    push(hists: Record<string, Float64Array>): void;
+    sample(store: ParticleStore): void;
+    mean(group: string): Float64Array;
+}
+
 export class Particle {
     constructor(descriptor: ParticleDescriptor & { mass?: number });
     x: number;
