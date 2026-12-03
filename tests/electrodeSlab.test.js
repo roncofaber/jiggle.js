@@ -190,3 +190,81 @@ test('extreme charges stay finite', () => {
     assertFinite(scene.store);
     assert.equal(scene.sim.boundary.resets, 0);
 });
+
+function potentialScene(extra = {}) {
+    const scene = createElectrodeSlab({
+        ...BOX, chargeMode: 'potential', potential: 15, cpmEvery: 1, pairsPerWater: 1 / 6, ...extra,
+    });
+    scene.relax(200);
+    scene.cpm.tolerance = 1e-12;
+    scene.cpm.update(scene.store, scene.sim);
+    return scene;
+}
+
+test('constant potential makes each electrode an equipotential and neutral', () => {
+    const scene = potentialScene();
+    const { store, sim, coulomb, cpm } = scene;
+    const gold = [...scene.electrodes.left, ...scene.electrodes.right];
+    let left = 0, right = 0;
+    for (const i of scene.electrodes.left) left += store.charge[i];
+    for (const i of scene.electrodes.right) right += store.charge[i];
+    const total = left + right;
+    assert.ok(Math.abs(total) < 1e-5, `net electrode charge ${total}`);
+    assert.ok(left > 0 && right < 0, `left ${left}, right ${right}`);
+
+    const shifts = gold.map((i, a) => {
+        let v = cpm.diag * store.charge[i];
+        for (let j = 0; j < store.count; j++) {
+            if (j === i || store.charge[j] === 0) continue;
+            const dx = store.x[i] - store.x[j];
+            const dy = sim.boundary.minImage(0, store.y[i] - store.y[j], sim)[1];
+            v += store.charge[j] * coulomb.energyR2(dx * dx + dy * dy);
+        }
+        return v - cpm.volt[a];
+    });
+    const spread = Math.max(...shifts) - Math.min(...shifts);
+    assert.ok(spread < 1e-6, `potential spread ${spread} kcal/(mol e)`);
+});
+
+test('constant-potential forces are derivatives of the constant-potential energy', () => {
+    const scene = potentialScene();
+    const { store, sim, coulomb, cpm } = scene;
+    const lj = sim.forces.find(f => f.constructor.name === 'LJForce');
+    const ion = [...Array(store.count).keys()].find(i => store.species[i] === 'Na');
+    const energy = () => {
+        cpm.update(store, sim);
+        let e = lj.potentialEnergy(store, sim) + coulomb.potentialEnergy(store, sim);
+        for (const [a, i] of cpm.gold.entries()) e += 0.5 * cpm.diag * store.charge[i] ** 2 - store.charge[i] * cpm.volt[a];
+        return e;
+    };
+    const force = () => {
+        store.resetForces();
+        lj.apply(store, sim);
+        coulomb.apply(store, sim);
+        return store.fx[ion];
+    };
+    const x0 = store.x[ion], h = 1e-3;
+    store.x[ion] = x0 + h; const ep = energy();
+    store.x[ion] = x0 - h; const em = energy();
+    store.x[ion] = x0; cpm.update(store, sim);
+    const fd = -(ep - em) / (2 * h), f = force();
+    assert.ok(Math.abs(f - fd) < 0.02 * Math.abs(fd) + 1e-3, `force ${f}, finite difference ${fd}`);
+});
+
+test('constant potential rejects bad options and the wrong setter', () => {
+    assert.throws(() => createElectrodeSlab({ ...BOX, chargeMode: 'bogus' }), RangeError);
+    assert.throws(() => createElectrodeSlab({ ...BOX, chargeMode: 'potential', cpmEvery: 0 }), RangeError);
+    assert.throws(() => createElectrodeSlab({ ...BOX, potential: NaN }), RangeError);
+    assert.throws(() => createElectrodeSlab({ ...BOX }).setPotential(5), /chargeMode/);
+    assert.throws(() => createElectrodeSlab({ ...BOX, chargeMode: 'potential' }).setCharge(0.5), /chargeMode/);
+});
+
+test('setPotential re-solves the charges and relax still runs', () => {
+    const scene = createElectrodeSlab({ ...BOX, chargeMode: 'potential', electrodeMode: 'recenter' });
+    const surface = scene.electrodes.left.at(-1);
+    const before = scene.store.charge[surface];
+    scene.setPotential(10);
+    assert.ok(scene.store.charge[surface] > before + 0.1, `charge ${before} -> ${scene.store.charge[surface]}`);
+    scene.relax(50);
+    assertFinite(scene.store);
+});

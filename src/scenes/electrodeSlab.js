@@ -1,6 +1,7 @@
 import { Simulation }            from '../core/Simulation.js';
 import { LJForce }               from '../forces/LJForce.js';
 import { ScreenedCoulomb2DForce } from '../forces/ScreenedCoulomb2DForce.js';
+import { ConstantPotential }     from '../forces/ConstantPotential.js';
 import { ThermalForce }          from '../forces/ThermalForce.js';
 import { GroupRecenter }         from '../constraints/GroupRecenter.js';
 import { SlabBoundary }          from '../boundaries/SlabBoundary.js';
@@ -22,6 +23,7 @@ export function createElectrodeSlab({
     coupling = 2.0, lambda = 6.0, ljCutoff = 10, ljSkin = 1.5,
     auLayers = 3, latticeA = 3.28,
     electrodeMode = 'anchored', charge = 0.5,
+    chargeMode = 'uniform', potential = 0, cpmEvery = 4,
     ionBin = 1.0, waterBin = 0.5, window = 900,
 } = {}) {
     for (const [name, value] of Object.entries({ width, height, latticeA, lambda, ljCutoff })) {
@@ -37,6 +39,15 @@ export function createElectrodeSlab({
     }
     if (!Number.isFinite(coupling) || coupling < 0) {
         throw new RangeError('coupling must be finite and non-negative');
+    }
+    if (!['uniform', 'potential'].includes(chargeMode)) {
+        throw new RangeError(`Unknown charge mode: ${chargeMode}`);
+    }
+    if (!Number.isFinite(potential)) {
+        throw new RangeError('potential must be finite');
+    }
+    if (!Number.isInteger(cpmEvery) || cpmEvery <= 0) {
+        throw new RangeError('cpmEvery must be a positive integer');
     }
     const nRows = Math.max(3, Math.round(height / latticeA));
     const ySp = height / nRows;
@@ -99,7 +110,12 @@ export function createElectrodeSlab({
     const lj = new LJForce({ species: ELECTRODE_FF, cutoff: ljCutoff, skin: ljSkin });
     const coulomb = new ScreenedCoulomb2DForce({ coupling, lambda });
     const thermostat = new ThermalForce({ temperature, gamma });
-    sim.addForce(lj).addForce(coulomb).addForce(thermostat);
+    const cpm = chargeMode === 'potential'
+        ? new ConstantPotential({ coulomb, left: electrodes.left, right: electrodes.right, potential, every: cpmEvery })
+        : null;
+    sim.addForce(lj);
+    if (cpm) sim.addForce(cpm);
+    sim.addForce(coulomb).addForce(thermostat);
 
     const profiles = {
         ions: new RollingProfile({
@@ -135,11 +151,18 @@ export function createElectrodeSlab({
         }
     };
     const setCharge = q => {
+        if (cpm) throw new Error("setCharge needs chargeMode 'uniform'; use setPotential");
         for (const i of surfL) store.charge[i] = q;
         for (const i of surfR) store.charge[i] = -q;
     };
+    const setPotential = dV => {
+        if (!cpm) throw new Error("setPotential needs chargeMode 'potential'; use setCharge");
+        cpm.setPotential(dV);
+        cpm.update(store, sim);
+    };
     setElectrodeMode(electrodeMode);
-    setCharge(charge);
+    if (cpm) cpm.update(store, sim);
+    else setCharge(charge);
 
     let timeFs = 0;
     const advance = sim.step.bind(sim);
@@ -149,8 +172,9 @@ export function createElectrodeSlab({
     };
 
     return {
-        sim, store, coulomb, thermostat, profiles, surfXL, surfXR, electrodes,
+        sim, store, coulomb, cpm, thermostat, profiles, surfXL, surfXR, electrodes,
         setCharge,
+        setPotential,
         setElectrodeMode,
         setProbe(p) { coulomb.probe = p; },
         relax(steps = 500) {

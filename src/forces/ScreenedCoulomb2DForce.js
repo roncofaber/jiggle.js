@@ -25,8 +25,16 @@ export class ScreenedCoulomb2DForce {
         this.energy = r => r >= this.rc ? 0
             : r < rMin ? shiftedEnergy(rMin) + A * (rMin * rMin - r * r) / 2
             : shiftedEnergy(r);
+        this.eTable = new Float64Array(tableSize + 2);
+        for (let k = 0; k <= tableSize + 1; k++) this.eTable[k] = this.energy(Math.sqrt(k / tableSize * this.rc2));
         this.sites  = [];
         this.probe  = null;
+    }
+
+    energyR2(r2) {
+        const u = r2 / this.rc2 * this.n, k = u | 0;
+        if (k >= this.n) return 0;
+        return this.eTable[k] + (this.eTable[k + 1] - this.eTable[k]) * (u - k);
     }
 
     fOverR(r2) {

@@ -162,6 +162,9 @@ export interface ElectrodeSlabOptions {
     latticeA?: number;
     electrodeMode?: ElectrodeMode;
     charge?: number;
+    chargeMode?: 'uniform' | 'potential';
+    potential?: number;
+    cpmEvery?: number;
     ionBin?: number;
     waterBin?: number;
     window?: number;
@@ -171,12 +174,14 @@ export interface ElectrodeSlabScene {
     sim: Simulation;
     store: ParticleStore;
     coulomb: ScreenedCoulomb2DForce;
+    cpm: ConstantPotential | null;
     thermostat: ThermalForce;
     profiles: { ions: RollingProfile; water: RollingProfile };
     surfXL: number;
     surfXR: number;
     electrodes: { left: number[]; right: number[] };
     setCharge(q: number): void;
+    setPotential(dV: number): void;
     setElectrodeMode(mode: ElectrodeMode): void;
     setProbe(p: { x: number; y: number; q: number; sigma: number } | null): void;
     relax(steps?: number): void;
@@ -285,8 +290,33 @@ export class ScreenedCoulomb2DForce {
     constructor(options: ScreenedCoulomb2DForceOptions);
     fOverR(r2: number): number;
     energy(r: number): number;
+    energyR2(r2: number): number;
     apply(store: ParticleStore, sim: Simulation, context?: object): void;
     potentialEnergy(store: ParticleStore, sim: Simulation): number;
+}
+
+export interface ConstantPotentialOptions {
+    coulomb: ScreenedCoulomb2DForce;
+    left: number[];
+    right: number[];
+    potential?: number;
+    every?: number;
+    tolerance?: number;
+    maxIterations?: number;
+    selfRadius?: number;
+}
+
+export class ConstantPotential {
+    potential: number;
+    every: number;
+    tolerance: number;
+    diag: number;
+    solves: number;
+    iterations: number;
+    constructor(options: ConstantPotentialOptions);
+    setPotential(dV: number): void;
+    update(store: ParticleStore, sim: Simulation): void;
+    apply(store: ParticleStore, sim: Simulation): void;
 }
 
 export interface MorseForceOptions {
