@@ -116,7 +116,7 @@ Register post-step constraints with `sim.addConstraint(constraint)` and unregist
 
 ### GroupRecenter
 
-`GroupRecenter` keeps the mass-weighted center of mass of a group of particle indices at its initial position and removes the group's center-of-mass velocity. It tracks periodic y crossings without introducing a box-sized jump. `offset(store, sim)` returns the current center-of-mass displacement in Å.
+`GroupRecenter` keeps the mass-weighted center of mass of a group of particle indices at its initial position and removes the group's center-of-mass velocity. It tracks periodic y crossings without introducing a box-sized jump. Particle removal updates group membership and resizing scales the stored references. `offset(store, sim)` returns the current center-of-mass displacement in Å.
 
 ```js
 const recenter = new GroupRecenter({ indices: [0, 1, 2, 3] });
@@ -140,7 +140,7 @@ Pass a boundary to the constructor or the `from*` initialisers. Default is
 
 ### SlabBoundary
 
-`SlabBoundary` reflects particles at the x walls and wraps them periodically in y. Pair interactions use the minimum-image convention only along y.
+`SlabBoundary` reflects particles at the x walls and wraps them periodically in y. Pair interactions use the minimum-image convention only along y. Its public `resets` counter records each recovery of a non-finite x or y coordinate.
 
 ```js
 const sim = new Simulation({ width: 160, height: 100, boundary: new SlabBoundary() });
@@ -266,11 +266,11 @@ renderer.render(sim.store, mousePixels, sim);   // mousePixels: { x, y } in canv
 | `viewX`, `viewY` | `0` | Viewport offset in Å (pan) |
 | `linksEnabled`, `mouseLinksEnabled` | `true` | Toggle link drawing |
 | `drawParticle` | `null` | `(ctx, p) => void` |
-| `drawLink` | `null` | `(ctx, pi, pj, alpha) => void` — PBC-aware stubs |
+| `drawLink` | `null` | `(ctx, pi, pj, alpha) => void` - PBC-aware stubs |
 | `drawMouseLink` / `drawMouseNode` | `null` | Custom cursor drawing |
 
 `alpha` is normalized `[0, 1]` (1 at contact, 0 at cutoff). With `dpr > 1`, set
-the canvas backing store to `cssWidth × dpr` — the renderer applies the
+the canvas backing store to `cssWidth × dpr` - the renderer applies the
 transform internally, so all callbacks keep working in CSS pixels.
 
 ## RollingProfile
@@ -298,7 +298,7 @@ const sodium = ions.mean('Na');
 
 ## Electrode slab scene
 
-`createElectrodeSlab` builds two gold electrodes with a water and NaCl electrolyte, using `SlabBoundary`, Lennard-Jones and screened Coulomb forces, and a Langevin thermostat. The defaults are `dt = 0.75` fs, `gamma = 0.001` fs^-1, opposite charges of `0.5` e per surface atom, and `electrodeMode = 'anchored'`, which fixes the outer gold layers.
+`createElectrodeSlab` builds two gold electrodes with a water and NaCl electrolyte, using `SlabBoundary`, Lennard-Jones and screened Coulomb forces, and a Langevin thermostat. The defaults are `dt = 0.75` fs, `gamma = 0.01` fs^-1, opposite charges of `0.5` e per surface atom, and `electrodeMode = 'anchored'`, which fixes the outer gold layers.
 
 ```js
 const electrode = createElectrodeSlab({ width: 160, height: 100 });
@@ -313,7 +313,7 @@ electrode.sample();
 | `width`, `height` | required | Box size in Å |
 | `dt` | `0.75` | Timestep in fs |
 | `temperature` | `300` | Thermostat temperature in K |
-| `gamma` | `0.001` | Langevin friction in fs^-1 |
+| `gamma` | `0.01` | Langevin friction in fs^-1 |
 | `waterDensity` | `0.060` | Water number density in Å^-2 |
 | `pairsPerWater` | `1 / 22` | NaCl ion pairs per water particle |
 | `coupling` | `2.0` | Coulomb coupling in kcal/mol |
@@ -355,7 +355,7 @@ Open `demo/index.html` (served) for the binary mixture, crystal, flocking, and i
 
 ```bash
 npm install
-npm test          # node:test — physics invariants (cell list, energy drift, thermostats, units)
+npm test          # node:test - physics invariants (cell list, energy drift, thermostats, units)
 npm run build     # rollup → dist/jiggle.esm.js + dist/jiggle.umd.js
 npm run dev       # watch mode
 npm run demo      # serve the demos on :3000

@@ -3,6 +3,7 @@ export class SlabBoundary {
 
     constructor() {
         this._mi = new Float64Array(2);
+        this.resets = 0;
     }
 
     applyPosition(store, i, sim) {
@@ -13,12 +14,14 @@ export class SlabBoundary {
             store.x[i] = fold > sim.width ? period - fold : fold;
             if (fold > sim.width) store.vx[i] = -store.vx[i];
         } else {
+            this.resets++;
             store.x[i] = sim.width / 2;
             store.vx[i] = 0;
         }
         if (Number.isFinite(store.y[i])) {
             store.y[i] = ((store.y[i] % sim.height) + sim.height) % sim.height;
         } else {
+            this.resets++;
             store.y[i] = sim.height / 2;
             store.vy[i] = 0;
         }

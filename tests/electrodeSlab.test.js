@@ -57,7 +57,8 @@ function positiveScreening() {
     if (screeningExperiment) return screeningExperiment;
     randomState = 1;
     const scene = createElectrodeSlab({
-        width: 60, height: 30, charge: 0.5, electrodeMode: 'anchored', pairsPerWater: 1 / 6,
+        width: 60, height: 30, charge: 0.5, gamma: 0.001,
+        electrodeMode: 'anchored', pairsPerWater: 1 / 6,
     });
     scene.relax();
     let finiteAt10 = false;
@@ -82,6 +83,17 @@ function positiveScreening() {
     screeningExperiment = { scene, finiteAt10, leftCharge, rightCharge, naCount, clCount, samples, qL };
     return screeningExperiment;
 }
+
+test('scene rejects impossible fluid geometry', () => {
+    assert.throws(() => createElectrodeSlab({ width: 10, height: 30 }), RangeError);
+});
+
+test('scene rejects zero lattice spacing', () => {
+    assert.throws(
+        () => createElectrodeSlab({ width: 120, height: 45, latticeA: 0 }),
+        RangeError,
+    );
+});
 
 test('scene is electroneutral', () => {
     const scene = createElectrodeSlab({ ...BOX, charge: 0.5 });
@@ -161,10 +173,15 @@ test("recenter holds each electrode's COM", () => {
 });
 
 test('extreme charges stay finite', () => {
-    assert.ok(positiveScreening().finiteAt10, 'non-finite position at q = +0.5');
-    assert.ok(neutralAnchored().finiteAt10, 'non-finite position at q = 0');
+    const positive = positiveScreening();
+    assert.ok(positive.finiteAt10, 'non-finite position at q = +0.5');
+    assert.equal(positive.scene.sim.boundary.resets, 0);
+    const neutral = neutralAnchored();
+    assert.ok(neutral.finiteAt10, 'non-finite position at q = 0');
+    assert.equal(neutral.scene.sim.boundary.resets, 0);
     const scene = createElectrodeSlab({ ...BOX, charge: -0.5 });
     scene.relax();
     run(scene, 10);
     assertFinite(scene.store);
+    assert.equal(scene.sim.boundary.resets, 0);
 });

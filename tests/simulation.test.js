@@ -1,9 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-    Simulation, ParticleStore, CellGrid, LJForce, ThermalForce, NoseHooverForce,
-    PeriodicBoundary, SlabBoundary, MouseForce, KB, FORCE_CONV,
+    Simulation, ParticleStore, CellGrid, LJForce, ThermalForce, BerendsenForce,
+    NoseHooverForce, PeriodicBoundary, SlabBoundary, MouseForce, KB, FORCE_CONV,
 } from '../src/index.js';
+
+const originalRandom = Math.random;
+let randomState = 0;
+test.beforeEach(() => {
+    randomState = 2;
+    Math.random = () => {
+        randomState = (Math.imul(1664525, randomState) + 1013904223) >>> 0;
+        return randomState / 0x100000000;
+    };
+});
+test.afterEach(() => { Math.random = originalRandom; });
 
 test('ParticleStore: growth, swap-remove, force reset', () => {
     const s = new ParticleStore(4);
@@ -71,10 +82,12 @@ test('SlabBoundary: folds repeated x reflections and resets non-finite positions
     s.y[0] = Infinity; s.vy[0] = 1;
     sim.boundary.applyPosition(s, 0, sim);
     assert.equal(s.y[0], 25); assert.equal(s.vy[0], 0);
+    assert.equal(sim.boundary.resets, 1);
 
     s.x[0] = Infinity; s.vx[0] = 1;
     sim.boundary.applyPosition(s, 0, sim);
     assert.equal(s.x[0], 50); assert.equal(s.vx[0], 0);
+    assert.equal(sim.boundary.resets, 2);
 });
 
 test('SlabBoundary: LJForce pairs across y but not across x', () => {
@@ -183,6 +196,57 @@ test('NVE: total energy drifts negligibly without a thermostat', () => {
 test('NoseHooverForce: nRespa must be a positive integer', () => {
     assert.throws(() => new NoseHooverForce({ nRespa: 2.5 }), RangeError);
     assert.throws(() => new NoseHooverForce({ nRespa: 0 }), RangeError);
+});
+
+function thermostatSimulation(fixedCount = 0) {
+    const sim = new Simulation({ count: 0, width: 100, height: 100, dt: 1 });
+    for (let i = 0; i < 200; i++) {
+        sim.store.add({ x: i % 20, y: (i / 20 | 0) * 2, mass: 18 });
+    }
+    for (let i = 0; i < fixedCount; i++) {
+        sim.store.add({ x: i % 25, y: 25 + (i / 25 | 0) * 2, mass: 197, fixed: true });
+    }
+    return sim.initVelocities(600);
+}
+
+test('BerendsenForce: relaxes monotonically from 600 K to 300 K', () => {
+    const sim = thermostatSimulation();
+    const thermostat = new BerendsenForce({ temperature: 300, tau: 100 });
+    thermostat.enabled = true;
+    sim.addForce(thermostat);
+    let previous = sim.temperature();
+    let temperature = previous;
+    for (let checkpoint = 0; checkpoint < 10; checkpoint++) {
+        for (let step = 0; step < 100; step++) sim.step();
+        temperature = sim.temperature();
+        assert.ok(temperature < previous, `checkpoint ${checkpoint + 1}: ${previous} -> ${temperature} K`);
+        previous = temperature;
+    }
+    assert.ok(Math.abs(temperature - 300) <= 15, `final temperature ${temperature} K`);
+});
+
+test('NoseHooverForce: thermalizes with four sub-steps and fixed particles', () => {
+    const sim = thermostatSimulation(50);
+    const thermostat = new NoseHooverForce({ temperature: 300, tau: 100, nRespa: 4 });
+    thermostat.enabled = true;
+    sim.addForce(thermostat);
+    let temperatureSum = 0;
+    for (let step = 0; step < 4000; step++) {
+        sim.step();
+        if (step >= 2000) temperatureSum += sim.temperature();
+    }
+    const averageTemperature = temperatureSum / 2000;
+    assert.ok(
+        Math.abs(averageTemperature - 300) <= 30,
+        `last-half average temperature ${averageTemperature} K`,
+    );
+    for (let i = 0; i < sim.store.count; i++) {
+        assert.ok(Number.isFinite(sim.store.vx[i]) && Number.isFinite(sim.store.vy[i]), `velocity ${i} is finite`);
+        if (i >= 200) {
+            assert.equal(sim.store.vx[i], 0);
+            assert.equal(sim.store.vy[i], 0);
+        }
+    }
 });
 
 test('Langevin thermostat: temperature relaxes to the target', () => {

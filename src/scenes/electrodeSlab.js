@@ -16,7 +16,7 @@ export const ELECTRODE_FF = {
 export function createElectrodeSlab({
     width, height,
     dt = 0.75,
-    temperature = 300, gamma = 0.001,
+    temperature = 300, gamma = 0.01,
     waterDensity = 0.060,
     pairsPerWater = 1 / 22,
     coupling = 2.0, lambda = 6.0,
@@ -24,11 +24,27 @@ export function createElectrodeSlab({
     electrodeMode = 'anchored', charge = 0.5,
     ionBin = 1.0, waterBin = 0.5, window = 900,
 } = {}) {
-    const sim = new Simulation({ count: 0, width, height, boundary: new SlabBoundary(), dt, maxSpeed: 0.25 });
-    const store = sim.store;
+    for (const [name, value] of Object.entries({ width, height, latticeA, lambda })) {
+        if (!Number.isFinite(value) || value <= 0) {
+            throw new RangeError(`${name} must be finite and positive`);
+        }
+    }
+    if (!Number.isInteger(auLayers) || auLayers <= 0) {
+        throw new RangeError('auLayers must be a positive integer');
+    }
+    if (!Number.isFinite(coupling) || coupling < 0) {
+        throw new RangeError('coupling must be finite and non-negative');
+    }
     const nRows = Math.max(3, Math.round(height / latticeA));
     const ySp = height / nRows;
     const rowGap = ySp * Math.sqrt(3) / 2;
+    const surfXL = 1.2 + (auLayers - 1) * rowGap, surfXR = width - surfXL;
+    if (surfXR - surfXL - 5.2 <= 0) {
+        throw new RangeError('Electrode geometry leaves no positive fluid extent');
+    }
+
+    const sim = new Simulation({ count: 0, width, height, boundary: new SlabBoundary(), dt, maxSpeed: 0.25 });
+    const store = sim.store;
     const electrodes = { left: [], right: [] };
     const surfL = [], surfR = [], backL = [], backR = [];
 
@@ -51,7 +67,6 @@ export function createElectrodeSlab({
     const x0 = 1.2;
     for (let layer = 0; layer < auLayers; layer++) addAu(x0 + layer * rowGap, layer, 'left');
     for (let layer = 0; layer < auLayers; layer++) addAu(width - x0 - layer * rowGap, layer, 'right');
-    const surfXL = x0 + (auLayers - 1) * rowGap, surfXR = width - surfXL;
 
     const fx0 = surfXL + 2.6, fx1 = surfXR - 2.6;
     const area = (fx1 - fx0) * height;
