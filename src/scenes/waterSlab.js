@@ -11,8 +11,8 @@ import { ljMix }              from '../utils/mixingRules.js';
 import { KB, FORCE_CONV }     from '../utils/units.js';
 
 export const TIP3P = {
-    rOH: 0.9572, angle: 104.52 * Math.PI / 180, qO: -0.834, qH: 0.417, mO: 15.9994, mH: 1.008,
-    O: { epsilon: 0.1521, sigma: 3.1507 },
+    rOH: 0.9572, angle: 104.52 * Math.PI / 180, qO: -0.830, qH: 0.415, mO: 15.9994, mH: 1.008,
+    O: { epsilon: 0.102, sigma: 3.188 },
 };
 
 const FF = { Au: ELECTRODE_FF.Au, Na: ELECTRODE_FF.Na, Cl: ELECTRODE_FF.Cl, O: TIP3P.O };
@@ -140,7 +140,7 @@ export function createWaterSlab({
     waterDensity = 0.08, pairsPerWater = 1 / 22,
     waterScale = 0.6, ionScale = 0.6, ionMassScale = 1,
     coulombCutoff = 6, ljCutoff = 6, skin = 2.0, nearRadius = 3.5, farEvery = 2, thermostatEvery = 6,
-    auLayers = 3, latticeA = 3.28,
+    auLayers = 3, latticeA = 2.94,
     electrodeMode = 'anchored', charge = 0.5,
     chargeMode = 'potential', potential = 0, cpmEvery = 4, cpmSites = 'surface', cpmInvertEvery = 0,
     ionBin = 1.0, waterBin = 0.5, window = 900,

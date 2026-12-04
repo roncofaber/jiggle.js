@@ -36,6 +36,16 @@ function assertFinite(store) {
     assert.ok(positionsFinite(store), 'non-finite particle position');
 }
 
+function fluidTemperature(store) {
+    let ke = 0, n = 0;
+    for (let i = 0; i < store.count; i++) {
+        if (store.species[i] === 'Au' || store.fixed[i]) continue;
+        ke += 0.5 * store.mass[i] * (store.vx[i] ** 2 + store.vy[i] ** 2);
+        n++;
+    }
+    return ke / (n * KB * FORCE_CONV);
+}
+
 let neutralExperiment;
 function neutralAnchored() {
     if (neutralExperiment) return neutralExperiment;
@@ -43,12 +53,13 @@ function neutralAnchored() {
     scene.relax();
     const mobile = [...scene.electrodes.left, ...scene.electrodes.right].filter(i => !scene.store.fixed[i]);
     const initial = mobile.map(i => [scene.store.x[i], scene.store.y[i]]);
-    let finiteAt10 = false;
+    let finiteAt10 = false, temperatureSum = 0, temperatureSamples = 0;
     for (let k = 0; k < stepsFor(20); k++) {
         scene.sim.step();
         if (k === stepsFor(10) - 1) finiteAt10 = positionsFinite(scene.store);
+        if (k >= stepsFor(10) && k % 50 === 0) { temperatureSum += fluidTemperature(scene.store); temperatureSamples++; }
     }
-    neutralExperiment = { scene, mobile, initial, finiteAt10 };
+    neutralExperiment = { scene, mobile, initial, finiteAt10, temperature: temperatureSum / temperatureSamples };
     return neutralExperiment;
 }
 
@@ -133,15 +144,8 @@ test('relax restores parameters after a failed step', () => {
 });
 
 test('stable at 300 K', () => {
-    const { store } = neutralAnchored().scene;
-    assertFinite(store);
-    let ke = 0, n = 0;
-    for (let i = 0; i < store.count; i++) {
-        if (store.species[i] === 'Au' || store.fixed[i]) continue;
-        ke += 0.5 * store.mass[i] * (store.vx[i] ** 2 + store.vy[i] ** 2);
-        n++;
-    }
-    const temperature = ke / (n * KB * FORCE_CONV);
+    const { scene, temperature } = neutralAnchored();
+    assertFinite(scene.store);
     assert.ok(temperature > 275 && temperature < 325, `fluid temperature ${temperature} K`);
 });
 
@@ -200,6 +204,15 @@ function potentialScene(extra = {}) {
     scene.cpm.update(scene.store, scene.sim);
     return scene;
 }
+
+const naNearestGold = scene => {
+    const { store } = scene;
+    let best = -1;
+    for (let i = 0; i < store.count; i++) {
+        if (store.species[i] === 'Na' && (best < 0 || store.x[i] < store.x[best])) best = i;
+    }
+    return best;
+};
 
 function assertEquipotential(scene) {
     const { store, sim, coulomb, cpm } = scene;
@@ -264,7 +277,7 @@ test('constant-potential sites follow the gold atoms across the surface plane', 
 test('a failed solve still zeroes gold that left the charged set', () => {
     const scene = potentialScene({ cpmSites: 'all' });
     const { store } = scene;
-    store.charge[[...Array(store.count).keys()].find(i => store.species[i] === 'Na')] = NaN;
+    store.charge[naNearestGold(scene)] = NaN;
     scene.setCpmSites('surface');
     assert.equal(scene.cpm.failures, 1);
     assert.equal(store.charge[scene.electrodes.left[0]], 0);
@@ -286,7 +299,7 @@ test('constant potential keeps the previous charges when the solve fails', () =>
     const scene = potentialScene();
     const { store, cpm } = scene;
     const before = Array.from(cpm.gold, i => store.charge[i]);
-    store.charge[[...Array(store.count).keys()].find(i => store.species[i] === 'Na')] = NaN;
+    store.charge[naNearestGold(scene)] = NaN;
     cpm.update(store, scene.sim);
     assert.equal(cpm.failures, 1);
     assert.deepEqual(Array.from(cpm.gold, i => store.charge[i]), before);

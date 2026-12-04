@@ -11,7 +11,7 @@ export const ELECTRODE_FF = {
     Na: { epsilon: 0.08744, sigma: 2.4393, mass: 22.99,  q: +1 },
     Cl: { epsilon: 0.03559, sigma: 4.4777, mass: 35.45,  q: -1 },
     W:  { epsilon: 0.102,   sigma: 3.188,  mass: 18.015, q: 0 },
-    Au: { epsilon: 5.29,    sigma: 2.951,  mass: 196.97, q: 0 },
+    Au: { epsilon: 5.29,    sigma: 2.629,  mass: 196.97, q: 0 },
 };
 
 export function createElectrodeSlab({
@@ -21,7 +21,7 @@ export function createElectrodeSlab({
     waterDensity = 0.060,
     pairsPerWater = 1 / 22,
     coupling = 2.0, lambda = 6.0, ljCutoff = 10, ljSkin = 1.5,
-    auLayers = 3, latticeA = 3.28,
+    auLayers = 3, latticeA = 2.94,
     electrodeMode = 'anchored', charge = 0.5,
     chargeMode = 'uniform', potential = 0, cpmEvery = 4, cpmSites = 'surface',
     ionBin = 1.0, waterBin = 0.5, window = 900,

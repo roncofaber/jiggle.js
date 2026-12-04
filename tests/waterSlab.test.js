@@ -159,7 +159,7 @@ test('options are validated', () => {
     assert.throws(() => createWaterSlab({ ...BOX, chargeMode: 'uniform' }).setPotential(5), /chargeMode/);
 });
 
-const SIGMA = { Au: 2.951, Na: 2.4393, Cl: 4.4777, O: TIP3P.O.sigma };
+const SIGMA = { Au: ELECTRODE_FF.Au.sigma, Na: 2.4393, Cl: 4.4777, O: TIP3P.O.sigma };
 
 function closestContact(scene) {
     const { store } = scene;
@@ -218,7 +218,7 @@ test('a stored start reproduces the same box and survives a crop', () => {
 
 test('a start is rejected for a larger box or a different model', () => {
     const start = createWaterSlab({ width: 70, height: 34 }).exportState();
-    for (const bad of [{ width: 71 }, { height: 35 }, { waterScale: 0.8 }, { ionScale: 0.5 }, { latticeA: 3.3 }, { auLayers: 2 }]) {
+    for (const bad of [{ width: 71 }, { height: 35 }, { waterScale: 0.8 }, { ionScale: 0.5 }, { latticeA: 3.0 }, { auLayers: 2 }]) {
         assert.throws(() => createWaterSlab({ ...BOX, ...bad, start }), RangeError, JSON.stringify(bad));
     }
     assert.throws(() => createWaterSlab({ ...BOX, start: { ...start, version: 2 } }), /version/);
@@ -279,7 +279,7 @@ test('a forced list rebuild gives the same forces as a continuing one', () => {
 test('a pinned cursor sweeps the liquid without any site reaching its core, and repels the gold', () => {
     const scene = relaxed({ potential: 15, cursorCharge: 2, cursorGrowSteps: 40 });
     const { store, cursor } = scene;
-    const sig = { Au: 2.951, Na: 2.4393, Cl: 4.4777, O: TIP3P.O.sigma };
+    const sig = { Au: ELECTRODE_FF.Au.sigma, Na: 2.4393, Cl: 4.4777, O: TIP3P.O.sigma };
     let worst = Infinity;
     const check = () => {
         for (let i = 0; i < store.count; i++) {
