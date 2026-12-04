@@ -11,6 +11,7 @@ export default [
         output: {
             file: 'dist/jiggle.umd.js',
             format: 'umd',
+            intro: 'var JIGGLE_UMD = true;',
             name: 'Jiggle',
         },
     },
