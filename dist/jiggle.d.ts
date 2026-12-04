@@ -155,7 +155,8 @@ export class RollingProfile {
 /** Potential of a unit charge spread over one bin, averaged over y and over a bin m bins away (index m), in the kernel's units. */
 export function yAveragedKernel(kernel: DSFKernel, options: { bin: number; height: number }): Float64Array;
 /** Convolves a charge per bin with a yAveragedKernel table: the potential per bin. */
-export function potentialProfile(charge: ArrayLike<number>, table: Float64Array): Float64Array;
+/** periodic wraps the bins across x, for a box periodic in x. */
+export function potentialProfile(charge: ArrayLike<number>, table: Float64Array, options?: { periodic?: boolean }): Float64Array;
 
 /** Radial distribution in a slab (x bounded, y periodic), from origins at least rMax inside region. */
 export class RadialDistribution {
@@ -282,6 +283,14 @@ export interface WaterSlabOptions {
     coulombCutoff?: number;
     /** DSF damping in 1/Å (default 0.2). */
     coulombAlpha?: number;
+    /** Electrostatics, as LAMMPS kspace_style: 'dsf' (default) the damped shifted force in the walled slab; 'ewald' or 'pppm' long range in a box periodic in x and y, with the electrodes as one conductor under a finite field (chargeMode 'potential' or 'thermo' only). */
+    coulomb?: 'dsf' | 'ewald' | 'pppm';
+    /** Relative force accuracy for 'ewald' and 'pppm' (default 1e-5); sets the Ewald splitting from coulombCutoff, and the k-vectors or mesh. */
+    accuracy?: number;
+    /** PPPM charge-assignment order, 2 to 7 (default 5). */
+    pppmOrder?: number;
+    /** PPPM mesh [mx, my] (powers of two); null picks the coarsest that meets accuracy. */
+    pppmMesh?: [number, number] | null;
     ljCutoff?: number;
     skin?: number;
     /** Steps between evaluations of the Coulomb pairs in the list's skin shell, as an impulse (default 2; 1 is exact). */
@@ -365,7 +374,7 @@ export interface WaterBodies {
 export interface WaterSlabScene {
     sim: Simulation;
     store: ParticleStore;
-    coulomb: DSFKernel;
+    coulomb: DSFKernel | EwaldKernel;
     pairs: PackedPairForce;
     cpm: ConstantPotential | null;
     thermostat: ThermalForce;
@@ -439,8 +448,100 @@ export class DSFKernel implements ConstantPotentialKernel {
     fOverR(r2: number): number;
 }
 
+export interface EwaldKernelOptions {
+    cutoff?: number;
+    /** Relative accuracy erfc(alpha * cutoff) that sets alpha when alpha is not given (default 1e-5). */
+    accuracy?: number;
+    alpha?: number;
+    coupling?: number;
+    tableSize?: number;
+    rMin?: number;
+}
+
+/** Real-space part of the Ewald sum, C erfc(alpha r) / r, tabulated; its exclusion terms correct pairs left out of the real-space sum. */
+export class EwaldKernel implements ConstantPotentialKernel {
+    static alphaFor(cutoff: number, accuracy: number): number;
+    constructor(options?: EwaldKernelOptions);
+    rc: number;
+    rc2: number;
+    alpha: number;
+    accuracy: number;
+    C: number;
+    /** -C alpha / sqrt(pi), times sum q^2 for the self energy. */
+    selfCoefficient: number;
+    probe: { x: number; y: number; q: number } | null;
+    probeKernel: EwaldKernel | null;
+    energy(r: number): number;
+    energyR2(r2: number): number;
+    fOverR(r2: number): number;
+    exclusionEnergyR2(r2: number): number;
+    exclusionFOverR(r2: number): number;
+}
+
+/** Reciprocal-space terms of the Ewald sum by direct summation over k-vectors (charges in a plane periodic in x and y, 1/r interactions): the reference solver. */
+export class EwaldForce {
+    constructor(options: { kernel: EwaldKernel; accuracy?: number });
+    kernel: EwaldKernel;
+    accuracy: number;
+    /** Number of k-vectors in the half space, after setup. */
+    nk: number;
+    /** Reciprocal pair potential at zero separation less 2 C alpha / sqrt(pi). */
+    madelung: number;
+    setup(sim: Simulation): void;
+    apply(store: ParticleStore, sim: Simulation): void;
+    potentialEnergy(store: ParticleStore, sim: Simulation): { reciprocal: number; self: number; background: number };
+    potentialAt(store: ParticleStore, sim: Simulation, sites: ArrayLike<number>, out: Float64Array, skip?: Uint8Array | null): void;
+    pairPotential(dx: number, dy: number): number;
+}
+
+export interface PPPMForceOptions {
+    kernel: EwaldKernel;
+    /** RMS force error relative to two unit charges 1 Å apart, as LAMMPS (default 1e-5). */
+    accuracy?: number;
+    /** Charge-assignment order, 2 to 7 (default 5). */
+    order?: number;
+    /** [mx, my]; null picks the coarsest power-of-two mesh whose error estimate meets accuracy. */
+    mesh?: [number, number] | null;
+}
+
+/** Particle-particle particle-mesh for the reciprocal terms: B-spline assignment, optimal influence function, ik-differentiation (momentum conserving). */
+export class PPPMForce {
+    constructor(options: PPPMForceOptions);
+    kernel: EwaldKernel;
+    accuracy: number;
+    order: number;
+    mx: number;
+    my: number;
+    /** Hockney-Eastwood RMS force error estimate for the current mesh, relative as accuracy. */
+    estimatedError: number;
+    readonly madelung: number;
+    setup(sim: Simulation, store?: ParticleStore | null): void;
+    apply(store: ParticleStore, sim: Simulation): void;
+    potentialEnergy(store: ParticleStore, sim: Simulation): { reciprocal: number; self: number; background: number };
+    potentialAt(store: ParticleStore, sim: Simulation, sites: ArrayLike<number>, out: Float64Array, skip?: Uint8Array | null): void;
+    pairPotential(dx: number, dy: number): number;
+}
+
+/** Real-space Coulomb pairs within kernel.rc for any Simulation, by cell list and minimum image. */
+export class CoulombPairForce {
+    constructor(options: { kernel: DSFKernel | EwaldKernel; exclude?: ((i: number, j: number) => boolean) | null });
+    apply(store: ParticleStore, sim: Simulation): void;
+    potentialEnergy(store: ParticleStore, sim: Simulation): number;
+}
+
+/** Uniform field along +x in kcal/(mol Å e), as LAMMPS fix efield; with a box periodic in x it holds a potential drop field * width across the cell. shift unwraps x per particle for the energy. */
+export class FiniteFieldForce {
+    constructor(options?: { field?: number; shift?: Float64Array | null; probe?: { x: number; y: number; q: number } | null });
+    field: number;
+    shift: Float64Array | null;
+    probe: { x: number; y: number; q: number; fx?: number; fy?: number } | null;
+    apply(store: ParticleStore): void;
+    energy(store: ParticleStore): number;
+}
+
 export interface PackedPairForceOptions {
-    kernel: DSFKernel;
+    /** An EwaldKernel adds the exclusion correction for pairs within a molecule; a box periodic in x needs at least 5 cells across. */
+    kernel: DSFKernel | EwaldKernel;
     ljCutoff: number;
     skin?: number;
     /** Steps between evaluations of the skin-shell Coulomb pairs, as an impulse (default 1, exact). */
@@ -589,6 +690,10 @@ export interface ConstantPotentialOptions {
     /** fs, for mode 'thermo'. */
     thermoTau?: number;
     rng?: Rng;
+    /** Reciprocal-space solver for long-range electrostatics (coulomb must then be its EwaldKernel); the box must be periodic in x and y. */
+    kspace?: EwaldForce | PPPMForce | null;
+    /** Finite field that holds the potential difference across the periodic cell (needs kspace; not with mode 'charge'). */
+    field?: FiniteFieldForce | null;
 }
 
 /** Caches particle indices: the electrode atoms must not be removed from the simulation. */
@@ -620,7 +725,9 @@ export class ConstantPotential {
     setSites(mode: 'surface' | 'all'): void;
     constructor(options: ConstantPotentialOptions);
     setPotential(dV: number): void;
-    /** Switches to mode 'charge' with left charge Q. */
+    kspace: EwaldForce | PPPMForce | null;
+    field: FiniteFieldForce | null;
+    /** Switches to mode 'charge' with left charge Q; throws under a finite field. */
     setCharge(Q: number): void;
     /** Self energy of the electrode charges, less sum q V in mode 'potential', kcal/mol. */
     energy(store: ParticleStore): number;

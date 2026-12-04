@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.9.0]
+
+### Added
+- Long-range electrostatics in `createWaterSlab`: `coulomb: 'ewald'` or `'pppm'` (default `'dsf'`, unchanged), with `accuracy`, `pppmOrder` and `pppmMesh`, in a box periodic in x and y.
+- Finite-field constant potential: under `'ewald'` or `'pppm'` the electrodes are one conductor and a uniform field holds the potential difference, in `chargeMode` `'potential'` and `'thermo'`.
+- `EwaldKernel`, `EwaldForce`, `PPPMForce`, `CoulombPairForce` and `FiniteFieldForce`.
+- `ConstantPotential` options `kspace` and `field`.
+- `PackedPairForce` handles a box periodic in x, and the Ewald exclusion correction for pairs within a molecule.
+- `potentialProfile` option `periodic`.
+
 ## [0.8.0]
 
 ### Removed
