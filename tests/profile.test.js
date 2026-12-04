@@ -76,3 +76,17 @@ test('sample uses y positions when axis is y', () => {
     profile.sample(store);
     assert.deepEqual(profile.mean('A'), Float64Array.of(0, 1, 1));
 });
+
+test('a weight bins each particle with its value, and density divides by the bin area', () => {
+    const store = new ParticleStore(4);
+    store.add({ x: 0.5, y: 0, species: 'A', charge: 0.5 });
+    store.add({ x: 0.7, y: 0, species: 'A', charge: -1 });
+    store.add({ x: 2.5, y: 0, species: 'A', charge: 2 });
+    const profile = new RollingProfile({
+        width: 4, bin: 2, window: 1, groups: ['q'],
+        classify: () => 'q', weight: (s, i) => s.charge[i],
+    });
+    profile.sample(store);
+    assert.deepEqual(profile.mean('q'), Float64Array.of(-0.5, 2));
+    assert.deepEqual(profile.density('q', 10), Float64Array.of(-0.025, 0.1));
+});

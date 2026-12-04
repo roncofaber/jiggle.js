@@ -1,11 +1,13 @@
-// Windowed histograms with O(bins) updates and exact current-window means.
+// Windowed histograms with O(bins) updates and exact current-window means. A weight, if given, bins each
+// particle with weight(store, i) instead of 1 (a charge profile, say).
 export class RollingProfile {
-    constructor({ width, bin, window, groups, axis = 'x', classify }) {
+    constructor({ width, bin, window, groups, axis = 'x', classify, weight = null }) {
         this.width    = width;
         this.bin      = bin;
         this.groups   = groups;
         this.axis     = axis;
         this.classify = classify;
+        this.weight   = weight;
         this.bins     = Math.ceil(width / bin);
         this.setWindow(window);
     }
@@ -53,7 +55,7 @@ export class RollingProfile {
             if (group === null) continue;
             const position = positions[i];
             if (!(position >= 0 && position < this.width)) continue;
-            hists[group][Math.floor(position / this.bin)]++;
+            hists[group][Math.floor(position / this.bin)] += this.weight ? this.weight(store, i) : 1;
         }
         this.push(hists);
     }
@@ -62,6 +64,13 @@ export class RollingProfile {
         const sums = this._sums[group];
         const out  = new Float64Array(this.bins);
         for (let b = 0; b < this.bins; b++) out[b] = sums[b] / (this._filled || 1);
+        return out;
+    }
+
+    // The mean per unit area: span is the box length across the binned axis (the height for an x profile).
+    density(group, span) {
+        const out = this.mean(group), area = this.bin * span;
+        for (let b = 0; b < this.bins; b++) out[b] /= area;
         return out;
     }
 }

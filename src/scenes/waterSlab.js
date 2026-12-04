@@ -10,6 +10,7 @@ import { ELECTRODE_FF }       from './electrodeSlab.js';
 import { ljMix }              from '../utils/mixingRules.js';
 import { KB, FORCE_CONV }     from '../utils/units.js';
 import { createRng }          from '../utils/random.js';
+import { yAveragedKernel, potentialProfile as convolve } from '../analysis/potential.js';
 
 export const TIP3P = {
     rOH: 0.9572, angle: 104.52 * Math.PI / 180, qO: -0.830, qH: 0.415, mO: 15.9994, mH: 1.008,
@@ -399,7 +400,13 @@ export function createWaterSlab({
             width, bin: waterBin, window, groups: ['W'],
             classify: (s, i) => s.species[i] === 'O' ? 'W' : null,
         }),
+        charge: new RollingProfile({
+            width, bin: waterBin, window, groups: ['q'],
+            classify: (s, i) => (i === cur ? null : 'q'), weight: (s, i) => s.charge[i],
+        }),
     };
+    const chargeSamples = new Float64Array(window);
+    let chargeSampled = 0, potentialTable = null;
 
     const ionSlots = Int32Array.from({ length: nIon }, (_, k) => nAu + k);
     const stats = { bodyResets: 0, speedCaps: 0, omegaCaps: 0 };
@@ -870,6 +877,25 @@ export function createWaterSlab({
         sample() {
             profiles.ions.sample(store, ionSlots);
             profiles.water.sample(store, oIndex);
+            profiles.charge.sample(store);
+            if (cpm) chargeSamples[chargeSampled++ % window] = cpm.charge;
+        },
+        // Mean electrostatic potential across x over the sampling window, averaged over y, in kcal/(mol e) per
+        // charge-profile bin; it is the model's own DSF potential, so it is exact up to the binning.
+        potentialProfile() {
+            potentialTable ??= yAveragedKernel(coulomb, { bin: waterBin, height });
+            return convolve(profiles.charge.mean('q'), potentialTable);
+        },
+        // Differential capacitance var(Q)/kT of the left electrode over the sampling window, in e^2/(kcal/mol),
+        // the units of cpm.vacuumCapacitance; null where the charge does not fluctuate at fixed potential.
+        capacitance() {
+            if (!cpm || !['potential', 'thermo'].includes(cpm.mode) || chargeSampled < 2) return null;
+            const n = Math.min(chargeSampled, window);
+            let mean = 0, sq = 0;
+            for (let k = 0; k < n; k++) mean += chargeSamples[k];
+            mean /= n;
+            for (let k = 0; k < n; k++) sq += (chargeSamples[k] - mean) ** 2;
+            return sq / n / (KB * thermostat.temperature);
         },
         kinetic,
         temperatures() {

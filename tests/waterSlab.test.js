@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createWaterSlab, relaxGoldSlab, TIP3P } from '../src/index.js';
+import { createWaterSlab, relaxGoldSlab, TIP3P, KB } from '../src/index.js';
 import { erfc } from '../src/forces/DSFKernel.js';
 import { ljMix } from '../src/utils/mixingRules.js';
 import { ELECTRODE_FF } from '../src/scenes/electrodeSlab.js';
@@ -70,7 +70,7 @@ test('total energy is conserved at the default dt without a thermostat', () => {
         if (k % 50 === 0) { ke += scene.kinetic().total; worst = Math.max(worst, Math.abs(energy() - e0)); }
     }
     ke /= 20;
-    // 3 ps; r-RESPA moves it about 0.07% of the kinetic energy, holding the far force between evaluations 0.2%, a dropped force 3% or more
+    // 3 ps; the shell impulse every second step moves it about 0.07% of the kinetic energy, a dropped force 3% or more
     assert.ok(worst < 0.0015 * ke, `energy moved ${worst} kcal/mol against kinetic energy ${ke}`);
 });
 
@@ -420,13 +420,16 @@ test('constant charge holds each electrode at its charge and reverses constant p
 
 test('the thermo-potentiostat samples electrode charge with mean C0 dV and variance kT C0', () => {
     const dV = 20, T = 300;
-    const scene = createWaterSlab({ ...BOX, waterDensity: 0, electrodeMode: 'frozen', chargeMode: 'thermo', potential: dV, temperature: T, thermoTau: 50, seed: 11 });
+    const scene = createWaterSlab({ ...BOX, waterDensity: 0, electrodeMode: 'frozen', chargeMode: 'thermo', potential: dV, temperature: T, thermoTau: 50, seed: 11, window: 4000 });
     const C0 = scene.cpm.vacuumCapacitance, kT = 0.0019872067 * T;
     const qs = [];
-    for (let k = 0; k < 40000; k++) { scene.step(); if (k > 1000 && k % 10 === 0) qs.push(electrodeCharges(scene).left); }
+    for (let k = 0; k < 40000; k++) { scene.step(); if (k > 1000 && k % 10 === 0) { qs.push(electrodeCharges(scene).left); scene.sample(); } }
     const mean = qs.reduce((a, b) => a + b) / qs.length, variance = qs.reduce((a, q) => a + (q - mean) ** 2, 0) / qs.length;
     assert.ok(Math.abs(mean - C0 * dV) < 0.1 * C0 * dV, `mean ${mean} against ${C0 * dV}`);
     assert.ok(Math.abs(variance / (kT * C0) - 1) < 0.2, `variance ${variance} against ${kT * C0}`);
+    const window = qs.slice(-4000), wMean = window.reduce((a, b) => a + b) / window.length;
+    const wVar = window.reduce((a, q) => a + (q - wMean) ** 2, 0) / window.length;
+    assert.ok(Math.abs(scene.capacitance() * KB * T / wVar - 1) < 1e-9, `capacitance ${scene.capacitance()} against ${wVar / (KB * T)}`);
 });
 
 test('the conserved energy stays flat while the thermostat heats the scene', () => {
