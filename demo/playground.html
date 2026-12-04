@@ -1099,7 +1099,7 @@ wire('box-h',        v => { boxH = v; sim.resize(sim.width, boxH); clampView(); 
 wire('lj-cutoff',    v => { ljCutoff = v; rebuildLJ(); });
 wire('kbt',          v => {
     thermal.temperature = berendsen.temperature = andersen.temperature = noseHoover.temperature = v;
-    if (noseHoover.enabled) noseHoover.xi = 0; // prevent xi mismatch stall on T change
+    if (noseHoover.enabled) noseHoover.vEta.fill(0); // restart the chain at the new temperature
 });
 wire('gamma',        v => thermal.gamma           = v);
 wire('thermo-tau',   v => { berendsen.tau = v; noseHoover.tau = v; });
@@ -1110,7 +1110,7 @@ function setThermostat(t) {
     berendsen.enabled  = t === 'berendsen';
     andersen.enabled   = t === 'andersen';
     noseHoover.enabled = t === 'nosehoovert';
-    if (t === 'nosehoovert') noseHoover.xi = 0;
+    if (t === 'nosehoovert') noseHoover.vEta.fill(0);
     document.getElementById('row-gamma').style.display = t === 'langevin'    ? '' : 'none';
     document.getElementById('row-tau').style.display   = (t === 'berendsen' || t === 'nosehoovert') ? '' : 'none';
     document.getElementById('row-nu').style.display    = t === 'andersen'    ? '' : 'none';

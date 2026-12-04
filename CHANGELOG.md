@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.8.0]
+
+### Removed
+- `createWaterSlab` and `PackedPairForce` options `nearRadius`, `farEvery` and `farScheme` (with the drifting `'hold'` scheme), and `PackedPairForce.invalidateFar()`; see `shellEvery`.
+- `NoseHooverForce.xi` and its friction clamp; see the chain below.
+- The unused `Particle` class.
+
+### Changed
+- `createWaterSlab` splits the Coulomb pairs at the cutoff when the list is built and evaluates the skin shell every `shellEvery`-th step as an impulse (default 2, `1` is exact); this is what the r-RESPA option did at its defaults, now named for what it is and independent of `skin`.
+- `createWaterSlab` uses DSF damping `coulombAlpha = 0.2` Å^-1 (was `2 / coulombCutoff`), which halves the Coulomb force error; the electrode charge at a given potential drops by about 20%.
+- Constant-potential charges are solved every step by default (`cpmEvery: 1`, was 4 in both slab scenes): holding them made the energy drift.
+- `NoseHooverForce` is a Nose-Hoover chain (Martyna-Tuckerman-Klein, `chain: 3`) with Suzuki-Yoshida sub-steps and `energy()`; its chain state is `eta` and `vEta`.
+- `Simulation.temperature()` leaves out the two degrees of freedom of the conserved momentum in a fully periodic box without fixed particles.
+- `KB` is 0.0019872067 kcal/(mol K), as LAMMPS real units (was 0.001987).
+- `RollingProfile` moved to the analysis modules; force-field constants live in their own module (exports unchanged).
+
+### Added
+- `createWaterSlab` `chargeMode: 'charge'` (constant charge, `electrodeCharge`, `setElectrodeCharge`) and `'thermo'` (thermo-potentiostat, `thermoTau`), from a 2 x 2 capacitance matrix as LAMMPS `fix electrode`; `cpm.charge`, `cpm.potentialDifference`, `cpm.vacuumCapacitance` and `cpm.energy(store)`.
+- `scene.energy()`: kinetic, potential, thermostat heat, cursor work and a conserved energy with an `epoch` counter; `potentialEnergy()` includes the constant-potential and cursor terms, and the mount scene reports `conserved`.
+- `scene.potentialProfile()`, `scene.capacitance()` and `profiles.charge`.
+- `seed` for both slab scenes, `createRng(seed)`, and `rng` options for `Simulation`, `ThermalForce` and `AndersenForce`.
+- `RadialDistribution`, `MeanSquaredDisplacement`, `wham`, `harmonicRestraint`, `yAveragedKernel` and `potentialProfile`.
+- `RollingProfile` `weight` option and `density(group, span)`; `Simulation.degreesOfFreedom()`; boundaries declare `periodicX` and `periodicY`.
+
+### Upgrade notes
+- Replace `farEvery` with `shellEvery` and drop `nearRadius` and `farScheme`.
+- Pass `coulombAlpha: 2 / coulombCutoff` and `cpmEvery: 4` to keep the old water-slab physics.
+- Read `vEta[0]` instead of `NoseHooverForce.xi`.
+- Set `periodicX` and `periodicY` on custom periodic boundaries.
+
 ## [0.7.1]
 
 ### Added

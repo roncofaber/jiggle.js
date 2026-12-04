@@ -49,7 +49,19 @@ export interface SimulationOptions {
     boundary?: PeriodicBoundary | SlabBoundary | ReflectiveBoundary | AbsorbingBoundary;
     maxSpeed?: number;
     dt?: number;
+    /** Random source for initial velocities and mixtures (default: a fresh unseeded createRng()). */
+    rng?: Rng;
 }
+
+/** A seeded random source (mulberry32): random() in [0, 1), gaussian() standard normal. */
+export interface Rng {
+    random(): number;
+    gaussian(): number;
+    readonly seed: number;
+}
+
+/** Without a seed, one is drawn from Math.random. */
+export function createRng(seed?: number): Rng;
 
 export interface MixtureGroup {
     species: string;
@@ -99,6 +111,10 @@ export class Simulation {
     removeConstraint(constraint: Constraint): this;
     addParticle(descriptor: ParticleDescriptor): this;
     removeParticle(index: number): this;
+    rng: Rng;
+    /** Two per free particle, less two when the box is periodic in x and y and nothing is fixed. */
+    degreesOfFreedom(): number;
+    /** In K, from KE = dof kBT / 2. */
     temperature(): number;
     kineticEnergy(): number;
     initVelocities(temperature: number): this;
@@ -121,6 +137,8 @@ export interface RollingProfileOptions {
     groups: string[];
     axis?: 'x' | 'y';
     classify: (store: ParticleStore, index: number) => string | null;
+    /** Bins each particle with this value instead of 1 (a charge, say). */
+    weight?: ((store: ParticleStore, index: number) => number) | null;
 }
 
 export class RollingProfile {
@@ -130,6 +148,56 @@ export class RollingProfile {
     push(hists: Record<string, Float64Array>): void;
     sample(store: ParticleStore, indices?: ArrayLike<number> | null): void;
     mean(group: string): Float64Array;
+    /** mean / (bin * span), with span the box length across the binned axis. */
+    density(group: string, span: number): Float64Array;
+}
+
+/** Potential of a unit charge spread over one bin, averaged over y and over a bin m bins away (index m), in the kernel's units. */
+export function yAveragedKernel(kernel: DSFKernel, options: { bin: number; height: number }): Float64Array;
+/** Convolves a charge per bin with a yAveragedKernel table: the potential per bin. */
+export function potentialProfile(charge: ArrayLike<number>, table: Float64Array): Float64Array;
+
+/** Radial distribution in a slab (x bounded, y periodic), from origins at least rMax inside region. */
+export class RadialDistribution {
+    constructor(options: { rMax: number; bin: number; height: number; region: [number, number] });
+    frames: number;
+    sample(store: ParticleStore, a: ArrayLike<number>, b: ArrayLike<number>, exclude?: ((i: number, j: number) => boolean) | null): void;
+    readonly r: Float64Array;
+    readonly g: Float64Array;
+}
+
+/** Mean squared displacement with every sample as an origin; positions are unwrapped against the given periods. */
+export class MeanSquaredDisplacement {
+    constructor(options: { maxLag: number; width?: number; height?: number });
+    samples: number;
+    sample(store: ParticleStore, indices: ArrayLike<number>): void;
+    /** Indexed by lag in samples; msd[0] is 0. */
+    readonly msd: Float64Array;
+}
+
+export interface UmbrellaWindow { samples: ArrayLike<number>; center: number; k: number }
+/** WHAM of harmonic umbrella windows: free energy F per bin (minimum 0, NaN where unsampled) and window offsets f, in the units of kT. */
+export function wham(windows: UmbrellaWindow[], options: { min: number; max: number; bin: number; kT: number; tol?: number; maxIter?: number }):
+    { x: Float64Array; F: Float64Array; f: Float64Array; iterations: number };
+
+/** A setBias function: the spring 0.5 k (r - center)^2 on one coordinate of one particle; center and k may change between steps. */
+export interface HarmonicRestraint {
+    (store: ParticleStore, sim?: Simulation): void;
+    center: number;
+    k: number;
+    energy(store: ParticleStore): number;
+}
+export function harmonicRestraint(options: { index: number; center: number; k: number; axis?: 'x' | 'y' }): HarmonicRestraint;
+
+/** kcal/(mol K), as LAMMPS real units. */
+export const KB: number;
+/** (Å/fs)² per (kcal/mol) per amu, LAMMPS real units' 1/mvv2e. */
+export const FORCE_CONV: number;
+
+/** Uniform cell list: build() bins particles by cutoff-sized cells, forEachPair() visits each pair in neighbouring cells once. */
+export class CellGrid {
+    build(store: ParticleStore, cutoff: number, width: number, height: number): void;
+    forEachPair(count: number, cb: (i: number, j: number) => void, periodic?: boolean): void;
 }
 
 export type ElectrodeMode = 'anchored' | 'frozen' | 'recenter';
@@ -169,6 +237,8 @@ export interface ElectrodeSlabOptions {
     ionBin?: number;
     waterBin?: number;
     window?: number;
+    /** Seed of all the scene's randomness; omitted, a random one. */
+    seed?: number;
 }
 
 export interface ElectrodeSlabScene {
@@ -210,18 +280,25 @@ export interface WaterSlabOptions {
     ionScale?: number;
     ionMassScale?: number;
     coulombCutoff?: number;
+    /** DSF damping in 1/Å (default 0.2). */
+    coulombAlpha?: number;
     ljCutoff?: number;
     skin?: number;
-    nearRadius?: number;
-    farEvery?: number;
-    farScheme?: 'respa' | 'hold';
+    /** Steps between evaluations of the Coulomb pairs in the list's skin shell, as an impulse (default 2; 1 is exact). */
+    shellEvery?: number;
     thermostatEvery?: number;
     auLayers?: number;
     latticeA?: number;
     electrodeMode?: ElectrodeMode;
     charge?: number;
-    chargeMode?: 'uniform' | 'potential';
+    /** 'uniform' fixed charges; 'potential' constant potential; 'charge' constant charge; 'thermo' the thermo-potentiostat. */
+    chargeMode?: 'uniform' | 'potential' | 'charge' | 'thermo';
+    /** In kcal/(mol e). */
     potential?: number;
+    /** Left electrode charge in e for chargeMode 'charge'. */
+    electrodeCharge?: number;
+    /** Thermo-potentiostat time constant in fs. */
+    thermoTau?: number;
     cpmEvery?: number;
     cpmSites?: 'surface' | 'all';
     cpmInvertEvery?: number;
@@ -238,6 +315,8 @@ export interface WaterSlabOptions {
     healSteps?: number | null;
     /** Explicit gold-ion Lennard-Jones terms (default AU_ION_2D); null uses Lorentz-Berthelot mixing. */
     auIon?: { Na: { epsilon: number; sigma: number }; Cl: { epsilon: number; sigma: number } } | null;
+    /** Seed of all the scene's randomness; omitted, a random one. */
+    seed?: number;
 }
 
 export interface WaterSlabState {
@@ -290,7 +369,7 @@ export interface WaterSlabScene {
     pairs: PackedPairForce;
     cpm: ConstantPotential | null;
     thermostat: ThermalForce;
-    profiles: { ions: RollingProfile; water: RollingProfile };
+    profiles: { ions: RollingProfile; water: RollingProfile; charge: RollingProfile };
     stats: { bodyResets: number; speedCaps: number; omegaCaps: number };
     water: WaterBodies;
     surfXL: number;
@@ -302,6 +381,8 @@ export interface WaterSlabScene {
     step(): void;
     setCharge(q: number): void;
     setPotential(dV: number): void;
+    /** Left electrode charge in e (chargeMode 'charge'). */
+    setElectrodeCharge(Q: number): void;
     setCpmSites(mode: 'surface' | 'all'): void;
     setElectrodeMode(mode: ElectrodeMode): void;
     /** Sets the thermostat target in K. */
@@ -318,7 +399,15 @@ export interface WaterSlabScene {
     sample(): void;
     kinetic(): { gold: number; ions: number; trans: number; rot: number; nGold: number; total: number };
     temperatures(): { waterTrans: number; waterRot: number; ions: number; gold: number };
+    /** Pair, constant-potential and cursor energy in kcal/mol. */
     potentialEnergy(): number;
+    /** heat: energy the thermostats added; work: energy the moving cursor added; conserved = kinetic + potential - heat - work,
+     *  constant up to integration error while epoch (bumped by discrete changes such as settings) stays the same. kcal/mol. */
+    energy(): { kinetic: number; potential: number; heat: number; work: number; conserved: number; epoch: number };
+    /** Mean y-averaged DSF potential per charge-profile bin over the sampling window, kcal/(mol e). */
+    potentialProfile(): Float64Array;
+    /** var(Q)/kT of the left electrode over the sampling window, e^2/(kcal/mol); null unless chargeMode is 'potential' or 'thermo'. */
+    capacitance(): number | null;
     readonly timeFs: number;
 }
 
@@ -354,9 +443,8 @@ export interface PackedPairForceOptions {
     kernel: DSFKernel;
     ljCutoff: number;
     skin?: number;
-    nearRadius?: number;
-    farEvery?: number;
-    farScheme?: 'hold' | 'respa';
+    /** Steps between evaluations of the skin-shell Coulomb pairs, as an impulse (default 1, exact). */
+    shellEvery?: number;
     ljType: Int32Array;
     ljTypes: { epsilon: number; sigma: number }[];
     molId: Int32Array;
@@ -369,23 +457,8 @@ export class PackedPairForce {
     rebuilds: number;
     buildMs: number;
     invalidate(): void;
-    invalidateFar(): void;
     apply(store: ParticleStore, sim: Simulation): void;
     potentialEnergy(store: ParticleStore, sim: Simulation): { coulomb: number; lj: number };
-}
-
-export class Particle {
-    constructor(descriptor: ParticleDescriptor & { mass?: number });
-    x: number;
-    y: number;
-    vx: number;
-    vy: number;
-    fx: number;
-    fy: number;
-    radius: number;
-    mass: number;
-    species: string;
-    resetForces(): void;
 }
 
 export interface SimulationClockOptions {
@@ -409,7 +482,7 @@ export class ThermalForce {
     temperature: number;
     gamma: number;
     isLangevin: boolean;
-    constructor(options?: { temperature?: number; gamma?: number });
+    constructor(options?: { temperature?: number; gamma?: number; rng?: Rng });
     apply(store: ParticleStore, sim: Simulation, context?: object): void;
 }
 
@@ -427,18 +500,23 @@ export class AndersenForce {
     nu: number;
     isLangevin: boolean;
     enabled: boolean;
-    constructor(options?: { temperature?: number; nu?: number });
+    constructor(options?: { temperature?: number; nu?: number; rng?: Rng });
     apply(store: ParticleStore, sim: Simulation, context?: object): void;
 }
 
+/** Nose-Hoover chain (Martyna-Tuckerman-Klein) of `chain` variables. */
 export class NoseHooverForce {
     temperature: number;
     tau: number;
     nRespa: number;
     isLangevin: boolean;
     enabled: boolean;
-    xi: number;
-    constructor(options?: { temperature?: number; tau?: number; nRespa?: number });
+    /** Chain positions and velocities (1/fs). */
+    eta: Float64Array;
+    vEta: Float64Array;
+    constructor(options?: { temperature?: number; tau?: number; chain?: number; nRespa?: number });
+    /** The chain's energy in kcal/mol: kinetic + potential + energy() is conserved. */
+    energy(): number;
     apply(store: ParticleStore, sim: Simulation, context?: object): void;
 }
 
@@ -502,10 +580,28 @@ export interface ConstantPotentialOptions {
     planeRight: number;
     /** Steps between Cholesky factorizations of the matrix, reused in between; 0 solves iteratively each update. */
     invertEvery?: number;
+    /** 'potential' fixes the potential difference, 'charge' the left charge (-Q right), 'thermo' runs the thermo-potentiostat. */
+    mode?: 'potential' | 'charge' | 'thermo';
+    /** Left electrode charge in e for mode 'charge'. */
+    charge?: number;
+    /** K, for mode 'thermo'. */
+    temperature?: number;
+    /** fs, for mode 'thermo'. */
+    thermoTau?: number;
+    rng?: Rng;
 }
 
 /** Caches particle indices: the electrode atoms must not be removed from the simulation. */
 export class ConstantPotential {
+    mode: 'potential' | 'charge' | 'thermo';
+    /** Charge on the left electrode after the last update, e. */
+    charge: number;
+    /** Potential difference left minus right after the last update, kcal/(mol e). */
+    potentialDifference: number;
+    /** Capacitance of the empty cell, e^2/(kcal/mol). */
+    vacuumCapacitance: number;
+    temperature: number;
+    thermoTau: number;
     potential: number;
     every: number;
     tolerance: number;
@@ -524,6 +620,10 @@ export class ConstantPotential {
     setSites(mode: 'surface' | 'all'): void;
     constructor(options: ConstantPotentialOptions);
     setPotential(dV: number): void;
+    /** Switches to mode 'charge' with left charge Q. */
+    setCharge(Q: number): void;
+    /** Self energy of the electrode charges, less sum q V in mode 'potential', kcal/mol. */
+    energy(store: ParticleStore): number;
     /** Marks the charges stale; they are re-solved at the next apply. */
     invalidate(): void;
     update(store: ParticleStore, sim: Simulation): void;
@@ -639,12 +739,16 @@ export class FlockForce {
 
 export class PeriodicBoundary {
     isPeriodic: boolean;
+    readonly periodicX: true;
+    readonly periodicY: true;
     applyPosition(store: ParticleStore, index: number, sim: Simulation): void;
     minImage(dx: number, dy: number, sim: Simulation): Float64Array;
 }
 
 export class SlabBoundary {
     isPeriodic: boolean;
+    readonly periodicX: false;
+    readonly periodicY: true;
     resets: number;
     applyPosition(store: ParticleStore, index: number, sim: Simulation): void;
     minImage(dx: number, dy: number, sim: Simulation): Float64Array;
@@ -652,11 +756,15 @@ export class SlabBoundary {
 
 export class ReflectiveBoundary {
     isPeriodic: boolean;
+    readonly periodicX: false;
+    readonly periodicY: false;
     applyPosition(store: ParticleStore, index: number, sim: Simulation): void;
 }
 
 export class AbsorbingBoundary {
     isPeriodic: boolean;
+    readonly periodicX: false;
+    readonly periodicY: false;
     applyPosition(store: ParticleStore, index: number, sim: Simulation): void;
     filterParticles?(store: ParticleStore, sim: Simulation): void;
 }
