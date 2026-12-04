@@ -7,6 +7,8 @@ import { CoulombPairForce } from '../src/forces/CoulombPairForce.js';
 import { PPPMForce } from '../src/forces/PPPMForce.js';
 import { PackedPairForce } from '../src/forces/PackedPairForce.js';
 import { FiniteFieldForce } from '../src/forces/FiniteFieldForce.js';
+import { ConstantPotential } from '../src/forces/ConstantPotential.js';
+import { KB } from '../src/utils/units.js';
 import { reciprocalPairTable } from '../src/forces/ewald2d.js';
 import { fft2d } from '../src/utils/fft.js';
 import { Simulation, PeriodicBoundary, createRng } from '../src/index.js';
@@ -218,4 +220,78 @@ test('FiniteFieldForce force is minus the energy gradient', () => {
     const e0 = field.energy(store);
     probe.x += h;
     assert.ok(Math.abs(-(field.energy(store) - e0) / h - probe.fx) < 1e-9, 'probe');
+});
+
+// One gold slab of 2 x 3 layers continuing through the x boundary of a periodic box, no electrolyte.
+function goldSlab({ W = 40, rows = 8, spacing = 2.88, layers = [1.2, 3.6, 6.0] } = {}) {
+    const H = rows * spacing, sim = new Simulation({ count: 0, width: W, height: H, boundary: new PeriodicBoundary() });
+    const store = sim.store, left = [], right = [];
+    layers.forEach((lx, l) => {
+        for (let r = 0; r < rows; r++) left.push(store.add({ x: lx, y: (r + (l % 2) / 2) * spacing, charge: 0 }));
+        for (let r = 0; r < rows; r++) right.push(store.add({ x: W - lx, y: (r + ((l + 1) % 2) / 2) * spacing, charge: 0 }));
+    });
+    for (const k of ['x', 'y', 'fx', 'fy', 'charge']) { const w = new Float64Array(store._cap); w.set(store[k]); store[k] = w; }
+    const shift = new Float64Array(store._cap);
+    for (const i of left) shift[i] = W;
+    return { sim, store, left, right, shift };
+}
+
+function fieldSolver(slab, extra = {}) {
+    const kernel = new EwaldKernel({ cutoff: 6 });
+    const field = new FiniteFieldForce({ shift: slab.shift });
+    const cpm = new ConstantPotential({
+        coulomb: kernel, kspace: new EwaldForce({ kernel }), field, left: slab.left, right: slab.right,
+        sites: 'all', planeLeft: 0, planeRight: 0, ...extra,
+    });
+    return { cpm, field };
+}
+
+const sideCharges = (slab) => ({
+    left: slab.left.reduce((a, i) => a + slab.store.charge[i], 0),
+    right: slab.right.reduce((a, i) => a + slab.store.charge[i], 0),
+});
+
+test('Finite field gives equal and opposite face charges linear in the voltage', () => {
+    const slab = goldSlab(), { cpm } = fieldSolver(slab, { potential: 15 });
+    cpm.update(slab.store, slab.sim);
+    const a = sideCharges(slab);
+    assert.ok(a.left > 0 && Math.abs(a.left + a.right) < 1e-9, `${a.left} ${a.right}`);
+    cpm.setPotential(30);
+    cpm.update(slab.store, slab.sim);
+    assert.ok(Math.abs(sideCharges(slab).left - 2 * a.left) < 1e-9 * a.left);
+    assert.ok(Math.abs(cpm.potentialDifference - 30) < 1e-9);
+});
+
+test('Finite field charge mode reproduces the potential mode', () => {
+    const slab = goldSlab(), { cpm } = fieldSolver(slab, { potential: 15 });
+    cpm.update(slab.store, slab.sim);
+    const Q = sideCharges(slab).left;
+    const other = fieldSolver(slab, { mode: 'charge', charge: Q }).cpm;
+    other.update(slab.store, slab.sim);
+    assert.ok(Math.abs(other.potentialDifference - 15) < 1e-6, `${other.potentialDifference}`);
+});
+
+test('Finite field thermo mode samples kT C0', () => {
+    const slab = goldSlab(), dV = 20, T = 300;
+    const { cpm } = fieldSolver(slab, { mode: 'thermo', potential: dV, temperature: T, thermoTau: 50, invertEvery: 1000000, rng: createRng(11) });
+    slab.sim.dt = 2;
+    const qs = [];
+    for (let k = 0; k < 40000; k++) { cpm.apply(slab.store, slab.sim); if (k > 1000 && k % 10 === 0) qs.push(cpm.charge); }
+    const C0 = cpm.vacuumCapacitance, kT = KB * T;
+    const mean = qs.reduce((a, b) => a + b) / qs.length, variance = qs.reduce((a, q) => a + (q - mean) ** 2, 0) / qs.length;
+    assert.ok(Math.abs(mean - C0 * dV) < 0.1 * C0 * dV, `mean ${mean} against ${C0 * dV}`);
+    assert.ok(Math.abs(variance / (kT * C0) - 1) < 0.2, `variance ${variance} against ${kT * C0}`);
+});
+
+test('Dense matrix rebuilds on surface site changes', () => {
+    const slab = goldSlab(), extra = { potential: 15, sites: 'surface', planeLeft: 1.2, planeRight: -1.2, invertEvery: 10 };
+    const { cpm } = fieldSolver(slab, extra);
+    cpm.update(slab.store, slab.sim);
+    assert.equal(cpm.nActive, 16);
+    slab.store.x[slab.left[slab.left.length - 1]] = 4.5;
+    cpm.update(slab.store, slab.sim);
+    assert.equal(cpm.siteChanges, 1);
+    const q = Float64Array.from(slab.store.charge.subarray(0, slab.store.count));
+    fieldSolver(slab, extra).cpm.update(slab.store, slab.sim);
+    for (let i = 0; i < slab.store.count; i++) assert.ok(Math.abs(slab.store.charge[i] - q[i]) < 1e-9, `charge ${i}`);
 });
