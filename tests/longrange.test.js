@@ -6,6 +6,7 @@ import { EwaldForce } from '../src/forces/EwaldForce.js';
 import { CoulombPairForce } from '../src/forces/CoulombPairForce.js';
 import { PPPMForce } from '../src/forces/PPPMForce.js';
 import { PackedPairForce } from '../src/forces/PackedPairForce.js';
+import { FiniteFieldForce } from '../src/forces/FiniteFieldForce.js';
 import { reciprocalPairTable } from '../src/forces/ewald2d.js';
 import { fft2d } from '../src/utils/fft.js';
 import { Simulation, PeriodicBoundary, createRng } from '../src/index.js';
@@ -197,4 +198,24 @@ test('PackedPairForce rejects a periodic box too narrow for its cells', () => {
     const one = () => new Uint8Array(1);
     const packed = new PackedPairForce({ kernel: new EwaldKernel({ cutoff: 6 }), ljCutoff: 6, skin: 2, ljType: Int32Array.of(-1), ljTypes: [], molId: Int32Array.of(-1), alwaysCharged: one(), anchored: one() });
     assert.throws(() => packed.apply(sim.store, sim), RangeError);
+});
+
+test('FiniteFieldForce force is minus the energy gradient', () => {
+    const { sim, store } = chargedBox({ width: 30, height: 30, n: 5, seed: 4 });
+    const shift = new Float64Array(store.count);
+    shift[1] = 30; shift[3] = 30;
+    const probe = { x: 12, y: 7, q: -0.6 }, field = new FiniteFieldForce({ field: 0.7, shift, probe });
+    store.resetForces();
+    field.apply(store, sim);
+    const h = 1e-4;
+    for (let i = 0; i < store.count; i++) {
+        const x0 = store.x[i];
+        store.x[i] = x0 + h; const ep = field.energy(store);
+        store.x[i] = x0 - h; const em = field.energy(store);
+        store.x[i] = x0;
+        assert.ok(Math.abs(-(ep - em) / (2 * h) - store.fx[i]) < 1e-9 && store.fy[i] === 0, `particle ${i}`);
+    }
+    const e0 = field.energy(store);
+    probe.x += h;
+    assert.ok(Math.abs(-(field.energy(store) - e0) / h - probe.fx) < 1e-9, 'probe');
 });
