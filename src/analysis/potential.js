@@ -26,12 +26,17 @@ export function yAveragedKernel(kernel, { bin, height }) {
     return table;
 }
 
-// charge[j] is the charge in bin j (a mean over samples, say); returns the potential in each bin.
-export function potentialProfile(charge, table) {
+// charge[j] is the charge in bin j (a mean over samples, say); returns the potential in each bin. periodic wraps
+// the bins (a box periodic along the profile, with a whole number of bins across it).
+export function potentialProfile(charge, table, { periodic = false } = {}) {
     const n = charge.length, M = table.length - 1, out = new Float64Array(n);
     for (let j = 0; j < n; j++) {
         const q = charge[j];
         if (q === 0) continue;
+        if (periodic) {
+            for (let d = -M; d <= M; d++) out[((j + d) % n + n) % n] += q * table[Math.abs(d)];
+            continue;
+        }
         for (let i = Math.max(0, j - M), e = Math.min(n - 1, j + M); i <= e; i++) out[i] += q * table[Math.abs(i - j)];
     }
     return out;

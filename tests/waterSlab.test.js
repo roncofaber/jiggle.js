@@ -457,3 +457,54 @@ test('a gliding cursor does work that the conserved energy accounts for', () => 
     assert.ok(Math.abs(e1.conserved - e0.conserved) < 0.1 * Math.abs(work), `conserved moved ${e1.conserved - e0.conserved} for work ${work}`);
     assert.equal(e1.epoch, e0.epoch);
 });
+
+const LR_BOX = { width: 40, height: 26 };
+
+test('a gliding cursor under PPPM does work that the conserved energy accounts for', () => {
+    const scene = createWaterSlab({ ...LR_BOX, potential: 15, tau: 1e15, seed: 9, coulomb: 'pppm' });
+    scene.relax(1500);
+    scene.setProbe({ x: scene.surfXL + 6, y: 8 });
+    for (let k = 0; k < 100; k++) scene.step();
+    const e0 = scene.energy();
+    scene.setProbe({ x: scene.surfXL + 20, y: 20 }, 600);
+    for (let k = 0; k < 600; k++) scene.step();
+    const e1 = scene.energy(), work = e1.work - e0.work;
+    assert.ok(Math.abs(work) > 2, `work ${work}`);
+    assert.ok(Math.abs(e1.conserved - e0.conserved) < 0.01 * Math.abs(work), `conserved moved ${e1.conserved - e0.conserved} for work ${work}`);
+});
+const nveDrift = (extra, bound) => {
+    const scene = createWaterSlab({ ...LR_BOX, thermostat: 'langevin', gamma: 0, ionGamma: 0, shellEvery: 1, seed: 1, ...extra });
+    scene.relax(1500);
+    for (let k = 0; k < 300; k++) scene.step();
+    const e0 = scene.energy().conserved;
+    let ke = 0, worst = 0;
+    for (let k = 0; k < 1000; k++) {
+        scene.step();
+        if (k % 50 === 0) { ke += scene.kinetic().total; worst = Math.max(worst, Math.abs(scene.energy().conserved - e0)); }
+    }
+    ke /= 20;
+    assert.ok(worst < bound * ke, `energy moved ${worst} kcal/mol against kinetic energy ${ke}`);
+};
+
+test('Ewald water slab conserves energy', () => nveDrift({ coulomb: 'ewald', potential: 9.2 }, 0.0005));
+
+test('PPPM water slab conserves energy', () => nveDrift({ coulomb: 'pppm', potential: 9.2 }, 0.001));
+
+test('Finite-field profile is flat in the gold', () => {
+    const scene = createWaterSlab({ ...LR_BOX, coulomb: 'ewald', waterDensity: 0, cpmSites: 'all', electrodeMode: 'frozen', potential: 15, seed: 1 });
+    for (let k = 0; k < 20; k++) { scene.step(); scene.sample(); }
+    const phi = scene.potentialProfile(), bin = 0.5, W = LR_BOX.width;
+    const layers = [...new Set(scene.electrodes.left.map(i => scene.store.x[i]))].sort((a, b) => a - b);
+    const half = (lo, hi) => [...phi].filter((_, b) => b * bin >= lo && (b + 1) * bin <= hi);
+    for (const [bins, target] of [[half(layers[0], layers[1]), 7.5], [half(W - layers[1], W - layers[0]), -7.5]]) {
+        const mean = bins.reduce((a, b) => a + b) / bins.length;
+        assert.ok(Math.abs(mean - target) < 0.01 * 7.5, `mean ${mean} against ${target}`);
+        for (const v of bins) assert.ok(Math.abs(v - mean) < 0.02 * 7.5, `bin ${v} against ${mean}`);
+    }
+});
+
+test('Long-range coulomb rejects uniform and charge modes and unknown solvers', () => {
+    assert.throws(() => createWaterSlab({ ...LR_BOX, coulomb: 'pppm', chargeMode: 'uniform' }), RangeError);
+    assert.throws(() => createWaterSlab({ ...LR_BOX, coulomb: 'ewald', chargeMode: 'charge' }), RangeError);
+    assert.throws(() => createWaterSlab({ ...LR_BOX, coulomb: 'p3m' }), RangeError);
+});

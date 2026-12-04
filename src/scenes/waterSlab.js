@@ -1,5 +1,11 @@
 import { Simulation }         from '../core/Simulation.js';
 import { DSFKernel }          from '../forces/DSFKernel.js';
+import { EwaldKernel }        from '../forces/EwaldKernel.js';
+import { EwaldForce }         from '../forces/EwaldForce.js';
+import { PPPMForce }          from '../forces/PPPMForce.js';
+import { FiniteFieldForce }   from '../forces/FiniteFieldForce.js';
+import { greens }             from '../forces/ewald2d.js';
+import { PeriodicBoundary }   from '../boundaries/PeriodicBoundary.js';
 import { PackedPairForce }    from '../forces/PackedPairForce.js';
 import { ConstantPotential }  from '../forces/ConstantPotential.js';
 import { ThermalForce }       from '../forces/ThermalForce.js';
@@ -196,6 +202,7 @@ export function createWaterSlab({
     dt = 2.0, temperature = 300, thermostat: thermostatKind = 'csvr', tau = 100, gamma = 0.005, ionGamma = 0.01, maxSpeed = 0.05,
     waterDensity = 0.08, pairsPerWater = 1 / 22,
     waterScale = 0.6, ionScale = 0.6, ionMassScale = 1,
+    coulomb: coulombKind = 'dsf', accuracy = 1e-5, pppmOrder = 5, pppmMesh = null,
     coulombCutoff = 6, coulombAlpha = 0.2, ljCutoff = 6, skin = 2.5, shellEvery = 2, thermostatEvery = 6,
     auLayers = 3, latticeA = null,
     electrodeMode = 'anchored', charge = 0.5,
@@ -218,6 +225,9 @@ export function createWaterSlab({
     if (!Number.isFinite(charge)) throw new RangeError('charge must be finite');
     if (!Number.isFinite(potential)) throw new RangeError('potential must be finite');
     if (!['uniform', 'potential', 'charge', 'thermo'].includes(chargeMode)) throw new RangeError(`Unknown charge mode: ${chargeMode}`);
+    if (!['dsf', 'ewald', 'pppm'].includes(coulombKind)) throw new RangeError(`Unknown coulomb solver: ${coulombKind}`);
+    const longRange = coulombKind !== 'dsf';
+    if (longRange && !['potential', 'thermo'].includes(chargeMode)) throw new RangeError("a long-range coulomb needs chargeMode 'potential' or 'thermo' (the voltage is a finite field)");
     if (!Number.isFinite(electrodeCharge)) throw new RangeError('electrodeCharge must be finite');
     positive('thermoTau', thermoTau);
     if (!['surface', 'all'].includes(cpmSites)) throw new RangeError(`Unknown cpmSites: ${cpmSites}`);
@@ -253,7 +263,9 @@ export function createWaterSlab({
     const surfXL = layerX[auLayers - 1], surfXR = width - surfXL;
     if (surfXR - surfXL - 5.2 <= 0) throw new RangeError('Electrode geometry leaves no positive fluid extent');
 
-    const sim = new Simulation({ count: 0, width, height, boundary: new SlabBoundary(), dt, maxSpeed });
+    // Long range: the box is periodic in x as well, the gold halves meet through the x boundary, and the voltage is a
+    // uniform field across the cell (finite-field method).
+    const sim = new Simulation({ count: 0, width, height, boundary: longRange ? new PeriodicBoundary() : new SlabBoundary(), dt, maxSpeed });
     const store = sim.store;
     const electrodes = { left: [], right: [] };
     const surfL = [], surfR = [], backL = [], backR = [];
@@ -361,9 +373,17 @@ export function createWaterSlab({
     for (const t of LJ_TYPES) {
         if (0.5 * (t.sigma + cursorSigma) * 2 ** (1 / 6) >= cursorCutoff) throw new RangeError('cursorSigma puts the repulsive core beyond cursorCutoff');
     }
-    const coulomb = new DSFKernel({ cutoff: coulombCutoff, alpha: coulombAlpha });
-    const cursorKernel = new DSFKernel({ cutoff: cursorCutoff });
+    const coulomb = longRange ? new EwaldKernel({ cutoff: coulombCutoff, accuracy }) : new DSFKernel({ cutoff: coulombCutoff, alpha: coulombAlpha });
+    const cursorKernel = longRange ? new EwaldKernel({ cutoff: cursorCutoff, alpha: coulomb.alpha }) : new DSFKernel({ cutoff: cursorCutoff });
     coulomb.probeKernel = cursorKernel;
+    const kspace = !longRange ? null : coulombKind === 'ewald'
+        ? new EwaldForce({ kernel: coulomb, accuracy })
+        : new PPPMForce({ kernel: coulomb, accuracy, order: pppmOrder, mesh: pppmMesh });
+    // x + fieldShift is each charge's x unwrapped: the left gold half sits one box width on, so the field's sawtooth
+    // lies inside the gold; wrap() moves the shift with any charge that crosses x = 0, keeping the field energy continuous.
+    const fieldShift = longRange ? new Float64Array(total) : null;
+    if (fieldShift) for (const i of electrodes.left) fieldShift[i] = width;
+    const field = longRange ? new FiniteFieldForce({ shift: fieldShift }) : null;
     const pairs = new PackedPairForce({
         kernel: coulomb, ljCutoff, skin, shellEvery, ljType, ljTypes: LJ_TYPES, ljPairs, molId, alwaysCharged, anchored,
     });
@@ -372,7 +392,7 @@ export function createWaterSlab({
     const cpm = chargeMode !== 'uniform'
         ? new ConstantPotential({
             coulomb, left: electrodes.left, right: electrodes.right, potential, every: cpmEvery, sites: cpmSites, selfRadius, invertEvery: cpmInvertEvery,
-            mode: chargeMode, charge: electrodeCharge, temperature, thermoTau, rng,
+            mode: chargeMode, charge: electrodeCharge, temperature, thermoTau, rng, kspace, field,
             planeLeft: surfXL - surfGap / 2 - meanX(electrodes.left),
             planeRight: surfXR + surfGap / 2 - meanX(electrodes.right),
         })
@@ -392,7 +412,7 @@ export function createWaterSlab({
             classify: (s, i) => (i === cur ? null : 'q'), weight: (s, i) => s.charge[i],
         }),
     };
-    const chargeSamples = new Float64Array(window);
+    const chargeSamples = new Float64Array(window), fieldSamples = new Float64Array(window);
     let chargeSampled = 0, potentialTable = null;
 
     const ionSlots = Int32Array.from({ length: nIon }, (_, k) => nAu + k);
@@ -467,7 +487,15 @@ export function createWaterSlab({
         store.resetForces();
         if (cpm) cpm.apply(store, sim);
         pairs.apply(store, sim);
-        if (cursorState.on) cursorForces();
+        if (kspace) {
+            probe.fx = 0; probe.fy = 0;
+            kspace.apply(store, sim);
+            field.apply(store);
+        }
+        if (cursorState.on) {
+            cursorForces();
+            if (kspace) { cursorState.fx -= probe.fx; cursorState.fy -= probe.fy; }
+        }
         if (bias) bias(store, sim);
         gatherForces();
     };
@@ -545,6 +573,25 @@ export function createWaterSlab({
 
     const wrap = () => {
         const W = width, H = height, period = 2 * W;
+        if (longRange) {
+            for (let b = 0; b < nW; b++) {
+                const X = bx[b], Y = by[b];
+                if (X >= 0 && X < W && Y >= 0 && Y < H) continue;
+                if (!Number.isFinite(X + Y)) continue;
+                const jump = W * Math.floor(X / W);
+                bx[b] = X - jump;
+                if (jump) for (const i of [oIndex[b], hIndex[2 * b], hIndex[2 * b + 1]]) fieldShift[i] += jump;
+                by[b] = ((Y % H) + H) % H;
+            }
+            for (let i = 0; i < nPoint; i++) {
+                const xx = x[i], yy = y[i];
+                // The cursor stays where it is put, in [0, W], so its field energy never jumps.
+                if (i === cur || (xx >= 0 && xx < W && yy >= 0 && yy < H)) continue;
+                sim.boundary.applyPosition(store, i, sim);
+                fieldShift[i] += xx - x[i];
+            }
+            return;
+        }
         for (let b = 0; b < nW; b++) {
             const X = bx[b], Y = by[b];
             if (X >= 0 && X <= W && Y >= 0 && Y < H) continue;
@@ -704,6 +751,7 @@ export function createWaterSlab({
             if (!c.on) return;
             c.on = false;
             coulomb.probe = null;
+            if (field) field.probe = null;
             c.fx = c.fy = 0;
             bump();
         } else {
@@ -725,6 +773,7 @@ export function createWaterSlab({
             if (cursorGrowSteps === 0) c.grow = 1;
             probe.x = c.tx; probe.y = c.ty;
             coulomb.probe = probe;
+            if (field) field.probe = probe;
             c.fx = c.fy = 0;
             bump();
         }
@@ -756,7 +805,12 @@ export function createWaterSlab({
     // Pair energy, the electrode self and potentiostat terms, and the cursor's interaction with every site.
     const potentialEnergy = () => {
         const e = pairs.potentialEnergy(store, sim);
-        return e.coulomb + e.lj + (cpm ? cpm.energy(store) : 0) + probeEnergy();
+        let u = e.coulomb + e.lj + (cpm ? cpm.energy(store) : 0) + probeEnergy();
+        if (kspace) {
+            const k = kspace.potentialEnergy(store, sim);
+            u += k.reciprocal + k.self + k.background + field.energy(store);
+        }
+        return u;
     };
 
     const initVelocities = () => {
@@ -865,13 +919,45 @@ export function createWaterSlab({
             profiles.ions.sample(store, ionSlots);
             profiles.water.sample(store, oIndex);
             profiles.charge.sample(store);
-            if (cpm) chargeSamples[chargeSampled++ % window] = cpm.charge;
+            if (cpm) {
+                if (field) fieldSamples[chargeSampled % window] = field.field;
+                chargeSamples[chargeSampled++ % window] = cpm.charge;
+            }
         },
         // Mean electrostatic potential across x over the sampling window, averaged over y, in kcal/(mol e) per
         // charge-profile bin; it is the model's own DSF potential, so it is exact up to the binning.
+        // Under a long-range solver: the real-space part convolved periodically, plus the y-averaged reciprocal part
+        // (its k_y = 0 terms), minus the mean field times x, offset so the gold halves read about +dV/2 and -dV/2.
         potentialProfile() {
             potentialTable ??= yAveragedKernel(coulomb, { bin: waterBin, height });
-            return convolve(profiles.charge.mean('q'), potentialTable);
+            const q = profiles.charge.mean('q');
+            const phi = convolve(q, potentialTable, { periodic: longRange });
+            if (!longRange) return phi;
+            const nb = q.length, n = Math.min(chargeSampled, window);
+            let E = 0;
+            for (let k = 0; k < n; k++) E += fieldSamples[k];
+            E = n ? E / n : field.field;
+            const kmax = 2 * coulomb.alpha * Math.sqrt(-Math.log(1e-12)), area = width * height;
+            for (let m = 1; m * 2 * Math.PI / width <= kmax; m++) {
+                const kx = m * 2 * Math.PI / width, g = 2 * greens(kx, 0, coulomb.alpha, coulomb.C, area);
+                const s = Math.sin(kx * waterBin / 2) / (kx * waterBin / 2), w = g * s * s;
+                let cr = 0, ci = 0;
+                for (let j = 0; j < nb; j++) { const xj = (j + 0.5) * waterBin; cr += q[j] * Math.cos(kx * xj); ci += q[j] * Math.sin(kx * xj); }
+                for (let i = 0; i < nb; i++) { const xi = (i + 0.5) * waterBin; phi[i] += w * (cr * Math.cos(kx * xi) + ci * Math.sin(kx * xi)); }
+            }
+            // Gauge: bins wholly inside the gold between its back two layers (clear of the charged surface plane),
+            // centred on zero between the halves.
+            const [lo, hi] = auLayers > 1 ? [layerX[0], layerX[1]] : [0, surfXL];
+            let left = 0, nl = 0, right = 0, nr = 0;
+            for (let i = 0; i < nb; i++) {
+                const x0 = i * waterBin, x1 = x0 + waterBin;
+                phi[i] -= E * (x0 + 0.5 * waterBin);
+                if (x0 >= lo && x1 <= hi) { left += phi[i]; nl++; }
+                if (x0 >= width - hi && x1 <= width - lo) { right += phi[i]; nr++; }
+            }
+            const offset = nl && nr ? -0.5 * (left / nl + right / nr) : 0;
+            for (let i = 0; i < nb; i++) phi[i] += offset;
+            return phi;
         },
         // Differential capacitance var(Q)/kT of the left electrode over the sampling window, in e^2/(kcal/mol),
         // the units of cpm.vacuumCapacitance; null where the charge does not fluctuate at fixed potential.

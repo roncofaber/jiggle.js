@@ -14,7 +14,9 @@ const MODES = ['potential', 'charge', 'thermo'];
 // pair potential, its reciprocal part read from a table, and the electrolyte potential comes from the solver. With a
 // FiniteFieldForce as well, the gold is one conductor (the halves meet through the x boundary): every site obeys
 // phi_i - E x_i = psi with x unwrapped by field.shift, the field E takes the place of psi_L - psi_R as the macro
-// variable (LAMMPS fix electrode ffield), and the potential difference is E times the box width.
+// variable (LAMMPS fix electrode ffield), and the potential difference is E times the box width. Mode 'charge' is
+// not offered under the field: solving E for a fixed left charge lets the field source do work E dM (in this planar
+// geometry the total dipole M does not follow W Q), and holding M instead does not hold the electrode charge.
 export class ConstantPotential {
     constructor({ coulomb, left, right, potential = 0, every = 1, tolerance = 1e-6,
                   maxIterations = 200, selfRadius = 1.0, sites = 'surface', planeLeft, planeRight, invertEvery = 0,
@@ -30,6 +32,7 @@ export class ConstantPotential {
         if (!['surface', 'all'].includes(sites)) throw new RangeError(`Unknown cpmSites: ${sites}`);
         if (!Number.isFinite(planeLeft) || !Number.isFinite(planeRight)) throw new RangeError('planeLeft and planeRight must be finite');
         if (field && !kspace) throw new RangeError('a finite field needs a k-space solver');
+        if (field && mode === 'charge') throw new RangeError("mode 'charge' is not available under a finite field; use 'potential' or 'thermo'");
         this.coulomb       = coulomb;
         this.kspace        = kspace;
         this.field         = field;
@@ -108,6 +111,7 @@ export class ConstantPotential {
 
     setCharge(Q) {
         if (!Number.isFinite(Q)) throw new RangeError('charge must be finite');
+        if (this.field) throw new RangeError("mode 'charge' is not available under a finite field; use 'potential' or 'thermo'");
         this.mode = 'charge';
         this.targetCharge = Q;
         this._stale = true;
@@ -411,7 +415,6 @@ export class ConstantPotential {
         this.vacuumCapacitance = C0;
         let E;
         if (this.mode === 'potential') E = this.potential / Wd;
-        else if (this.mode === 'charge') E = (this.targetCharge - Q0) / K;
         else {
             const c = Math.exp(-elapsed / this.thermoTau), kT = KB * this.temperature, dPsi = Wd * (q0 - Q0) / K;
             const Q = q0 - C0 * (dPsi - this.potential) * (1 - c) + Math.sqrt(Math.max(0, kT * C0 * (1 - c * c))) * this.rng.gaussian();

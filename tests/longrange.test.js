@@ -262,13 +262,10 @@ test('Finite field gives equal and opposite face charges linear in the voltage',
     assert.ok(Math.abs(cpm.potentialDifference - 30) < 1e-9);
 });
 
-test('Finite field charge mode reproduces the potential mode', () => {
-    const slab = goldSlab(), { cpm } = fieldSolver(slab, { potential: 15 });
-    cpm.update(slab.store, slab.sim);
-    const Q = sideCharges(slab).left;
-    const other = fieldSolver(slab, { mode: 'charge', charge: Q }).cpm;
-    other.update(slab.store, slab.sim);
-    assert.ok(Math.abs(other.potentialDifference - 15) < 1e-6, `${other.potentialDifference}`);
+test('Finite field rejects charge mode', () => {
+    const slab = goldSlab();
+    assert.throws(() => fieldSolver(slab, { mode: 'charge', charge: 0.5 }), RangeError);
+    assert.throws(() => fieldSolver(slab).cpm.setCharge(0.5), RangeError);
 });
 
 test('Finite field thermo mode samples kT C0', () => {
