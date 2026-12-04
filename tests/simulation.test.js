@@ -225,6 +225,22 @@ test('BerendsenForce: relaxes monotonically from 600 K to 300 K', () => {
     assert.ok(Math.abs(temperature - 300) <= 15, `final temperature ${temperature} K`);
 });
 
+test('NoseHooverForce: the chain conserves kinetic plus thermostat energy while it cools the gas', () => {
+    const sim = thermostatSimulation();
+    const thermostat = new NoseHooverForce({ temperature: 300, tau: 50 });
+    thermostat.enabled = true;
+    sim.addForce(thermostat);
+    const total = () => sim.kineticEnergy() / FORCE_CONV + thermostat.energy();
+    const e0 = total(), k0 = sim.kineticEnergy() / FORCE_CONV;
+    let worst = 0;
+    for (let step = 0; step < 3000; step++) {
+        sim.step();
+        worst = Math.max(worst, Math.abs(total() - e0));
+    }
+    assert.ok(sim.kineticEnergy() / FORCE_CONV < 0.7 * k0, 'the gas cooled');
+    assert.ok(worst < 1e-4 * k0, `kinetic plus thermostat energy moved ${worst} against ${k0}`);
+});
+
 test('NoseHooverForce: thermalizes with four sub-steps and fixed particles', () => {
     const sim = thermostatSimulation(50);
     const thermostat = new NoseHooverForce({ temperature: 300, tau: 100, nRespa: 4 });
