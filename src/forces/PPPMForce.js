@@ -4,7 +4,7 @@ import { fft2d } from '../utils/fft.js';
 const TWO_PI = 2 * Math.PI;
 const ALIASES = 2;
 const MIN_MESH = 8;
-const MAX_MESH = 4096;
+const MAX_POINTS = 1 << 18;
 
 const sinc = x => (Math.abs(x) < 1e-12 ? 1 : Math.sin(x) / x);
 const signed = (i, n) => (i < n / 2 ? i : i - n);
@@ -46,8 +46,12 @@ export class PPPMForce {
             mx = MIN_MESH; my = MIN_MESH;
             for (;;) {
                 this._influence(mx, my);
-                if (this.estimatedError <= this.accuracy || (mx >= MAX_MESH && my >= MAX_MESH)) break;
-                if (W / mx >= H / my && mx < MAX_MESH) mx *= 2; else my *= 2;
+                if (this.estimatedError <= this.accuracy) break;
+                if (mx * my >= MAX_POINTS) {
+                    throw new RangeError(`no PPPM mesh up to ${MAX_POINTS} points meets accuracy ${this.accuracy} `
+                        + `(estimate ${this.estimatedError.toExponential(1)}); raise the cutoff or the order, or pass mesh`);
+                }
+                if (W / mx >= H / my) mx *= 2; else my *= 2;
             }
         }
         const N = mx * my;

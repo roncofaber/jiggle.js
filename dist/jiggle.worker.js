@@ -1206,7 +1206,7 @@ class EwaldForce {
 const TWO_PI = 2 * Math.PI;
 const ALIASES = 2;
 const MIN_MESH = 8;
-const MAX_MESH = 4096;
+const MAX_POINTS = 1 << 18;
 
 const sinc = x => (Math.abs(x) < 1e-12 ? 1 : Math.sin(x) / x);
 const signed = (i, n) => (i < n / 2 ? i : i - n);
@@ -1248,8 +1248,12 @@ class PPPMForce {
             mx = MIN_MESH; my = MIN_MESH;
             for (;;) {
                 this._influence(mx, my);
-                if (this.estimatedError <= this.accuracy || (mx >= MAX_MESH && my >= MAX_MESH)) break;
-                if (W / mx >= H / my && mx < MAX_MESH) mx *= 2; else my *= 2;
+                if (this.estimatedError <= this.accuracy) break;
+                if (mx * my >= MAX_POINTS) {
+                    throw new RangeError(`no PPPM mesh up to ${MAX_POINTS} points meets accuracy ${this.accuracy} `
+                        + `(estimate ${this.estimatedError.toExponential(1)}); raise the cutoff or the order, or pass mesh`);
+                }
+                if (W / mx >= H / my) mx *= 2; else my *= 2;
             }
         }
         const N = mx * my;
@@ -1523,8 +1527,8 @@ class PackedPairForce {
         const rl = Math.max(this.rcC, this.rcL) + this.skin, rl2 = rl * rl;
         const rC2 = (this.rcC + this.skin) ** 2, rL2 = (this.rcL + this.skin) ** 2;
         const nx = Math.max(1, Math.floor(W / (rl / CELLS))), ny = Math.floor(H / (rl / CELLS));
-        if (ny < 2 * CELLS + 1) throw new RangeError('height must be at least 3 times (cutoff + skin)');
-        if (px && nx < 2 * CELLS + 1) throw new RangeError('a box periodic in x must be at least 3 times (cutoff + skin) wide');
+        if (ny < 2 * CELLS + 1) throw new RangeError('height must be at least 2.5 times (cutoff + skin)');
+        if (px && nx < 2 * CELLS + 1) throw new RangeError('a box periodic in x must be at least 2.5 times (cutoff + skin) wide');
         const cw = W / nx, ch = H / ny;
         const nCells = nx * ny;
         const cellOf = this._buf('_cellOf', Int32Array, count).fill(-1, 0, count);
@@ -3086,6 +3090,8 @@ function createWaterSlab({
     const setElectrodeMode = mode => {
         bump();
         if (!['anchored', 'frozen', 'recenter'].includes(mode)) throw new RangeError(`Unknown electrode mode: ${mode}`);
+        // Under long range the two halves are one slab joined through the x boundary; recentering each would fold gold across it.
+        if (longRange && mode === 'recenter') throw new RangeError("electrodeMode 'recenter' is not available with a long-range coulomb; use 'anchored' or 'frozen'");
         for (const constraint of recenterConstraints) sim.removeConstraint(constraint);
         recenterConstraints = [];
         const gold = [...electrodes.left, ...electrodes.right];

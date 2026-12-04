@@ -153,7 +153,7 @@ export class RollingProfile {
 }
 
 /** Potential of a unit charge spread over one bin, averaged over y and over a bin m bins away (index m), in the kernel's units. */
-export function yAveragedKernel(kernel: DSFKernel, options: { bin: number; height: number }): Float64Array;
+export function yAveragedKernel(kernel: DSFKernel | EwaldKernel, options: { bin: number; height: number }): Float64Array;
 /** Convolves a charge per bin with a yAveragedKernel table: the potential per bin. */
 /** periodic wraps the bins across x, for a box periodic in x. */
 export function potentialProfile(charge: ArrayLike<number>, table: Float64Array, options?: { periodic?: boolean }): Float64Array;
@@ -283,7 +283,7 @@ export interface WaterSlabOptions {
     coulombCutoff?: number;
     /** DSF damping in 1/Å (default 0.2). */
     coulombAlpha?: number;
-    /** Electrostatics, as LAMMPS kspace_style: 'dsf' (default) the damped shifted force in the walled slab; 'ewald' or 'pppm' long range in a box periodic in x and y, with the electrodes as one conductor under a finite field (chargeMode 'potential' or 'thermo' only). */
+    /** Electrostatics, as LAMMPS kspace_style: 'dsf' (default) the damped shifted force in the walled slab; 'ewald' or 'pppm' long range in a box periodic in x and y, with the electrodes as one conductor under a finite field (chargeMode 'potential' or 'thermo', electrodeMode 'anchored' or 'frozen'). */
     coulomb?: 'dsf' | 'ewald' | 'pppm';
     /** Relative force accuracy for 'ewald' and 'pppm' (default 1e-5); sets the Ewald splitting from coulombCutoff, and the k-vectors or mesh. */
     accuracy?: number;
@@ -500,7 +500,7 @@ export interface PPPMForceOptions {
     accuracy?: number;
     /** Charge-assignment order, 2 to 7 (default 5). */
     order?: number;
-    /** [mx, my]; null picks the coarsest power-of-two mesh whose error estimate meets accuracy. */
+    /** [mx, my]; null picks the coarsest power-of-two mesh whose error estimate meets accuracy (setup throws a RangeError if none up to 2^18 points does). */
     mesh?: [number, number] | null;
 }
 
@@ -729,7 +729,7 @@ export class ConstantPotential {
     field: FiniteFieldForce | null;
     /** Switches to mode 'charge' with left charge Q; throws under a finite field. */
     setCharge(Q: number): void;
-    /** Self energy of the electrode charges, less sum q V in mode 'potential', kcal/mol. */
+    /** Self energy of the electrode charges, less sum q V in mode 'potential' without a field, kcal/mol. */
     energy(store: ParticleStore): number;
     /** Marks the charges stale; they are re-solved at the next apply. */
     invalidate(): void;

@@ -503,8 +503,11 @@ test('Finite-field profile is flat in the gold', () => {
     }
 });
 
-test('Long-range coulomb rejects uniform and charge modes and unknown solvers', () => {
+test('Long-range coulomb rejects uniform and charge modes, recentered electrodes and unknown solvers', () => {
     assert.throws(() => createWaterSlab({ ...LR_BOX, coulomb: 'pppm', chargeMode: 'uniform' }), RangeError);
     assert.throws(() => createWaterSlab({ ...LR_BOX, coulomb: 'ewald', chargeMode: 'charge' }), RangeError);
     assert.throws(() => createWaterSlab({ ...LR_BOX, coulomb: 'p3m' }), RangeError);
+    assert.throws(() => createWaterSlab({ ...LR_BOX, coulomb: 'ewald', electrodeMode: 'recenter' }), RangeError);
+    const scene = createWaterSlab({ ...LR_BOX, coulomb: 'ewald' });
+    assert.throws(() => scene.setElectrodeMode('recenter'), RangeError);
 });

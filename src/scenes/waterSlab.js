@@ -429,6 +429,8 @@ export function createWaterSlab({
     const setElectrodeMode = mode => {
         bump();
         if (!['anchored', 'frozen', 'recenter'].includes(mode)) throw new RangeError(`Unknown electrode mode: ${mode}`);
+        // Under long range the two halves are one slab joined through the x boundary; recentering each would fold gold across it.
+        if (longRange && mode === 'recenter') throw new RangeError("electrodeMode 'recenter' is not available with a long-range coulomb; use 'anchored' or 'frozen'");
         for (const constraint of recenterConstraints) sim.removeConstraint(constraint);
         recenterConstraints = [];
         const gold = [...electrodes.left, ...electrodes.right];

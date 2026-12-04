@@ -85,8 +85,8 @@ export class PackedPairForce {
         const rl = Math.max(this.rcC, this.rcL) + this.skin, rl2 = rl * rl;
         const rC2 = (this.rcC + this.skin) ** 2, rL2 = (this.rcL + this.skin) ** 2;
         const nx = Math.max(1, Math.floor(W / (rl / CELLS))), ny = Math.floor(H / (rl / CELLS));
-        if (ny < 2 * CELLS + 1) throw new RangeError('height must be at least 3 times (cutoff + skin)');
-        if (px && nx < 2 * CELLS + 1) throw new RangeError('a box periodic in x must be at least 3 times (cutoff + skin) wide');
+        if (ny < 2 * CELLS + 1) throw new RangeError('height must be at least 2.5 times (cutoff + skin)');
+        if (px && nx < 2 * CELLS + 1) throw new RangeError('a box periodic in x must be at least 2.5 times (cutoff + skin) wide');
         const cw = W / nx, ch = H / ny;
         const nCells = nx * ny;
         const cellOf = this._buf('_cellOf', Int32Array, count).fill(-1, 0, count);
