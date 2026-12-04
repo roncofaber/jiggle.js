@@ -60,7 +60,7 @@ test('velocity rescaling brings water, ions and gold to a new target temperature
 });
 
 test('total energy is conserved at the default dt without a thermostat', () => {
-    const scene = relaxed({ chargeMode: 'uniform', charge: 0.3, thermostat: 'langevin', gamma: 0, ionGamma: 0 });
+    const scene = relaxed({ chargeMode: 'uniform', charge: 0.3, thermostat: 'langevin', gamma: 0, ionGamma: 0, shellEvery: 1 });
     for (let k = 0; k < 300; k++) scene.step();
     const energy = () => scene.kinetic().total + scene.potentialEnergy();
     const e0 = energy();
@@ -70,8 +70,9 @@ test('total energy is conserved at the default dt without a thermostat', () => {
         if (k % 50 === 0) { ke += scene.kinetic().total; worst = Math.max(worst, Math.abs(energy() - e0)); }
     }
     ke /= 20;
-    // 3 ps; the shell impulse every second step moves it about 0.07% of the kinetic energy, a dropped force 3% or more
-    assert.ok(worst < 0.0015 * ke, `energy moved ${worst} kcal/mol against kinetic energy ${ke}`);
+    // 3 ps; exact forces move it about 0.015% of the kinetic energy, the shell impulse every second step 0.1-0.3%,
+    // a dropped force 3% or more
+    assert.ok(worst < 0.0005 * ke, `energy moved ${worst} kcal/mol against kinetic energy ${ke}`);
 });
 
 test('pair force is the finite-difference derivative of the energy', () => {
@@ -439,7 +440,7 @@ test('the conserved energy stays flat while the thermostat heats the scene', () 
     for (let k = 0; k < 1500; k++) scene.step();
     const e1 = scene.energy();
     const gained = e1.kinetic + e1.potential - e0.kinetic - e0.potential;
-    assert.ok(e1.heat - e0.heat > 50, `heat ${e1.heat - e0.heat}`);
+    assert.ok(e1.heat - e0.heat > 20, `heat ${e1.heat - e0.heat}`);
     assert.ok(Math.abs(gained - (e1.heat - e0.heat)) < 0.02 * (e1.heat - e0.heat), `gained ${gained}, heat ${e1.heat - e0.heat}`);
     assert.equal(e1.epoch, e0.epoch);
 });

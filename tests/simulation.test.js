@@ -379,3 +379,18 @@ test('LJForce: Verlet list survives removing a particle mid-run', () => {
     ver.step();
     assertSameForces(ver);
 });
+
+test('temperature leaves out the conserved momentum only in a fully periodic box without fixed particles', () => {
+    const make = (boundary, fixed) => {
+        const sim = new Simulation({ count: 0, width: 50, height: 50, boundary });
+        for (let i = 0; i < 4; i++) sim.store.add({ x: 10 * i + 5, y: 5, mass: 2, vx: i % 2 ? 0.1 : -0.1, vy: 0, fixed: fixed && i === 3 });
+        return sim;
+    };
+    const kT = ke => ke / (KB * FORCE_CONV);
+    const periodic = make(new PeriodicBoundary(), false);
+    assert.equal(periodic.degreesOfFreedom(), 6);
+    assert.ok(Math.abs(periodic.temperature() - 2 * kT(periodic.kineticEnergy()) / 6) < 1e-9);
+    assert.equal(make(new PeriodicBoundary(), true).degreesOfFreedom(), 6);
+    assert.equal(make(new SlabBoundary(), false).degreesOfFreedom(), 8);
+    assert.equal(KB, 0.0019872067);
+});

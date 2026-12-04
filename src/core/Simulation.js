@@ -169,13 +169,21 @@ export class Simulation {
         return ke;
     }
 
-    // Instantaneous temperature in Kelvin (2D equipartition: KE = N·kBT).
-    // KE is in amu·(Å/fs)²; kB in those units = KB * FORCE_CONV.
-    temperature() {
+    // Two per free particle, less the two of the total momentum, which is conserved only in a fully periodic
+    // box with nothing pinned (forces that break it, such as a Langevin bath, are not detected).
+    degreesOfFreedom() {
         const { fixed, count } = this.store;
         let n = 0;
         for (let i = 0; i < count; i++) if (!fixed[i]) n++;
-        return n ? this.kineticEnergy() / (n * KB * FORCE_CONV) : 0;
+        const momentum = this.boundary instanceof PeriodicBoundary && n === count && n > 1;
+        return 2 * n - (momentum ? 2 : 0);
+    }
+
+    // Instantaneous temperature in Kelvin from 2D equipartition, KE = dof kBT / 2.
+    // KE is in amu·(Å/fs)²; kB in those units = KB * FORCE_CONV.
+    temperature() {
+        const dof = this.degreesOfFreedom();
+        return dof ? 2 * this.kineticEnergy() / (dof * KB * FORCE_CONV) : 0;
     }
 
     // Assign velocities from the Maxwell-Boltzmann distribution at `temperature` K.
