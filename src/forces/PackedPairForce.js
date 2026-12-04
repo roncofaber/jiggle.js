@@ -12,6 +12,9 @@ const CELLS = 2;
 // time-reversible (shellEvery = 1 is exact).
 // The LJ force is shifted in force/r, so it is the exact derivative of
 // U(r) - U(rc) + fc (r^2 - rc^2) / 2 with fc = f(rc) the force/r at the cutoff.
+// With a boundary periodic in x, x is handled like y (unwrapped, per-pair shift). With a kernel that has
+// exclusion tables (EwaldKernel), same-molecule pairs get its correction every step, since the reciprocal
+// sum includes them.
 export class PackedPairForce {
     constructor({ kernel, ljCutoff, skin = 2.0, shellEvery = 1, ljType, ljTypes, ljPairs = [], molId, alwaysCharged, anchored }) {
         this.k = kernel;
@@ -49,10 +52,12 @@ export class PackedPairForce {
         this.n = 0;
         this.nNear = 0; this.nFar = 0; this.nLJ = 0;
         const c = 1 << 15;
-        this.cj = new Int32Array(c); this.cs = new Float64Array(c);
-        this.fj = new Int32Array(c); this.fs = new Float64Array(c);
-        this.lj = new Int32Array(c); this.ls = new Float64Array(c);
+        this.cj = new Int32Array(c); this.cs = new Float64Array(c); this.cx = new Float64Array(c);
+        this.fj = new Int32Array(c); this.fs = new Float64Array(c); this.fx = new Float64Array(c);
+        this.lj = new Int32Array(c); this.ls = new Float64Array(c); this.lxs = new Float64Array(c);
         this.ltp = new Uint16Array(c);
+        this.xa = new Int32Array(256); this.xb = new Int32Array(256); this.xsx = new Float64Array(256); this.xsy = new Float64Array(256);
+        this.nX = 0;
     }
 
     invalidate() { this.stale = true; }
@@ -74,12 +79,14 @@ export class PackedPairForce {
     build(store, sim) {
         const t0 = performance.now();
         const { x, y, charge, count } = store;
-        const W = sim.width, H = sim.height, hH = 0.5 * H;
+        const W = sim.width, H = sim.height, hH = 0.5 * H, hW = 0.5 * W;
+        const px = !!sim.boundary?.periodicX, excl = !!this.k.exclusionFOverR;
         const { ljType, molId, alwaysCharged, anchored, nt } = this;
         const rl = Math.max(this.rcC, this.rcL) + this.skin, rl2 = rl * rl;
         const rC2 = (this.rcC + this.skin) ** 2, rL2 = (this.rcL + this.skin) ** 2;
         const nx = Math.max(1, Math.floor(W / (rl / CELLS))), ny = Math.floor(H / (rl / CELLS));
         if (ny < 2 * CELLS + 1) throw new RangeError('height must be at least 3 times (cutoff + skin)');
+        if (px && nx < 2 * CELLS + 1) throw new RangeError('a box periodic in x must be at least 3 times (cutoff + skin) wide');
         const cw = W / nx, ch = H / ny;
         const nCells = nx * ny;
         const cellOf = this._buf('_cellOf', Int32Array, count).fill(-1, 0, count);
@@ -99,20 +106,20 @@ export class PackedPairForce {
         for (let i = 0; i < count; i++) if (cellOf[i] >= 0) map[fill[cellOf[i]]++] = i;
         this.n = n;
         this.map = map;
-        for (const name of ['lx', 'ly', 'yp', 'lx0', 'ly0', 'lq', 'lfx', 'lfy']) this._buf(name, Float64Array, n);
+        for (const name of ['lx', 'ly', 'xp', 'yp', 'lx0', 'ly0', 'lq', 'lfx', 'lfy']) this._buf(name, Float64Array, n);
         this.lfx.fill(0, 0, n); this.lfy.fill(0, 0, n);
         const lx = this.lx, ly = this.ly;
         const lc = this._buf('_lc', Uint8Array, n), lt = this._buf('_lt', Int32Array, n), lm = this._buf('_lm', Int32Array, n);
         const lfix = this._buf('_lfix', Uint8Array, n), lcell = this._buf('_lcell', Int32Array, n);
         for (let a = 0; a < n; a++) {
             const m = map[a];
-            lx[a] = x[m]; ly[a] = y[m]; this.yp[a] = y[m]; this.lx0[a] = x[m]; this.ly0[a] = y[m];
+            lx[a] = x[m]; ly[a] = y[m]; this.xp[a] = x[m]; this.yp[a] = y[m]; this.lx0[a] = x[m]; this.ly0[a] = y[m];
             this.lq[a] = charge[m];
             lc[a] = charge[m] !== 0 || alwaysCharged[m] ? 1 : 0;
             lt[a] = ljType[m]; lm[a] = molId[m]; lfix[a] = anchored[m]; lcell[a] = cellOf[m];
         }
         this._buf('cStart', Int32Array, n + 1); this._buf('fStart', Int32Array, n + 1); this._buf('lStart', Int32Array, n + 1);
-        let nC = 0, nF = 0, nL = 0;
+        let nC = 0, nF = 0, nL = 0, nX = 0;
         const nearLim = this.rcC * this.rcC;
         for (let a = 0; a < n; a++) {
             const c = lcell[a], ci = (c / ny) | 0, cj = c - ci * ny;
@@ -122,53 +129,70 @@ export class PackedPairForce {
             if (yl < 0) { s1l = 0; s2l = ny + yl; s2h = ny - 1; }
             else if (yh >= ny) { s1h = ny - 1; s2h = yh - ny; }
             for (let ox = 0; ox <= CELLS; ox++) {
-                const ax = ci + ox;
-                if (ax < 0 || ax >= nx) continue;
+                let ax = ci + ox;
+                if (ax >= nx) { if (!px) continue; ax -= nx; }
                 const base = ax * ny;
                 for (let span = 0; span < 2; span++) {
                     const lo = span ? s2l : s1l, hi = span ? s2h : s1h;
                     if (hi < lo) continue;
                     const bEnd = cstart[base + hi + 1];
-                    for (let b = Math.max(a + 1, cstart[base + lo]); b < bEnd; b++) {
-                        const dx = xa - lx[b];
+                    // Within the own column only later sites pair with a; other columns hold each pair once.
+                    for (let b = ox === 0 ? Math.max(a + 1, cstart[base + lo]) : cstart[base + lo]; b < bEnd; b++) {
+                        let dx = xa - lx[b], sx = 0;
+                        if (px) { if (dx > hW) sx = -W; else if (dx < -hW) sx = W; dx += sx; }
                         if (dx * dx >= rl2) continue;
                         let dy = ya - ly[b], sy = 0;
                         if (dy > hH) sy = -H; else if (dy < -hH) sy = H;
                         dy += sy;
                         const d2 = dx * dx + dy * dy;
                         if (d2 >= rl2) continue;
-                        if (d2 < rC2 && ca && lc[b] && !(ma >= 0 && lm[b] === ma)) {
+                        const same = ma >= 0 && lm[b] === ma;
+                        if (d2 < rC2 && ca && lc[b] && !same) {
                             if (d2 < nearLim) {
-                                if (nC >= this.cj.length) this._grow('cj', 'cs');
-                                this.cj[nC] = b; this.cs[nC++] = sy;
+                                if (nC >= this.cj.length) this._grow('cj', 'cs', 'cx');
+                                this.cj[nC] = b; this.cs[nC] = sy; if (px) this.cx[nC] = sx; nC++;
                             } else {
-                                if (nF >= this.fj.length) this._grow('fj', 'fs');
-                                this.fj[nF] = b; this.fs[nF++] = sy;
+                                if (nF >= this.fj.length) this._grow('fj', 'fs', 'fx');
+                                this.fj[nF] = b; this.fs[nF] = sy; if (px) this.fx[nF] = sx; nF++;
                             }
+                        } else if (same && excl && ca && lc[b]) {
+                            if (nX >= this.xa.length) this._grow('xa', 'xb', 'xsx', 'xsy');
+                            this.xa[nX] = a; this.xb[nX] = b; this.xsx[nX] = sx; this.xsy[nX++] = sy;
                         }
                         const tb = lt[b];
                         if (d2 < rL2 && ta >= 0 && tb >= 0 && !(fa && lfix[b])) {
-                            if (nL >= this.lj.length) this._grow('lj', 'ls', 'ltp');
-                            this.lj[nL] = b; this.ls[nL] = sy; this.ltp[nL++] = ta * nt + tb;
+                            if (nL >= this.lj.length) this._grow('lj', 'ls', 'lxs', 'ltp');
+                            this.lj[nL] = b; this.ls[nL] = sy; if (px) this.lxs[nL] = sx; this.ltp[nL++] = ta * nt + tb;
                         }
                     }
                 }
             }
             this.cStart[a + 1] = nC; this.fStart[a + 1] = nF; this.lStart[a + 1] = nL;
         }
-        this.nNear = nC; this.nFar = nF; this.nLJ = nL;
+        this.nNear = nC; this.nFar = nF; this.nLJ = nL; this.nX = nX;
+        this._px = px;
         this.stale = false;
         this.rebuilds++;
         this.buildMs += performance.now() - t0;
     }
 
     _gather(store, sim) {
-        const { x, y, charge } = store, { map, lx, ly, yp, lx0, ly0, lq, lfx, lfy, n } = this;
-        const H = sim.height, hh = 0.5 * H, lim = 0.25 * this.skin * this.skin;
+        const { x, y, charge } = store, { map, lx, ly, xp, yp, lx0, ly0, lq, lfx, lfy, n } = this;
+        const H = sim.height, hh = 0.5 * H, W = sim.width, hw = 0.5 * W, lim = 0.25 * this.skin * this.skin;
+        const px = !!sim.boundary?.periodicX;
         let moved = false;
+        if (px) {
+            for (let a = 0; a < n; a++) {
+                const xx = x[map[a]];
+                let e = xx - xp[a];
+                if (e > hw) e -= W; else if (e < -hw) e += W;
+                lx[a] += e;
+                xp[a] = xx;
+            }
+        }
         for (let a = 0; a < n; a++) {
             const m = map[a];
-            lx[a] = x[m];
+            if (!px) lx[a] = x[m];
             const yy = y[m];
             let d = yy - yp[a];
             if (d > hh) d -= H; else if (d < -hh) d += H;
@@ -194,7 +218,30 @@ export class PackedPairForce {
 
     // Near pairs are almost all inside the cutoff and the table is zero beyond it, so their loop stays
     // branch-free; most far pairs are still beyond the cutoff, so the far loop skips them.
-    _coulomb(start, jj, ss, outX, outY, skipBeyond, weight = 1) {
+    _coulomb(start, jj, ss, xs, outX, outY, skipBeyond, weight = 1) {
+        const { lx, ly, lq, n } = this;
+        const tab = this.k.table, tn = this.k.n, scale = tn / this.k.rc2;
+        for (let a = 0; a < n; a++) {
+            const qa = weight * lq[a];
+            if (qa === 0) continue;
+            const xa = lx[a], ya = ly[a];
+            let fxa = 0, fya = 0;
+            for (let p = start[a], e = start[a + 1]; p < e; p++) {
+                const b = jj[p];
+                const dx = xa - lx[b] + xs[p], dy = ya - ly[b] + ss[p];
+                const u = (dx * dx + dy * dy) * scale;
+                if (skipBeyond && u >= tn) continue;
+                const t = u < tn ? u | 0 : tn;
+                const f = qa * lq[b] * (tab[t] + (tab[t + 1] - tab[t]) * (u - t));
+                const gx = f * dx, gy = f * dy;
+                fxa += gx; fya += gy; outX[b] -= gx; outY[b] -= gy;
+            }
+            outX[a] += fxa; outY[a] += fya;
+        }
+    }
+
+    // The walled (non-periodic x) copy without x shifts: reading them costs about 6% of a hero step.
+    _coulombWalled(start, jj, ss, outX, outY, skipBeyond, weight = 1) {
         const { lx, ly, lq, n } = this;
         const tab = this.k.table, tn = this.k.n, scale = tn / this.k.rc2;
         for (let a = 0; a < n; a++) {
@@ -216,19 +263,34 @@ export class PackedPairForce {
         }
     }
 
+    _exclusions(outX, outY) {
+        const { lx, ly, lq, xa, xb, xsx, xsy, nX, k } = this;
+        for (let p = 0; p < nX; p++) {
+            const a = xa[p], b = xb[p], dx = lx[a] - lx[b] + xsx[p], dy = ly[a] - ly[b] + xsy[p];
+            const f = lq[a] * lq[b] * k.exclusionFOverR(dx * dx + dy * dy);
+            outX[a] += f * dx; outY[a] += f * dy; outX[b] -= f * dx; outY[b] -= f * dy;
+        }
+    }
+
     apply(store, sim) {
         this._prepare(store, sim);
         const { lfx, lfy } = this;
-        this._coulomb(this.cStart, this.cj, this.cs, lfx, lfy);
-        if (this.phase === 0) this._coulomb(this.fStart, this.fj, this.fs, lfx, lfy, true, this.shellEvery);
+        if (this._px) {
+            this._coulomb(this.cStart, this.cj, this.cs, this.cx, lfx, lfy);
+            if (this.phase === 0) this._coulomb(this.fStart, this.fj, this.fs, this.fx, lfx, lfy, true, this.shellEvery);
+        } else {
+            this._coulombWalled(this.cStart, this.cj, this.cs, lfx, lfy);
+            if (this.phase === 0) this._coulombWalled(this.fStart, this.fj, this.fs, lfx, lfy, true, this.shellEvery);
+        }
         this.phase = (this.phase + 1) % this.shellEvery;
-        const { lx, ly, lStart, lj, ltp, a12, a6, fc, ls, rcL2, n } = this;
+        if (this.nX) this._exclusions(lfx, lfy);
+        const { lx, ly, lStart, lj, ltp, a12, a6, fc, ls, lxs, rcL2, n, _px: px } = this;
         for (let a = 0; a < n; a++) {
             const xa = lx[a], ya = ly[a];
             let fxa = 0, fya = 0;
             for (let p = lStart[a], e = lStart[a + 1]; p < e; p++) {
                 const b = lj[p], tp = ltp[p];
-                const dx = xa - lx[b], dy = ya - ly[b] + ls[p];
+                const dx = xa - lx[b] + (px ? lxs[p] : 0), dy = ya - ly[b] + ls[p];
                 let d2 = dx * dx + dy * dy;
                 if (d2 >= rcL2) continue;
                 if (d2 < 3) d2 = 3;
@@ -245,24 +307,28 @@ export class PackedPairForce {
 
     potentialEnergy(store, sim) {
         this._prepare(store, sim);
-        const { lx, ly, lq, n, k, rcL2 } = this;
+        const { lx, ly, lq, n, k, rcL2, _px: px } = this;
         let lj = 0;
-        const sum = (start, jj, ss) => {
+        const sum = (start, jj, ss, xs) => {
             let e = 0;
             for (let a = 0; a < n; a++) {
                 for (let p = start[a]; p < start[a + 1]; p++) {
-                    const b = jj[p], dx = lx[a] - lx[b], dy = ly[a] - ly[b] + ss[p];
+                    const b = jj[p], dx = lx[a] - lx[b] + (px ? xs[p] : 0), dy = ly[a] - ly[b] + ss[p];
                     e += lq[a] * lq[b] * k.energyR2(dx * dx + dy * dy);
                 }
             }
             return e;
         };
-        const coul = sum(this.cStart, this.cj, this.cs) + sum(this.fStart, this.fj, this.fs);
-        const { lStart, lj: lji, ltp, a12, a6, fc, ls } = this;
+        let coul = sum(this.cStart, this.cj, this.cs, this.cx) + sum(this.fStart, this.fj, this.fs, this.fx);
+        for (let p = 0; p < this.nX; p++) {
+            const a = this.xa[p], b = this.xb[p], dx = lx[a] - lx[b] + this.xsx[p], dy = ly[a] - ly[b] + this.xsy[p];
+            coul += lq[a] * lq[b] * k.exclusionEnergyR2(dx * dx + dy * dy);
+        }
+        const { lStart, lj: lji, ltp, a12, a6, fc, ls, lxs } = this;
         const rc4 = rcL2 * rcL2;
         for (let a = 0; a < n; a++) {
             for (let p = lStart[a]; p < lStart[a + 1]; p++) {
-                const b = lji[p], tp = ltp[p], dx = lx[a] - lx[b], dy = ly[a] - ly[b] + ls[p];
+                const b = lji[p], tp = ltp[p], dx = lx[a] - lx[b] + (px ? lxs[p] : 0), dy = ly[a] - ly[b] + ls[p];
                 let d2 = dx * dx + dy * dy;
                 if (d2 >= rcL2) continue;
                 if (d2 < 3) d2 = 3;

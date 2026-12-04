@@ -5,6 +5,7 @@ import { erfc, COULOMB_K } from '../src/forces/DSFKernel.js';
 import { EwaldForce } from '../src/forces/EwaldForce.js';
 import { CoulombPairForce } from '../src/forces/CoulombPairForce.js';
 import { PPPMForce } from '../src/forces/PPPMForce.js';
+import { PackedPairForce } from '../src/forces/PackedPairForce.js';
 import { reciprocalPairTable } from '../src/forces/ewald2d.js';
 import { fft2d } from '../src/utils/fft.js';
 import { Simulation, PeriodicBoundary, createRng } from '../src/index.js';
@@ -163,4 +164,37 @@ test('PPPM conserves momentum', () => {
     let sx = 0, sy = 0, fmax = 0;
     for (let i = 0; i < store.count; i++) { sx += f.fx[i]; sy += f.fy[i]; fmax = Math.max(fmax, Math.abs(f.fx[i]), Math.abs(f.fy[i])); }
     assert.ok(Math.abs(sx) < 1e-10 * fmax * store.count && Math.abs(sy) < 1e-10 * fmax * store.count, `${sx}, ${sy}`);
+});
+
+test('PackedPairForce matches CoulombPairForce with periodic x and exclusions', () => {
+    const W = 36, H = 36, sim = new Simulation({ count: 0, width: W, height: H, boundary: new PeriodicBoundary() });
+    const store = sim.store, rng = createRng(11), molId = [];
+    for (let m = 0; m < 20; m++) {
+        // Half the molecules sit on a box edge so their sites and pairs straddle the boundaries.
+        const cx = m % 2 ? rng.random() * W : (m % 4 ? 0.3 : W - 0.3), cy = m % 3 ? rng.random() * H : 0.2, t = rng.random() * 2 * Math.PI;
+        for (const [r, a, q] of [[0, 0, -0.8], [0.96, 0.9, 0.4], [0.96, -0.9, 0.4]]) {
+            store.add({ x: ((cx + r * Math.cos(t + a)) % W + W) % W, y: ((cy + r * Math.sin(t + a)) % H + H) % H, charge: q });
+            molId.push(m);
+        }
+    }
+    for (const k of ['x', 'y', 'fx', 'fy', 'charge']) { const w = new Float64Array(store._cap); w.set(store[k]); store[k] = w; }
+    const n = store.count, kernel = new EwaldKernel({ cutoff: 6 });
+    const packed = new PackedPairForce({
+        kernel, ljCutoff: 6, skin: 2, ljType: new Int32Array(n).fill(-1), ljTypes: [], molId: Int32Array.from(molId),
+        alwaysCharged: new Uint8Array(n), anchored: new Uint8Array(n),
+    });
+    const ref = new CoulombPairForce({ kernel, exclude: (i, j) => molId[i] === molId[j] });
+    const e1 = packed.potentialEnergy(store, sim).coulomb, e2 = ref.potentialEnergy(store, sim);
+    assert.ok(rel(e1, e2) < 1e-9, `energy ${e1} vs ${e2}`);
+    const f1 = kspaceForces(packed, store, sim), f2 = kspaceForces(ref, store, sim);
+    const fmax = Math.max(...f2.fx.map(Math.abs), ...f2.fy.map(Math.abs));
+    for (let i = 0; i < n; i++) assert.ok(Math.abs(f1.fx[i] - f2.fx[i]) < 1e-9 * fmax && Math.abs(f1.fy[i] - f2.fy[i]) < 1e-9 * fmax, `force ${i}`);
+});
+
+test('PackedPairForce rejects a periodic box too narrow for its cells', () => {
+    const sim = new Simulation({ count: 0, width: 15, height: 40, boundary: new PeriodicBoundary() });
+    sim.store.add({ x: 1, y: 1, charge: 1 });
+    const one = () => new Uint8Array(1);
+    const packed = new PackedPairForce({ kernel: new EwaldKernel({ cutoff: 6 }), ljCutoff: 6, skin: 2, ljType: Int32Array.of(-1), ljTypes: [], molId: Int32Array.of(-1), alwaysCharged: one(), anchored: one() });
+    assert.throws(() => packed.apply(sim.store, sim), RangeError);
 });
