@@ -15,4 +15,11 @@ export default [
             name: 'Jiggle',
         },
     },
+    {
+        input: 'src/worker.js',
+        output: {
+            file: 'dist/jiggle.worker.js',
+            format: 'esm',
+        },
+    },
 ];

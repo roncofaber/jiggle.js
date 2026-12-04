@@ -10,7 +10,7 @@ export function isHostScope(scope) {
         && !('document' in scope) && scope.location?.hash === '#' + HOST_MARK;
 }
 
-function installHost(scope) {
+export function installHost(scope) {
     let engine = null, queue = Promise.resolve();
     const post = msg => scope.postMessage(msg);
     scope.onmessage = e => {
@@ -25,6 +25,7 @@ function installHost(scope) {
         });
     };
     scope.onunhandledrejection = e => post({ type: 'error', message: String(e.reason && e.reason.stack || e.reason) });
+    post({ type: 'hello' });
 }
 
 if (isHostScope(globalThis)) installHost(globalThis);

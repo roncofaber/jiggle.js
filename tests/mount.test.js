@@ -26,8 +26,8 @@ function fakePage(width) {
     Object.assign(globalThis, {
         document: Object.assign(target(), { baseURI: 'http://localhost/', hidden: false }),
         window: { matchMedia: () => ({ matches: false }), devicePixelRatio: 1 },
-        IntersectionObserver: class { constructor(cb) { this.cb = cb; } observe() { this.cb([{ isIntersecting: true }]); } disconnect() {} },
-        ResizeObserver: class { constructor(cb) { page.resize = cb; } observe() {} disconnect() {} },
+        IntersectionObserver: class { constructor(cb) { this.cb = cb; } observe() { this.cb([{ isIntersecting: true }]); } unobserve() {} disconnect() {} },
+        ResizeObserver: class { constructor(cb) { page.resize = cb; } observe() {} unobserve() {} disconnect() {} },
         requestAnimationFrame: () => 1,
         cancelAnimationFrame: () => {},
     });
@@ -50,7 +50,7 @@ test('mount runs a scene module on the main thread and a resize keeps the calls 
     sim.destroy();
 });
 
-test('after a worker fails to start, the main-thread fallback keeps running on the fresh canvas', async () => {
+test('after a worker fails before the scene is ready, the main-thread fallback keeps running on the fresh canvas', async () => {
     globalThis.__sceneCalls = [];
     const observers = [];
     let frames = 0;
@@ -77,7 +77,7 @@ test('after a worker fails to start, the main-thread fallback keeps running on t
         },
         ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
         Worker: class {
-            constructor(url, opts) { void opts.type; if (url === 'http://') throw new TypeError('bad url'); setTimeout(() => this.onerror({ message: 'boom', preventDefault() {} })); }
+            constructor(url, opts) { void opts.type; if (url === 'http://') throw new TypeError('bad url'); setTimeout(() => { this.onmessage({ data: { type: 'hello' } }); this.onerror({ message: 'boom', preventDefault() {} }); }); }
             postMessage() {}
             terminate() {}
         },
@@ -95,4 +95,98 @@ test('after a worker fails to start, the main-thread fallback keeps running on t
     } finally {
         console.error = errors;
     }
+});
+
+// A page whose canvas can be transferred, with a fake module worker driven by the test.
+function workerPage({ hello = true, fail = false, transferThrows = false } = {}) {
+    const { page, canvas } = fakePage(200);
+    canvas.transferControlToOffscreen = () => { if (transferThrows) throw new Error('InvalidStateError'); return {}; };
+    canvas.cloneNode = () => { throw new Error('the canvas was replaced'); };
+    page.sent = [];
+    globalThis.Worker = class {
+        constructor(url, opts) {
+            void opts?.type;
+            if (url === 'http://') throw new TypeError('bad url');
+            setTimeout(() => {
+                if (hello) this.onmessage({ data: { type: 'hello' } });
+                if (fail) this.onerror({ message: 'boom', preventDefault() {} });
+            });
+        }
+        postMessage(msg) { page.sent.push(structuredClone(msg)); }
+        terminate() {}
+    };
+    return { page, canvas };
+}
+
+const quietly = async fn => {
+    const errors = console.error;
+    console.error = () => {};
+    try { await fn(); } finally { console.error = errors; }
+};
+
+test('a worker that fails before it starts leaves the page its own canvas', () => quietly(async () => {
+    globalThis.__sceneCalls = [];
+    const { canvas } = workerPage({ hello: false, fail: true });
+    const sim = mount(canvas, { scene: FIXTURE, workerUrl: 'http://localhost/worker.js' });
+    await once(sim, 'ready');
+    assert.equal(sim.canvas, canvas);
+    sim.destroy();
+}));
+
+test('a canvas that cannot be handed to the worker runs on the main thread', () => quietly(async () => {
+    globalThis.__sceneCalls = [];
+    const { canvas } = workerPage({ transferThrows: true });
+    const sim = mount(canvas, { scene: FIXTURE, workerUrl: 'http://localhost/worker.js' });
+    await once(sim, 'ready');
+    assert.deepEqual(globalThis.__sceneCalls, [['build', 200]]);
+    sim.destroy();
+}));
+
+test('options the worker cannot receive raise an error event instead of throwing', async () => {
+    const { canvas } = workerPage();
+    const sim = mount(canvas, { scene: FIXTURE, options: { onStep: () => {} }, workerUrl: 'http://localhost/worker.js' });
+    const message = await once(sim, 'error');
+    assert.match(message, /clone/i);
+    sim.destroy();
+});
+
+test('a worker factory is used to start the worker', async () => {
+    const { page, canvas } = workerPage();
+    let made = 0;
+    const sim = mount(canvas, { scene: FIXTURE, worker: () => (made++, new Worker('http://localhost/bundled.js')) });
+    await new Promise(r => setTimeout(r, 10));
+    assert.deepEqual([made, page.sent.map(m => m.type).slice(0, 2)], [1, ['init', 'build']]);
+    sim.destroy();
+});
+
+test('a canvas with no width is built once it gets one, and a destroyed handle does nothing', async () => {
+    globalThis.__sceneCalls = [];
+    const { page, canvas } = fakePage(0);
+    const sim = mount(canvas, { scene: FIXTURE, worker: false });
+    const errors = [];
+    sim.on('error', e => errors.push(e));
+    await new Promise(r => setTimeout(r, 20));
+    assert.deepEqual([globalThis.__sceneCalls, errors], [[], []]);
+    page.width = 200;
+    page.resize();
+    await once(sim, 'ready');
+    sim.destroy();
+    sim.call('setPotential', 1);
+    sim.rebuild();
+    await new Promise(r => setTimeout(r, 20));
+    assert.deepEqual(globalThis.__sceneCalls, [['build', 200]]);
+});
+
+test('a change of device pixel ratio resizes the canvas without rebuilding', async () => {
+    globalThis.__sceneCalls = [];
+    const { canvas } = fakePage(200);
+    const queries = [];
+    window.matchMedia = q => { const m = { q, matches: false, addEventListener: (t, f) => { m.fire = f; }, removeEventListener() {} }; queries.push(m); return m; };
+    const sim = mount(canvas, { scene: FIXTURE, worker: false });
+    await once(sim, 'ready');
+    assert.equal(canvas.width, 200);
+    window.devicePixelRatio = 2;
+    queries.find(m => m.q.includes('dppx')).fire();
+    assert.deepEqual([canvas.width, globalThis.__sceneCalls], [400, [['build', 200]]]);
+    sim.destroy();
 });

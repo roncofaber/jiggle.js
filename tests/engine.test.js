@@ -18,9 +18,9 @@ function harness({ stepMs = 0 } = {}) {
     };
     h.scene = scene;
     h.engine = createEngine({
-        canvas: { width: 0, height: 0, getContext: () => ({}) },
+        canvas: h.canvas = { width: 0, height: 0, getContext: () => ({}) },
         post: msg => h.posts.push(msg),
-        loadScene: async () => ({ createScene: async () => scene }),
+        loadScene: async () => ({ createScene: async () => (h.creates = (h.creates ?? 0) + 1, scene) }),
         now: () => h.t,
         requestFrame: cb => { h.frame = cb; return 1; },
         cancelFrame: () => { h.frame = null; },
@@ -120,4 +120,38 @@ test('reduced motion: a call during a rebuild does not cancel it, and a failing 
     engine.handle({ type: 'call', method: 'setPotential', args: [4] });
     await new Promise(r => setTimeout(r, 50));
     assert.ok(h.posts.some(p => p.type === 'error' && p.message.includes('blew up')), 'no error posted');
+});
+
+test('the probe keeps its place on the canvas when a rebuild changes the scale', async () => {
+    const h = harness();
+    const probes = [];
+    h.scene.setProbe = p => probes.push(p);
+    await h.build();
+    h.engine.handle({ type: 'probe', x: 40, y: 20 });
+    h.frames(1, 0);
+    h.scene.layout = { ...h.scene.layout, scale: 8 };
+    await h.build();
+    h.frames(1, 0);
+    assert.deepEqual(probes.filter(Boolean).map(p => [p.x, p.y]), [[10, 5], [5, 2.5]]);
+});
+
+test('each draw gets the real time since the previous draw, also when frames run no steps', async () => {
+    const h = harness();
+    const elapsed = [];
+    h.scene.renderer = () => ({ draw: o => elapsed.push(o.elapsedMs), drawProfiles() {} });
+    await h.build({ speed: 60 });
+    h.frames(1, 0);
+    elapsed.length = 0;
+    h.frames(60, 1000 / 60);
+    assert.ok(elapsed.length >= 25 && elapsed.length <= 35, `${elapsed.length} draws`);
+    assert.ok(Math.abs(elapsed.reduce((a, b) => a + b, 0) - 1000) <= 1000 / 30 + 1e-6, `${elapsed.reduce((a, b) => a + b, 0)} ms drawn`);
+});
+
+test('a view message resizes the canvases and the renderer without rebuilding the scene', async () => {
+    const h = harness();
+    const resized = [];
+    h.scene.renderer = () => ({ draw() {}, drawProfiles() {}, resize: o => resized.push(o.dpr) });
+    await h.build();
+    h.engine.handle({ type: 'view', view: { cssWidth: 200, cssHeight: 0, dpr: 2 } });
+    assert.deepEqual([h.canvas.width, h.canvas.height, resized, h.creates], [400, 240, [2], 1]);
 });

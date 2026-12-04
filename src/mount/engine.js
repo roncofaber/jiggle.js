@@ -27,9 +27,9 @@ export function createEngine({
     // The latest call per method and setting; while a build is pending, calls are only recorded here and the new scene gets them.
     let memory = { calls: {}, set: {} }, pending = false;
     const lateCalls = new Set();
-    let speed = 600, budgetMs = 20, probe = null, dirty = true, profilesReady = true;
+    let speed = 600, budgetMs = 20, probePx = null, dirty = true, profilesReady = true, lateView = null;
     let everyFs = 0, nextObs = Infinity;
-    let lastFrame = 0, lastProfiles = -Infinity;
+    let lastFrame = 0, lastProfiles = -Infinity, sinceDraw = 0;
     const stats = { t0: 0, frames: 0, fs0: 0, physMs: 0, drawMs: 0 };
 
     function setSpeed(fsPerS) {
@@ -64,14 +64,16 @@ export function createEngine({
             lastFrame = t;
             const owed = clock.tick(t);
             const t0 = now(), samples = [];
-            if (probe) scene.setProbe(probe, Math.max(1, owed)); else scene.setProbe(null);
+            const { scale } = scene.layout;
+            if (probePx) scene.setProbe({ x: probePx.x / scale, y: probePx.y / scale }, Math.max(1, owed)); else scene.setProbe(null);
             let ran = 0;
             for (; ran < owed; ran++) {
                 if (ran > 0) { const used = now() - t0; if (used + used / ran > budgetMs) break; }
                 stepOnce(samples);
             }
             const t1 = now();
-            if (ran || dirty) { renderer.draw({ elapsedMs }); dirty = false; }
+            sinceDraw += elapsedMs;
+            if (ran || dirty) { renderer.draw({ elapsedMs: sinceDraw }); sinceDraw = 0; dirty = false; }
             if (extraCtx && t - lastProfiles >= PROFILES_MS) { renderer.drawProfiles({ ready: true }); lastProfiles = t; }
             const t2 = now();
             if (samples.length) post({ type: 'samples', list: samples });
@@ -105,6 +107,7 @@ export function createEngine({
         if (reduced || failed || loopId || !scene || !active) return;
         clock.reset();
         lastFrame = 0;
+        sinceDraw = 0;
         Object.assign(stats, { t0: now(), frames: 0, fs0: scene.timeFs, physMs: 0, drawMs: 0 });
         dirty = true;
         loopId = requestFrame(frame);
@@ -158,6 +161,7 @@ export function createEngine({
         failed = false;
         pending = true;
         lateCalls.clear();
+        lateView = null;
         const given = Object.fromEntries(Object.entries({ speed: msg.speed, budgetMs: msg.budgetMs }).filter(([, v]) => v !== undefined));
         memory = { calls: { ...msg.replay?.calls }, set: { ...given, ...msg.replay?.set } };
         try {
@@ -180,6 +184,7 @@ export function createEngine({
                 } else scene.relax(RELAX_STEPS);
             }
             replay([...lateCalls]);
+            if (lateView) applyView(lateView);
             pending = false;
             if (everyFs) restartObserve();
             post({ type: 'ready' });
@@ -188,6 +193,14 @@ export function createEngine({
         } catch (err) {
             if (id === buildId) fail(err);
         }
+    }
+
+    // A change of device pixel ratio alone keeps the scene: only the backing stores and the sprites change.
+    function applyView(view) {
+        size(view, scene.layout);
+        renderer.resize?.({ dpr: view.dpr });
+        renderer.draw({ elapsedMs: 0 });
+        renderer.drawProfiles({ ready: profilesReady });
     }
 
     function replay(methods) {
@@ -217,8 +230,12 @@ export function createEngine({
             if (reduced) redrawStatic();
             break;
         case 'probe':
-            probe = msg.x == null || !scene ? null : { x: msg.x / scene.layout.scale, y: msg.y / scene.layout.scale };
+            probePx = msg.x == null ? null : { x: msg.x, y: msg.y };
             dirty = true;
+            break;
+        case 'view':
+            if (pending || !scene) lateView = msg.view;
+            else applyView(msg.view);
             break;
         case 'observe':
             everyFs = msg.everyFs || 0;

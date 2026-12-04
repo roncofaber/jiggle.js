@@ -769,7 +769,8 @@ export interface MountOptions {
     speed?: number;
     /** Real ms of stepping per frame before the simulation slows down (default 20). */
     budgetMs?: number;
-    worker?: 'auto' | false;
+    /** 'auto' starts a worker from jiggle's own file; a function returns a Worker running 'jiggle.js/worker' (for bundled apps); false stays on the main thread. */
+    worker?: 'auto' | false | (() => Worker);
     workerUrl?: string | null;
     reducedMotion?: 'auto' | boolean;
     maxDpr?: number;
@@ -783,6 +784,7 @@ export interface MountOptions {
 export interface MountStats { fps?: number; physMs?: number; drawMs?: number; simSpeed: number; speed: number; readout: Record<string, number>; finite?: boolean }
 
 export interface MountHandle {
+    /** The canvas drawn on; a copy with the same attributes replaces it if a worker fails after taking it. */
     readonly canvas: HTMLCanvasElement;
     set(key: 'speed' | 'budgetMs', value: number): void;
     /** Calls a method of the scene's `calls`; the last call of each method is replayed after a rebuild. */

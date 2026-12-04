@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.7.1]
+
+### Added
+- `jiggle.js/worker` entry and a `worker` factory option, for apps whose bundler inlines jiggle.
+
+### Fixed
+- Calls and speed changes made while a scene rebuilds reach the new scene.
+- Reduced motion: a change during a rebuild no longer cancels it, and errors in the still frame are reported.
+- A worker that fails before it starts leaves the page's canvases in place; a canvas that cannot be handed over runs on the main thread; messages the worker cannot receive raise `error` instead of throwing.
+- A hidden canvas waits for a width before building; a device pixel ratio change resizes without a rebuild.
+- The probe keeps its place after a rebuild at another scale, halo smoothing gets the time since the last draw, and a destroyed handle ignores later calls.
+
 ## [0.7.0]
 
 ### Added
