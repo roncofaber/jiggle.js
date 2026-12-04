@@ -23,6 +23,7 @@ export { VortexForce }        from './forces/VortexForce.js';
 export { BoundaryForce }      from './forces/BoundaryForce.js';
 export { FlockForce }         from './forces/FlockForce.js';
 export { CanvasRenderer }     from './renderers/CanvasRenderer.js';
+export { createWaterSlabRenderer, WATER_SLAB_THEME, WATER_SLAB_SIZES } from './renderers/WaterSlabRenderer.js';
 export { PeriodicBoundary }   from './boundaries/PeriodicBoundary.js';
 export { SlabBoundary }       from './boundaries/SlabBoundary.js';
 export { ReflectiveBoundary } from './boundaries/ReflectiveBoundary.js';

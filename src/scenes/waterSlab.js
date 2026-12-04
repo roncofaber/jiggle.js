@@ -800,6 +800,7 @@ export function createWaterSlab({
         water: body, electrodes, cursor: {
             index: cur, sigma: cursorSigma,
             get active() { return cursorState.on; },
+            get charge() { return cursorState.q; },
             get x() { return x[cur]; },
             get y() { return y[cur]; },
         }, surfXL, surfXR, nAu, nIon, nWater: nW,
