@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- Under `'ewald'` and `'pppm'` the cursor's real-space pairs take the minimum image in x, so it reaches sites across the x boundary.
+
 ## [0.9.0]
 
 ### Changed

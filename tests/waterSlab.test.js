@@ -460,6 +460,17 @@ test('a gliding cursor does work that the conserved energy accounts for', () => 
 
 const LR_BOX = { width: 40, height: 26 };
 
+test('under long range the cursor reaches gold across the x boundary as from inside the box', () => {
+    const scene = createWaterSlab({ ...LR_BOX, coulomb: 'ewald', cursorCharge: 0, cursorGrowSteps: 0, thermostat: 'langevin', gamma: 0, ionGamma: 0, seed: 2 });
+    const { store } = scene;
+    const g = scene.electrodes.right.reduce((a, i) => (store.x[i] > store.x[a] ? i : a));
+    scene.sim.dt = 1e-9;
+    const force = p => { scene.setProbe(null); scene.step(); const base = store.fx[g]; scene.setProbe(p); scene.step(); return store.fx[g] - base; };
+    const d = 4, y = store.y[g];
+    const inside = force({ x: store.x[g] - d, y }), across = force({ x: store.x[g] + d - LR_BOX.width, y });
+    assert.ok(Math.abs(inside) > 0.1 && Math.abs(across + inside) < 1e-6 * Math.abs(inside), `inside ${inside}, across ${across}`);
+});
+
 test('a gliding cursor under PPPM does work that the conserved energy accounts for', () => {
     const scene = createWaterSlab({ ...LR_BOX, potential: 15, tau: 1e15, seed: 9, coulomb: 'pppm' });
     scene.relax(1500);

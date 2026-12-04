@@ -5127,7 +5127,8 @@ function createWaterSlab({
         const tab = cursorKernel.table, tn = cursorKernel.n, scale = tn / cursorRc2;
         for (let i = 0; i < total; i++) {
             if (i === cur) continue;
-            const dx = x[i] - px;
+            let dx = x[i] - px;
+            if (longRange) dx -= width * Math.round(dx / width);
             if (dx * dx >= cursorRc2) continue;
             let dy = y[i] - py;
             dy -= height * Math.round(dy / height);
@@ -5208,7 +5209,8 @@ function createWaterSlab({
         let e = 0;
         for (let i = 0; i < total; i++) {
             if (i === cur) continue;
-            const dx = x[i] - px;
+            let dx = x[i] - px;
+            if (longRange) dx -= width * Math.round(dx / width);
             if (dx * dx >= cursorRc2) continue;
             let dy = y[i] - py;
             dy -= height * Math.round(dy / height);
