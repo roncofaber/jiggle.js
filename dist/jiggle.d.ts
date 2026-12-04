@@ -198,6 +198,9 @@ export interface WaterSlabOptions {
     height: number;
     dt?: number;
     temperature?: number;
+    thermostat?: 'csvr' | 'langevin';
+    /** CSVR time constant in fs. */
+    tau?: number;
     gamma?: number;
     ionGamma?: number;
     maxSpeed?: number;

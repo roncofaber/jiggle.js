@@ -9,6 +9,7 @@
 - `DSFKernel` (damped shifted force 1/r Coulomb, usable as the `ConstantPotential` kernel) and `PackedPairForce` (cell-sorted Verlet-list Coulomb and Lennard-Jones).
 - `ConstantPotential` accepts any kernel with `rc`, `rc2`, `probe`, `energy` and `energyR2`.
 - `ConstantPotential` option `invertEvery` (and `createWaterSlab` option `cpmInvertEvery`): factorize the matrix every N steps and reuse it in between instead of iterating; `createWaterSlab` `setTemperature(T)`.
+- `createWaterSlab` options `thermostat` (`'csvr'`, the default, for stochastic velocity rescaling per group, or `'langevin'`) and `tau`.
 
 ## [0.5.0]
 

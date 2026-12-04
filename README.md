@@ -368,8 +368,9 @@ scene.setProbe({ x: 100, y: 40 }, 5);
 |--------|---------|-------------|
 | `width`, `height` | required | Box size in Å |
 | `dt` | `2` | Timestep in fs (12 fs is six steps; equipartition holds, 4 fs heats the gold) |
-| `temperature` | `300` | Thermostat temperature in K |
-| `gamma` | `0.005` | Langevin friction of the water (translation and rotation) in fs^-1 |
+| `temperature` | `300` | Thermostat temperature in K (`setTemperature(T)` changes it) |
+| `thermostat`, `tau` | `'csvr'`, `100` | `'csvr'`: stochastic velocity rescaling (Bussi, Donadio and Parrinello 2007) with time constant `tau` in fs, applied separately to water translation, water rotation, ions and mobile gold; it samples the canonical ensemble while barely perturbing the dynamics. `'langevin'`: per-particle friction and noise (`gamma`, `ionGamma`). `relax` always uses Langevin |
+| `gamma` | `0.005` | Langevin friction of the water (translation and rotation) in fs^-1, with `thermostat: 'langevin'` |
 | `ionGamma` | `0.01` | Langevin friction of ions and mobile gold in fs^-1 |
 | `maxSpeed` | `0.05` | Speed cap in Å/fs (a safeguard; `stats.speedCaps` counts hits) |
 | `waterDensity` | `0.08` | Water molecules per Å^2 of fluid |

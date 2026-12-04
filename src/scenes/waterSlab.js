@@ -19,15 +19,40 @@ const FF = { Au: ELECTRODE_FF.Au, Na: ELECTRODE_FF.Na, Cl: ELECTRODE_FF.Cl, O: T
 const LJ_TYPES = [FF.Au, FF.Na, FF.Cl, FF.O];
 const LJ_INDEX = { Au: 0, Na: 1, Cl: 2, O: 3 };
 
-let spare = null;
+// No cached second deviate, so a scene's random stream depends only on Math.random.
 function randG() {
-    if (spare !== null) { const s = spare; spare = null; return s; }
-    let u, v;
+    let u;
     do { u = Math.random(); } while (u === 0);
-    do { v = Math.random(); } while (v === 0);
-    const mag = Math.sqrt(-2 * Math.log(u));
-    spare = mag * Math.sin(2 * Math.PI * v);
-    return mag * Math.cos(2 * Math.PI * v);
+    return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * Math.random());
+}
+
+// Marsaglia and Tsang (2000), shape a >= 1.
+function randGamma(a) {
+    const d = a - 1 / 3, c = 1 / Math.sqrt(9 * d);
+    for (;;) {
+        let g, v;
+        do { g = randG(); v = 1 + c * g; } while (v <= 0);
+        v = v * v * v;
+        const u = Math.random();
+        if (u < 1 - 0.0331 * g * g * g * g) return d * v;
+        if (Math.log(u) < 0.5 * g * g + d * (1 - v + Math.log(v))) return d * v;
+    }
+}
+
+function sumSquaredGaussians(n) {
+    if (n >= 2) return 2 * randGamma(n / 2);
+    let sum = 0;
+    for (let k = 0; k < n; k++) { const g = randG(); sum += g * g; }
+    return sum;
+}
+
+// Stochastic velocity rescaling (Bussi, Donadio and Parrinello, J. Chem. Phys. 126, 014101, 2007): the factor
+// that takes kinetic energy K of nf degrees of freedom one step of length c = exp(-dt / tau) towards kT.
+function rescaleFactor(K, nf, kT, c) {
+    if (nf <= 0 || !(K > 0)) return 1;
+    const Kt = 0.5 * nf * kT, r = randG();
+    const Knew = K + (1 - c) * (Kt * (sumSquaredGaussians(nf - 1) + r * r) / nf - K) + 2 * r * Math.sqrt(K * Kt / nf * (1 - c) * c);
+    return Knew > 0 ? Math.sqrt(Knew / K) : 0;
 }
 
 const STATE_VERSION = 1;
@@ -111,7 +136,7 @@ const positiveInt = (name, v) => {
 
 export function createWaterSlab({
     width, height,
-    dt = 2.0, temperature = 300, gamma = 0.005, ionGamma = 0.01, maxSpeed = 0.05,
+    dt = 2.0, temperature = 300, thermostat: thermostatKind = 'csvr', tau = 100, gamma = 0.005, ionGamma = 0.01, maxSpeed = 0.05,
     waterDensity = 0.08, pairsPerWater = 1 / 22,
     waterScale = 0.6, ionScale = 0.6, ionMassScale = 1,
     coulombCutoff = 6, ljCutoff = 6, skin = 2.0, nearRadius = 3.5, farEvery = 2, thermostatEvery = 6,
@@ -126,6 +151,8 @@ export function createWaterSlab({
     for (const [name, v] of Object.entries({ width, height, dt, latticeA, coulombCutoff, ljCutoff, maxSpeed, ionMassScale, cursorSigma, cursorCutoff })) positive(name, v);
     for (const [name, v] of Object.entries({ temperature, cursorEpsilon, gamma, ionGamma, waterDensity, pairsPerWater, waterScale, ionScale, skin, nearRadius })) nonNegative(name, v);
     for (const [name, v] of Object.entries({ auLayers, cpmEvery, farEvery, thermostatEvery })) positiveInt(name, v);
+    if (!['csvr', 'langevin'].includes(thermostatKind)) throw new RangeError(`Unknown thermostat: ${thermostatKind}`);
+    positive('tau', tau);
     if (!Number.isFinite(charge)) throw new RangeError('charge must be finite');
     if (!Number.isFinite(potential)) throw new RangeError('potential must be finite');
     if (!['uniform', 'potential'].includes(chargeMode)) throw new RangeError(`Unknown charge mode: ${chargeMode}`);
@@ -281,7 +308,7 @@ export function createWaterSlab({
     };
 
     const stats = { bodyResets: 0, speedCaps: 0, omegaCaps: 0 };
-    const state = { gamma, maxOmega: 0.3 };
+    const state = { gamma, maxOmega: 0.3, thermostat: thermostatKind };
     let thermoCount = 0, timeFs = 0;
     const { x, y, vx, vy, fx, fy, mass, fixed } = store;
 
@@ -394,14 +421,32 @@ export function createWaterSlab({
     };
 
     const thermalize = () => {
-        const dtT = sim.dt * thermostatEvery;
-        thermostat.apply(store, { dt: dtT, _fconv: FORCE_CONV });
-        const c1 = Math.exp(-state.gamma * dtT), kBT = KB * thermostat.temperature * FORCE_CONV, g = 1 - c1 * c1;
-        const sv = Math.sqrt(g * kBT / M), sw = Math.sqrt(g * kBT / Iz);
-        for (let b = 0; b < nW; b++) {
-            bvx[b] = c1 * bvx[b] + sv * randG();
-            bvy[b] = c1 * bvy[b] + sv * randG();
-            om[b] = c1 * om[b] + sw * randG();
+        const dtT = sim.dt * thermostatEvery, kBT = KB * thermostat.temperature * FORCE_CONV;
+        if (state.thermostat === 'langevin') {
+            thermostat.apply(store, { dt: dtT, _fconv: FORCE_CONV });
+            const c1 = Math.exp(-state.gamma * dtT), g = 1 - c1 * c1;
+            const sv = Math.sqrt(g * kBT / M), sw = Math.sqrt(g * kBT / Iz);
+            for (let b = 0; b < nW; b++) {
+                bvx[b] = c1 * bvx[b] + sv * randG();
+                bvy[b] = c1 * bvy[b] + sv * randG();
+                om[b] = c1 * om[b] + sw * randG();
+            }
+            return;
+        }
+        const c = Math.exp(-dtT / tau);
+        let kt = 0, kr = 0;
+        for (let b = 0; b < nW; b++) { kt += bvx[b] * bvx[b] + bvy[b] * bvy[b]; kr += om[b] * om[b]; }
+        const at = rescaleFactor(0.5 * M * kt, 2 * nW, kBT, c), ar = rescaleFactor(0.5 * Iz * kr, nW, kBT, c);
+        for (let b = 0; b < nW; b++) { bvx[b] *= at; bvy[b] *= at; om[b] *= ar; }
+        for (const [lo, hi] of [[0, nAu], [nAu, nPoint]]) {
+            let k = 0, n = 0;
+            for (let i = lo; i < hi; i++) {
+                if (fixed[i]) continue;
+                k += mass[i] * (vx[i] * vx[i] + vy[i] * vy[i]);
+                n++;
+            }
+            const a = rescaleFactor(0.5 * k, 2 * n, kBT, c);
+            for (let i = lo; i < hi; i++) if (!fixed[i]) { vx[i] *= a; vy[i] *= a; }
         }
     };
 
@@ -583,8 +628,9 @@ export function createWaterSlab({
     siteVelocities();
 
     const relax = (steps = 3000) => {
-        const dt0 = sim.dt, g0 = state.gamma, gi0 = thermostat.gamma, mv0 = sim.maxSpeed, mo0 = state.maxOmega;
+        const dt0 = sim.dt, g0 = state.gamma, gi0 = thermostat.gamma, mv0 = sim.maxSpeed, mo0 = state.maxOmega, kind0 = state.thermostat;
         sim.dt = 0.5;
+        state.thermostat = 'langevin';
         state.gamma = 0.1;
         thermostat.gamma = 0.1;
         sim.maxSpeed = 0.02;
@@ -597,6 +643,7 @@ export function createWaterSlab({
             thermostat.gamma = gi0;
             sim.maxSpeed = mv0;
             state.maxOmega = mo0;
+            state.thermostat = kind0;
         }
         stats.speedCaps = stats.omegaCaps = stats.bodyResets = 0;
     };

@@ -42,8 +42,25 @@ test('water stays rigid: O-H distance and H-O-H angle hold to 1e-9', () => {
     assert.equal(scene.stats.bodyResets + scene.stats.speedCaps + scene.stats.omegaCaps, 0);
 });
 
+test('velocity rescaling brings water, ions and gold to a new target temperature', () => {
+    const scene = relaxed({ chargeMode: 'uniform', charge: 0.3 });
+    scene.setTemperature(450);
+    for (let k = 0; k < 1500; k++) scene.step();
+    const sum = { waterTrans: 0, waterRot: 0, ions: 0, gold: 0 };
+    for (let k = 0; k < 100; k++) {
+        for (let j = 0; j < 20; j++) scene.step();
+        const t = scene.temperatures();
+        for (const key in sum) sum[key] += t[key] / 100;
+    }
+    for (const [key, tol] of [['waterTrans', 0.05], ['waterRot', 0.05], ['gold', 0.05], ['ions', 0.12]]) {
+        assert.ok(Math.abs(sum[key] - 450) < tol * 450, `${key} ${sum[key]} K`);
+    }
+    assert.throws(() => createWaterSlab({ ...BOX, thermostat: 'berendsen' }), RangeError);
+    assert.throws(() => createWaterSlab({ ...BOX, tau: 0 }), RangeError);
+});
+
 test('total energy is conserved at the default dt without a thermostat', () => {
-    const scene = relaxed({ chargeMode: 'uniform', charge: 0.3, gamma: 0, ionGamma: 0 });
+    const scene = relaxed({ chargeMode: 'uniform', charge: 0.3, thermostat: 'langevin', gamma: 0, ionGamma: 0 });
     for (let k = 0; k < 300; k++) scene.step();
     const energy = () => scene.kinetic().total + scene.potentialEnergy();
     const e0 = energy();
@@ -274,10 +291,11 @@ test('a pinned cursor sweeps the liquid without any site reaching its core, and 
     };
     scene.setProbe({ x: 35, y: 17 });
     for (let k = 0; k < 400; k++) { scene.step(); if (k > 100 && k % 4 === 0) check(); }
+    const capsBeforeSweep = scene.stats.speedCaps;
     let x = 35;
     for (let k = 0; k < 600; k++) { x -= 0.03; scene.setProbe({ x, y: 17 }, 1); scene.step(); if (k % 4 === 0) check(); }
     assert.ok(worst > 0.7, `closest approach ${worst} of sigma_ij`);
-    assert.equal(scene.stats.speedCaps, 0);
+    assert.equal(scene.stats.speedCaps - capsBeforeSweep, 0);
     const au = scene.electrodes.left.at(-1);
     const near = createWaterSlab({ ...BOX, potential: 15, cursorGrowSteps: 0 });
     const g = near.electrodes.left.at(-1);
@@ -301,7 +319,7 @@ test('deactivating the cursor leaves no trace in the dynamics', () => {
 });
 
 test('the cursor force on a gold atom is minus the derivative of its pair energy, also beyond the liquid cutoff', () => {
-    const scene = relaxed({ chargeMode: 'uniform', charge: 0.3, cursorEpsilon: 0, cursorGrowSteps: 0, gamma: 0, ionGamma: 0 });
+    const scene = relaxed({ chargeMode: 'uniform', charge: 0.3, cursorEpsilon: 0, cursorGrowSteps: 0, thermostat: 'langevin', gamma: 0, ionGamma: 0 });
     const { store, coulomb } = scene;
     const g = scene.electrodes.left.at(-1);
     scene.sim.dt = 1e-9;
