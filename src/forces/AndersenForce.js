@@ -7,20 +7,12 @@
 //   temperature  - target temperature in Kelvin
 //   nu           - collision frequency in 1/fs; higher = tighter temperature control
 import { KB, FORCE_CONV } from '../utils/units.js';
+import { createRng } from '../utils/random.js';
 
-let _spare = null;
-function randG() {
-    if (_spare !== null) { const s = _spare; _spare = null; return s; }
-    let u, v;
-    do { u = Math.random(); } while (u === 0);
-    do { v = Math.random(); } while (v === 0);
-    const mag = Math.sqrt(-2 * Math.log(u));
-    _spare = mag * Math.sin(2 * Math.PI * v);
-    return       mag * Math.cos(2 * Math.PI * v);
-}
 
 export class AndersenForce {
-    constructor({ temperature = 300, nu = 0.01 } = {}) {
+    constructor({ temperature = 300, nu = 0.01, rng = createRng() } = {}) {
+        this.rng         = rng;
         this.temperature = temperature; // K
         this.nu          = nu;          // 1/fs
         this.isLangevin  = true;
@@ -34,10 +26,10 @@ export class AndersenForce {
         const p      = Math.min(1, this.nu * dt);
         for (let i = 0; i < count; i++) {
             if (fixed[i]) continue;
-            if (Math.random() < p) {
+            if (this.rng.random() < p) {
                 const sig = Math.sqrt(kBT_fc / mass[i]);
-                vx[i] = sig * randG();
-                vy[i] = sig * randG();
+                vx[i] = sig * this.rng.gaussian();
+                vy[i] = sig * this.rng.gaussian();
             }
         }
     }

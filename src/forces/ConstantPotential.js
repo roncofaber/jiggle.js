@@ -3,7 +3,7 @@ import { SlabBoundary } from '../boundaries/SlabBoundary.js';
 // A_ii = e(selfRadius = 1 A) keeps A positive definite (lambda_min 1.1 on the initial lattice) and sets the capacitance.
 // Add before the Coulomb force: the charges it solves make that force the exact derivative of E = U_coul - sum q V.
 export class ConstantPotential {
-    constructor({ coulomb, left, right, potential = 0, every = 4, tolerance = 1e-6,
+    constructor({ coulomb, left, right, potential = 0, every = 1, tolerance = 1e-6,
                   maxIterations = 200, selfRadius = 1.0, sites = 'surface', planeLeft, planeRight, invertEvery = 0 }) {
         if (!Number.isInteger(every) || every <= 0) throw new RangeError('every must be a positive integer');
         if (!Number.isInteger(invertEvery) || invertEvery < 0) throw new RangeError('invertEvery must be a non-negative integer');

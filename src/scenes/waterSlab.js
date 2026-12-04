@@ -9,6 +9,7 @@ import { RollingProfile }     from '../utils/RollingProfile.js';
 import { ELECTRODE_FF }       from './electrodeSlab.js';
 import { ljMix }              from '../utils/mixingRules.js';
 import { KB, FORCE_CONV }     from '../utils/units.js';
+import { createRng }          from '../utils/random.js';
 
 export const TIP3P = {
     rOH: 0.9572, angle: 104.52 * Math.PI / 180, qO: -0.830, qH: 0.415, mO: 15.9994, mH: 1.008,
@@ -27,39 +28,33 @@ export const AU_ION_3D = { Na: { epsilon: 0.010, sigma: 3.735 }, Cl: { epsilon: 
 // Lennard-Jones correction; Na already matches with the 3D terms.
 export const AU_ION_2D = { Na: { epsilon: 0.010, sigma: 3.735 }, Cl: { epsilon: 5.50, sigma: 2.612 } };
 
-// No cached second deviate, so a scene's random stream depends only on Math.random.
-function randG() {
-    let u;
-    do { u = Math.random(); } while (u === 0);
-    return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * Math.random());
-}
-
 // Marsaglia and Tsang (2000), shape a >= 1.
-function randGamma(a) {
+function randGamma(rng, a) {
+    const randG = rng.gaussian;
     const d = a - 1 / 3, c = 1 / Math.sqrt(9 * d);
     for (;;) {
         let g, v;
         do { g = randG(); v = 1 + c * g; } while (v <= 0);
         v = v * v * v;
-        const u = Math.random();
+        const u = rng.random();
         if (u < 1 - 0.0331 * g * g * g * g) return d * v;
         if (Math.log(u) < 0.5 * g * g + d * (1 - v + Math.log(v))) return d * v;
     }
 }
 
-function sumSquaredGaussians(n) {
-    if (n >= 2) return 2 * randGamma(n / 2);
+function sumSquaredGaussians(rng, n) {
+    if (n >= 2) return 2 * randGamma(rng, n / 2);
     let sum = 0;
-    for (let k = 0; k < n; k++) { const g = randG(); sum += g * g; }
+    for (let k = 0; k < n; k++) { const g = rng.gaussian(); sum += g * g; }
     return sum;
 }
 
 // Stochastic velocity rescaling (Bussi, Donadio and Parrinello, J. Chem. Phys. 126, 014101, 2007): the factor
 // that takes kinetic energy K of nf degrees of freedom one step of length c = exp(-dt / tau) towards kT.
-function rescaleFactor(K, nf, kT, c) {
+function rescaleFactor(rng, K, nf, kT, c) {
     if (nf <= 0 || !(K > 0)) return 1;
-    const Kt = 0.5 * nf * kT, r = randG();
-    const Knew = K + (1 - c) * (Kt * (sumSquaredGaussians(nf - 1) + r * r) / nf - K) + 2 * r * Math.sqrt(K * Kt / nf * (1 - c) * c);
+    const Kt = 0.5 * nf * kT, r = rng.gaussian();
+    const Knew = K + (1 - c) * (Kt * (sumSquaredGaussians(rng, nf - 1) + r * r) / nf - K) + 2 * r * Math.sqrt(K * Kt / nf * (1 - c) * c);
     return Knew > 0 ? Math.sqrt(Knew / K) : 0;
 }
 
@@ -213,20 +208,22 @@ export function createWaterSlab({
     dt = 2.0, temperature = 300, thermostat: thermostatKind = 'csvr', tau = 100, gamma = 0.005, ionGamma = 0.01, maxSpeed = 0.05,
     waterDensity = 0.08, pairsPerWater = 1 / 22,
     waterScale = 0.6, ionScale = 0.6, ionMassScale = 1,
-    coulombCutoff = 6, ljCutoff = 6, skin = 2.5, nearRadius = 3.5, farEvery = 2, farScheme = 'respa', thermostatEvery = 6,
+    coulombCutoff = 6, coulombAlpha = 0.2, ljCutoff = 6, skin = 2.5, nearRadius = 3.5, farEvery = 2, farScheme = 'respa', thermostatEvery = 6,
     auLayers = 3, latticeA = null,
     electrodeMode = 'anchored', charge = 0.5,
-    chargeMode = 'potential', potential = 0, cpmEvery = 4, cpmSites = 'surface', cpmInvertEvery = 0,
+    chargeMode = 'potential', potential = 0, cpmEvery = 1, cpmSites = 'surface', cpmInvertEvery = 0,
     ionBin = 1.0, waterBin = 0.5, window = 900,
     selfRadius = 1.0,
     cursorSigma = 4.0, cursorEpsilon = 3.0, cursorCharge = 1, cursorCutoff = 8, cursorGrowSteps = 40,
-    start = null, healSteps = null, auIon = AU_ION_2D,
+    start = null, healSteps = null, auIon = AU_ION_2D, seed,
 } = {}) {
+    const rng = createRng(seed);
+    const randG = rng.gaussian;
     for (const [name, v] of Object.entries({ width, height, dt, coulombCutoff, ljCutoff, maxSpeed, ionMassScale, cursorSigma, cursorCutoff })) positive(name, v);
     positiveInt('auLayers', auLayers);
     if (latticeA === null) latticeA = relaxGoldSlab({ auLayers: 2 * auLayers, ljCutoff }).spacing;
     positive('latticeA', latticeA);
-    for (const [name, v] of Object.entries({ temperature, cursorEpsilon, gamma, ionGamma, waterDensity, pairsPerWater, waterScale, ionScale, skin, nearRadius })) nonNegative(name, v);
+    for (const [name, v] of Object.entries({ coulombAlpha, temperature, cursorEpsilon, gamma, ionGamma, waterDensity, pairsPerWater, waterScale, ionScale, skin, nearRadius })) nonNegative(name, v);
     for (const [name, v] of Object.entries({ auLayers, cpmEvery, farEvery, thermostatEvery })) positiveInt(name, v);
     if (!['csvr', 'langevin'].includes(thermostatKind)) throw new RangeError(`Unknown thermostat: ${thermostatKind}`);
     positive('tau', tau);
@@ -298,14 +295,14 @@ export function createWaterSlab({
         for (let i = 0; i < nPair; i++) kinds.push('Na', 'Cl');
         for (let i = 0; i < nW0; i++) kinds.push('W');
         for (let i = kinds.length - 1; i > 0; i--) {
-            const j = (Math.random() * (i + 1)) | 0;
+            const j = (rng.random() * (i + 1)) | 0;
             [kinds[i], kinds[j]] = [kinds[j], kinds[i]];
         }
         const cols = Math.ceil(Math.sqrt(kinds.length * (fx1 - fx0) / height));
         const rows = Math.ceil(kinds.length / cols);
         const slot = n => ({
-            x: fx0 + ((n % cols) + 0.5 + (Math.random() - 0.5) * 0.3) * (fx1 - fx0) / cols,
-            y: (((n / cols) | 0) + 0.5 + (Math.random() - 0.5) * 0.3) * height / rows,
+            x: fx0 + ((n % cols) + 0.5 + (rng.random() - 0.5) * 0.3) * (fx1 - fx0) / cols,
+            y: (((n / cols) | 0) + 0.5 + (rng.random() - 0.5) * 0.3) * height / rows,
         });
         waterPos = [];
         ionList = [];
@@ -368,19 +365,19 @@ export function createWaterSlab({
     const { x: bx, y: by, theta: th, vx: bvx, vy: bvy, omega: om } = body;
     const cb = new Float64Array(nW), sb = new Float64Array(nW);
     const bfx = new Float64Array(nW), bfy = new Float64Array(nW), btau = new Float64Array(nW);
-    waterPos.forEach((p, b) => { bx[b] = p.x; by[b] = p.y; th[b] = p.theta ?? Math.random() * 2 * Math.PI; });
+    waterPos.forEach((p, b) => { bx[b] = p.x; by[b] = p.y; th[b] = p.theta ?? rng.random() * 2 * Math.PI; });
 
     if (cursorCutoff > height / 2) throw new RangeError('cursorCutoff must not exceed height / 2');
     for (const t of LJ_TYPES) {
         if (0.5 * (t.sigma + cursorSigma) * 2 ** (1 / 6) >= cursorCutoff) throw new RangeError('cursorSigma puts the repulsive core beyond cursorCutoff');
     }
-    const coulomb = new DSFKernel({ cutoff: coulombCutoff });
+    const coulomb = new DSFKernel({ cutoff: coulombCutoff, alpha: coulombAlpha });
     const cursorKernel = new DSFKernel({ cutoff: cursorCutoff });
     coulomb.probeKernel = cursorKernel;
     const pairs = new PackedPairForce({
         kernel: coulomb, ljCutoff, skin, nearRadius, farEvery, farScheme, ljType, ljTypes: LJ_TYPES, ljPairs, molId, alwaysCharged, anchored,
     });
-    const thermostat = new ThermalForce({ temperature, gamma: ionGamma });
+    const thermostat = new ThermalForce({ temperature, gamma: ionGamma, rng });
     const meanX = list => list.reduce((t, i) => t + store.x[i], 0) / list.length;
     const cpm = chargeMode === 'potential'
         ? new ConstantPotential({
@@ -534,7 +531,7 @@ export function createWaterSlab({
         const c = Math.exp(-dtT / tau);
         let kt = 0, kr = 0;
         for (let b = 0; b < nW; b++) { kt += bvx[b] * bvx[b] + bvy[b] * bvy[b]; kr += om[b] * om[b]; }
-        const at = rescaleFactor(0.5 * M * kt, 2 * nW, kBT, c), ar = rescaleFactor(0.5 * Iz * kr, nW, kBT, c);
+        const at = rescaleFactor(rng, 0.5 * M * kt, 2 * nW, kBT, c), ar = rescaleFactor(rng, 0.5 * Iz * kr, nW, kBT, c);
         for (let b = 0; b < nW; b++) { bvx[b] *= at; bvy[b] *= at; om[b] *= ar; }
         for (const [lo, hi] of [[0, nAu], [nAu, nPoint]]) {
             let k = 0, n = 0;
@@ -543,7 +540,7 @@ export function createWaterSlab({
                 k += mass[i] * (vx[i] * vx[i] + vy[i] * vy[i]);
                 n++;
             }
-            const a = rescaleFactor(0.5 * k, 2 * n, kBT, c);
+            const a = rescaleFactor(rng, 0.5 * k, 2 * n, kBT, c);
             for (let i = lo; i < hi; i++) if (!fixed[i]) { vx[i] *= a; vy[i] *= a; }
         }
     };

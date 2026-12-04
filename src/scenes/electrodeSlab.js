@@ -6,6 +6,7 @@ import { ThermalForce }          from '../forces/ThermalForce.js';
 import { GroupRecenter }         from '../constraints/GroupRecenter.js';
 import { SlabBoundary }          from '../boundaries/SlabBoundary.js';
 import { RollingProfile }        from '../utils/RollingProfile.js';
+import { createRng }         from '../utils/random.js';
 
 export const ELECTRODE_FF = {
     Na: { epsilon: 0.08744, sigma: 2.4393, mass: 22.99,  q: +1 },
@@ -23,9 +24,10 @@ export function createElectrodeSlab({
     coupling = 2.0, lambda = 6.0, ljCutoff = 10, ljSkin = 1.5,
     auLayers = 3, latticeA = 2.94,
     electrodeMode = 'anchored', charge = 0.5,
-    chargeMode = 'uniform', potential = 0, cpmEvery = 4, cpmSites = 'surface',
-    ionBin = 1.0, waterBin = 0.5, window = 900,
+    chargeMode = 'uniform', potential = 0, cpmEvery = 1, cpmSites = 'surface',
+    ionBin = 1.0, waterBin = 0.5, window = 900, seed,
 } = {}) {
+    const rng = createRng(seed);
     for (const [name, value] of Object.entries({ width, height, latticeA, lambda, ljCutoff })) {
         if (!Number.isFinite(value) || value <= 0) {
             throw new RangeError(`${name} must be finite and positive`);
@@ -60,7 +62,7 @@ export function createElectrodeSlab({
         throw new RangeError('Electrode geometry leaves no positive fluid extent');
     }
 
-    const sim = new Simulation({ count: 0, width, height, boundary: new SlabBoundary(), dt, maxSpeed: 0.25 });
+    const sim = new Simulation({ count: 0, width, height, boundary: new SlabBoundary(), dt, maxSpeed: 0.25, rng });
     const store = sim.store;
     const electrodes = { left: [], right: [] };
     const surfL = [], surfR = [], backL = [], backR = [];
@@ -92,7 +94,7 @@ export function createElectrodeSlab({
     for (let i = 0; i < nPair; i++) kinds.push('Na', 'Cl');
     for (let i = 0; i < nW; i++) kinds.push('W');
     for (let i = kinds.length - 1; i > 0; i--) {
-        const j = (Math.random() * (i + 1)) | 0;
+        const j = (rng.random() * (i + 1)) | 0;
         [kinds[i], kinds[j]] = [kinds[j], kinds[i]];
     }
     const cols = Math.ceil(Math.sqrt(kinds.length * (fx1 - fx0) / height));
@@ -100,8 +102,8 @@ export function createElectrodeSlab({
     kinds.forEach((kind, n) => {
         const col = n % cols, row = (n / cols) | 0;
         store.add({
-            x: fx0 + (col + 0.5 + (Math.random() - 0.5) * 0.3) * (fx1 - fx0) / cols,
-            y: (row + 0.5 + (Math.random() - 0.5) * 0.3) * height / rows,
+            x: fx0 + (col + 0.5 + (rng.random() - 0.5) * 0.3) * (fx1 - fx0) / cols,
+            y: (row + 0.5 + (rng.random() - 0.5) * 0.3) * height / rows,
             mass: ELECTRODE_FF[kind].mass,
             species: kind,
             radius: ELECTRODE_FF[kind].sigma / 2,
@@ -113,7 +115,7 @@ export function createElectrodeSlab({
     const lj = new LJForce({ species: ELECTRODE_FF, cutoff: ljCutoff, skin: ljSkin });
     const coulomb = new ScreenedCoulomb2DForce({ coupling, lambda });
     coulomb.probeRepulsionSkip = new Set([...electrodes.left, ...electrodes.right]);
-    const thermostat = new ThermalForce({ temperature, gamma });
+    const thermostat = new ThermalForce({ temperature, gamma, rng });
     const meanX = list => list.reduce((t, i) => t + store.x[i], 0) / list.length;
     const cpm = chargeMode === 'potential'
         ? new ConstantPotential({

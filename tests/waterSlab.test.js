@@ -382,3 +382,15 @@ test('the gold is built as one relaxed slab stacked ABAB through the x boundary'
         assert.ok(Math.abs(Math.abs(store.y[layer(side, k + 1)[0]] - store.y[layer(side, k)[0]]) - spacing / 2) < 1e-4);
     }
 });
+
+test('a seed makes a scene reproducible without Math.random', () => {
+    Math.random = originalRandom;
+    const run = seed => {
+        const scene = createWaterSlab({ ...BOX, seed });
+        for (let k = 0; k < 100; k++) scene.step();
+        return Array.from(scene.store.x.subarray(0, scene.store.count));
+    };
+    const a = run(7);
+    assert.deepEqual(run(7), a);
+    assert.notDeepEqual(run(8), a);
+});

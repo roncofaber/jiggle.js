@@ -1,21 +1,12 @@
 import { ParticleStore }     from './ParticleStore.js';
 import { PeriodicBoundary }  from '../boundaries/PeriodicBoundary.js';
 import { FORCE_CONV, KB }    from '../utils/units.js';
+import { createRng }         from '../utils/random.js';
 
-// Box-Muller Gaussian sampler (mean=0, std=1)
-let _spare = null;
-function randG() {
-    if (_spare !== null) { const s = _spare; _spare = null; return s; }
-    let u, v;
-    do { u = Math.random(); } while (u === 0);
-    do { v = Math.random(); } while (v === 0);
-    const mag = Math.sqrt(-2 * Math.log(u));
-    _spare = mag * Math.sin(2 * Math.PI * v);
-    return       mag * Math.cos(2 * Math.PI * v);
-}
 
 export class Simulation {
-    constructor({ count = 60, width = 800, height = 600, boundary = new PeriodicBoundary(), maxSpeed = 50, dt = 1 } = {}) {
+    constructor({ count = 60, width = 800, height = 600, boundary = new PeriodicBoundary(), maxSpeed = 50, dt = 1, rng = createRng() } = {}) {
+        this.rng             = rng;
         this.width           = width;
         this.height          = height;
         this.boundary        = boundary;
@@ -31,8 +22,8 @@ export class Simulation {
 
     _mkDesc(species = 'default') {
         return {
-            x:  Math.random() * this.width,
-            y:  Math.random() * this.height,
+            x:  this.rng.random() * this.width,
+            y:  this.rng.random() * this.height,
             vx: 0,
             vy: 0,
             radius: 1.7,
@@ -42,8 +33,9 @@ export class Simulation {
 
     // ── Structured initialisers ───────────────────────────────────────
 
-    static fromMixture(groups, { width = 800, height = 600, boundary, dt, maxSpeed } = {}) {
-        const sim   = new Simulation({ count: 0, width, height, ...(boundary && { boundary }), ...(dt !== undefined && { dt }), ...(maxSpeed !== undefined && { maxSpeed }) });
+    static fromMixture(groups, { width = 800, height = 600, boundary, dt, maxSpeed, rng } = {}) {
+        const sim   = new Simulation({ count: 0, width, height, ...(boundary && { boundary }), ...(dt !== undefined && { dt }), ...(maxSpeed !== undefined && { maxSpeed }), ...(rng && { rng }) });
+        const random = sim.rng.random;
         const total = groups.reduce((s, g) => s + g.count, 0);
 
         // Jittered grid - prevents LJ blowup from overlapping random starts
@@ -56,13 +48,13 @@ export class Simulation {
             for (let c = 0; c < cols; c++) {
                 if (positions.length >= total) break;
                 positions.push([
-                    (c + 0.5 + (Math.random() - 0.5) * 0.6) * cellW,
-                    (r + 0.5 + (Math.random() - 0.5) * 0.6) * cellH,
+                    (c + 0.5 + (random() - 0.5) * 0.6) * cellW,
+                    (r + 0.5 + (random() - 0.5) * 0.6) * cellH,
                 ]);
             }
         }
         for (let i = positions.length - 1; i > 0; i--) {
-            const j = Math.floor(Math.random() * (i + 1));
+            const j = Math.floor(random() * (i + 1));
             [positions[i], positions[j]] = [positions[j], positions[i]];
         }
 
@@ -73,9 +65,9 @@ export class Simulation {
                     ? radiusSampler()
                     : (radius
                         ?? (radiusMin !== undefined
-                            ? radiusMin + Math.random() * ((radiusMax ?? radiusMin) - radiusMin)
+                            ? radiusMin + random() * ((radiusMax ?? radiusMin) - radiusMin)
                             : 1.7));
-                const [x, y] = positions[idx++] ?? [Math.random() * width, Math.random() * height];
+                const [x, y] = positions[idx++] ?? [random() * width, random() * height];
                 sim.store.add({ x, y, vx: 0, vy: 0, radius: r, mass, species });
             }
         }
@@ -195,8 +187,8 @@ export class Simulation {
         for (let i = 0; i < count; i++) {
             if (fixed[i]) { vx[i] = 0; vy[i] = 0; continue; }
             const sig = Math.sqrt(kBT / mass[i]);
-            vx[i] = sig * randG();
-            vy[i] = sig * randG();
+            vx[i] = sig * this.rng.gaussian();
+            vy[i] = sig * this.rng.gaussian();
         }
         // subtract COM velocity
         let px = 0, py = 0, M = 0;
