@@ -306,6 +306,19 @@ test('a pinned cursor sweeps the liquid without any site reaching its core, and 
     assert.ok(near.store.fx[g] < -10, `force on the gold atom ${near.store.fx[g]}`);
 });
 
+test('setCursorCharge gives the dynamics of a cursor built with that charge', () => {
+    const run = changed => {
+        randomState = 5;
+        const scene = createWaterSlab({ ...BOX, potential: 15, cursorCharge: changed ? 2 : -1 });
+        scene.setProbe({ x: 30, y: 17 });
+        if (changed) scene.setCursorCharge(-1);
+        for (let k = 0; k < 30; k++) scene.step();
+        return Float64Array.from(scene.store.x);
+    };
+    const a = run(true), b = run(false);
+    for (let i = 0; i < a.length; i++) assert.ok(Math.abs(a[i] - b[i]) < 1e-9, `site ${i}`);
+});
+
 test('deactivating the cursor leaves no trace in the dynamics', () => {
     const run = toggled => {
         randomState = 5;

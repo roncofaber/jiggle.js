@@ -3666,7 +3666,7 @@
         };
         const cursorRc2 = cursorCutoff * cursorCutoff;
         const cA12 = new Float64Array(4), cA6 = new Float64Array(4), cFc = new Float64Array(4);
-        const cursorState = { on: false, grow: 1, scale: 1, tx: 0, ty: 0, left: 0, dx: 0, dy: 0 };
+        const cursorState = { on: false, grow: 1, scale: 1, q: cursorCharge, tx: 0, ty: 0, left: 0, dx: 0, dy: 0 };
         const probe = { x: 0, y: 0, q: 0 };
 
         const setCursorScale = s => {
@@ -3679,7 +3679,13 @@
                 cA6[t] = 24 * m.epsilon * s6;
                 cFc[t] = cA12[t] / cursorRc2 ** 7 - cA6[t] / cursorRc2 ** 4;
             }
-            probe.q = cursorCharge * s;
+            probe.q = cursorState.q * s;
+        };
+        const setCursorCharge = q => {
+            if (!Number.isFinite(q)) throw new RangeError('cursor charge must be finite');
+            cursorState.q = q;
+            probe.q = q * cursorState.scale;
+            pairs.invalidateFar();
         };
 
         const cursorForces = () => {
@@ -3841,7 +3847,7 @@
                 get x() { return x[cur]; },
                 get y() { return y[cur]; },
             }, surfXL, surfXR, nAu, nIon, nWater: nW,
-            step, exportState, setCharge, setPotential, setCpmSites, setElectrodeMode, setProbe, setTemperature,
+            step, exportState, setCharge, setPotential, setCpmSites, setElectrodeMode, setProbe, setCursorCharge, setTemperature,
             relax,
             setBias(fn) {
                 if (fn !== null && typeof fn !== 'function') throw new TypeError('setBias takes a function or null');

@@ -305,6 +305,8 @@ export interface WaterSlabScene {
     setElectrodeMode(mode: ElectrodeMode): void;
     /** Sets the thermostat target in K. */
     setTemperature(T: number): void;
+    /** Changes the cursor charge in e. */
+    setCursorCharge(q: number): void;
     /** Pins the cursor to (x, y), moving there over `steps` steps; null removes it. */
     setProbe(p: { x: number; y: number } | null, steps?: number): void;
     cursor: { readonly index: number; readonly sigma: number; readonly active: boolean; readonly x: number; readonly y: number };
