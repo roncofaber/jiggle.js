@@ -235,6 +235,8 @@ export interface WaterSlabOptions {
     cursorGrowSteps?: number;
     start?: WaterSlabState | null;
     healSteps?: number | null;
+    /** Explicit gold-ion Lennard-Jones terms (default AU_ION_2D); null uses Lorentz-Berthelot mixing. */
+    auIon?: { Na: { epsilon: number; sigma: number }; Cl: { epsilon: number; sigma: number } } | null;
 }
 
 export interface WaterSlabState {
@@ -307,6 +309,8 @@ export interface WaterSlabScene {
     setProbe(p: { x: number; y: number } | null, steps?: number): void;
     cursor: { readonly index: number; readonly sigma: number; readonly active: boolean; readonly x: number; readonly y: number };
     relax(steps?: number): void;
+    /** Calls fn(store, sim) after the pair forces of every force evaluation, to add forces (for example an umbrella restraint); null removes it. */
+    setBias(fn: ((store: any, sim: any) => void) | null): void;
     exportState(): WaterSlabState;
     sample(): void;
     kinetic(): { gold: number; ions: number; trans: number; rot: number; nGold: number; total: number };
@@ -316,6 +320,9 @@ export interface WaterSlabScene {
 }
 
 export function createWaterSlab(options: WaterSlabOptions): WaterSlabScene;
+
+export const AU_ION_3D: { Na: { epsilon: number; sigma: number }; Cl: { epsilon: number; sigma: number } };
+export const AU_ION_2D: { Na: { epsilon: number; sigma: number }; Cl: { epsilon: number; sigma: number } };
 
 /** Relaxed bare gold slab: row spacing (optimised when spacing is null), gaps between consecutive layers, energy per atom. */
 export function relaxGoldSlab(options?: { auLayers?: number; ljCutoff?: number; spacing?: number | null }): { spacing: number; gaps: number[]; energy: number };

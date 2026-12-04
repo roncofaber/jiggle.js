@@ -12,7 +12,7 @@ const CELLS = 2;
 // U(r) - U(rc) + fc (r^2 - rc^2) / 2 with fc = f(rc) the force/r at the cutoff.
 export class PackedPairForce {
     constructor({ kernel, ljCutoff, skin = 2.0, nearRadius = 3.5, farEvery = 2,
-                  ljType, ljTypes, molId, alwaysCharged, anchored }) {
+                  ljType, ljTypes, ljPairs = [], molId, alwaysCharged, anchored }) {
         this.k = kernel;
         this.rcC = kernel.rc;
         this.rcL = ljCutoff;
@@ -29,8 +29,13 @@ export class PackedPairForce {
         this.a12 = new Float64Array(nt * nt);
         this.a6 = new Float64Array(nt * nt);
         this.fc = new Float64Array(nt * nt);
+        const explicit = new Map();
+        for (const { types: [a, b], epsilon, sigma } of ljPairs) {
+            explicit.set(a * nt + b, { epsilon, sigma });
+            explicit.set(b * nt + a, { epsilon, sigma });
+        }
         for (let i = 0; i < nt; i++) for (let j = 0; j < nt; j++) {
-            const m = ljMix(ljTypes[i], ljTypes[j]);
+            const m = explicit.get(i * nt + j) ?? ljMix(ljTypes[i], ljTypes[j]);
             const s6 = m.sigma ** 6;
             const a12 = 48 * m.epsilon * s6 * s6, a6 = 24 * m.epsilon * s6;
             this.a12[i * nt + j] = a12;

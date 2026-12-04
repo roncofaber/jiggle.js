@@ -1508,7 +1508,7 @@
     // U(r) - U(rc) + fc (r^2 - rc^2) / 2 with fc = f(rc) the force/r at the cutoff.
     class PackedPairForce {
         constructor({ kernel, ljCutoff, skin = 2.0, nearRadius = 3.5, farEvery = 2,
-                      ljType, ljTypes, molId, alwaysCharged, anchored }) {
+                      ljType, ljTypes, ljPairs = [], molId, alwaysCharged, anchored }) {
             this.k = kernel;
             this.rcC = kernel.rc;
             this.rcL = ljCutoff;
@@ -1525,8 +1525,13 @@
             this.a12 = new Float64Array(nt * nt);
             this.a6 = new Float64Array(nt * nt);
             this.fc = new Float64Array(nt * nt);
+            const explicit = new Map();
+            for (const { types: [a, b], epsilon, sigma } of ljPairs) {
+                explicit.set(a * nt + b, { epsilon, sigma });
+                explicit.set(b * nt + a, { epsilon, sigma });
+            }
             for (let i = 0; i < nt; i++) for (let j = 0; j < nt; j++) {
-                const m = ljMix(ljTypes[i], ljTypes[j]);
+                const m = explicit.get(i * nt + j) ?? ljMix(ljTypes[i], ljTypes[j]);
                 const s6 = m.sigma ** 6;
                 const a12 = 48 * m.epsilon * s6 * s6, a6 = 24 * m.epsilon * s6;
                 this.a12[i * nt + j] = a12;
@@ -3062,6 +3067,14 @@
     const LJ_TYPES = [FF.Au, FF.Na, FF.Cl, FF.O];
     const LJ_INDEX = { Au: 0, Na: 1, Cl: 2, O: 3 };
 
+    // Explicit gold-ion Lennard-Jones terms of Roncoroni et al. (J. Chem. Phys. 2026) for Joung-Cheatham ions,
+    // fitted in 3D to MLIP adsorption free energies.
+    const AU_ION_3D = { Na: { epsilon: 0.010, sigma: 3.735 }, Cl: { epsilon: 3.152, sigma: 2.750 } };
+    // The same terms refitted for this 2D scene (charge scale 0.6, relaxed 2D slab, no constant potential) so that
+    // umbrella-sampled ion-gold free energies match the 3D profiles of AU_ION_3D, by the paper's first-order
+    // Lennard-Jones correction; Na already matches with the 3D terms.
+    const AU_ION_2D = { Na: { epsilon: 0.010, sigma: 3.735 }, Cl: { epsilon: 5.50, sigma: 2.612 } };
+
     // No cached second deviate, so a scene's random stream depends only on Math.random.
     function randG() {
         let u;
@@ -3180,7 +3193,7 @@
         if (![...water, ...ions].every(Number.isFinite)) throw new RangeError('start has non-finite coordinates');
     }
 
-    function cropStart(start, { width, height, xMin, xMax, gold }) {
+    function cropStart(start, { width, height, xMin, xMax, gold, pairSigma }) {
         const half = width / 2, shift = width - start.width;
         const mapX = x => x < half ? x : x >= start.width - half ? x + shift : null;
         const items = [];
@@ -3201,7 +3214,7 @@
         const alive = new Uint8Array(items.length).fill(1);
         const close = (a, b, dx, dy) => {
             dy -= height * Math.round(dy / height);
-            const r = OVERLAP * 0.5 * (LJ_TYPES[a].sigma + LJ_TYPES[b].sigma);
+            const r = OVERLAP * pairSigma(a, b);
             return dx * dx + dy * dy < r * r;
         };
         items.forEach((it, i) => {
@@ -3255,7 +3268,7 @@
         ionBin = 1.0, waterBin = 0.5, window = 900,
         selfRadius = 1.0,
         cursorSigma = 4.0, cursorEpsilon = 3.0, cursorCharge = 1, cursorCutoff = 8, cursorGrowSteps = 40,
-        start = null, healSteps = null,
+        start = null, healSteps = null, auIon = AU_ION_2D,
     } = {}) {
         for (const [name, v] of Object.entries({ width, height, dt, coulombCutoff, ljCutoff, maxSpeed, ionMassScale, cursorSigma, cursorCutoff })) positive(name, v);
         positiveInt('auLayers', auLayers);
@@ -3273,6 +3286,18 @@
         if (!Number.isFinite(cursorCharge)) throw new RangeError('cursorCharge must be finite');
         positiveInt0('cursorGrowSteps', cursorGrowSteps);
         if (healSteps !== null) nonNegative('healSteps', healSteps);
+        const ljPairs = [];
+        if (auIon !== null) {
+            for (const ion of ['Na', 'Cl']) {
+                const p = auIon[ion];
+                if (!p) throw new RangeError(`auIon needs ${ion}`);
+                positive(`auIon.${ion}.sigma`, p.sigma);
+                nonNegative(`auIon.${ion}.epsilon`, p.epsilon);
+                ljPairs.push({ types: [LJ_INDEX.Au, LJ_INDEX[ion]], epsilon: p.epsilon, sigma: p.sigma });
+            }
+        }
+        const pairSigma = (a, b) => ljPairs.find(p => (p.types[0] === a && p.types[1] === b) || (p.types[0] === b && p.types[1] === a))?.sigma
+            ?? 0.5 * (LJ_TYPES[a].sigma + LJ_TYPES[b].sigma);
         if (start) validateStart(start, { width, height, latticeA, auLayers, waterScale, ionScale });
         if (height < 3 * (Math.max(coulombCutoff, ljCutoff) + skin)) {
             throw new RangeError('height must be at least 3 times (largest cutoff + skin)');
@@ -3313,7 +3338,7 @@
         if (start) {
             const gold = [];
             for (let i = 0; i < nAu; i++) gold.push({ x: store.x[i], y: store.y[i] });
-            ({ waterPos, ionList } = cropStart(start, { width, height, xMin: surfXL, xMax: surfXR, gold }));
+            ({ waterPos, ionList } = cropStart(start, { width, height, xMin: surfXL, xMax: surfXR, gold, pairSigma }));
         } else {
             const fx0 = surfXL + 2.6, fx1 = surfXR - 2.6;
             const nW0 = Math.round((fx1 - fx0) * height * waterDensity), nPair = Math.round(nW0 * pairsPerWater);
@@ -3401,7 +3426,7 @@
         const cursorKernel = new DSFKernel({ cutoff: cursorCutoff });
         coulomb.probeKernel = cursorKernel;
         const pairs = new PackedPairForce({
-            kernel: coulomb, ljCutoff, skin, nearRadius, farEvery, ljType, ljTypes: LJ_TYPES, molId, alwaysCharged, anchored,
+            kernel: coulomb, ljCutoff, skin, nearRadius, farEvery, ljType, ljTypes: LJ_TYPES, ljPairs, molId, alwaysCharged, anchored,
         });
         const thermostat = new ThermalForce({ temperature, gamma: ionGamma });
         const meanX = list => list.reduce((t, i) => t + store.x[i], 0) / list.length;
@@ -3485,6 +3510,7 @@
             }
         };
 
+        let bias = null;
         const computeForces = () => {
             store.resetForces();
             if (cpm) {
@@ -3494,6 +3520,7 @@
             }
             pairs.apply(store, sim);
             if (cursorState.on) cursorForces();
+            if (bias) bias(store, sim);
             gatherForces();
         };
 
@@ -3816,6 +3843,10 @@
             }, surfXL, surfXR, nAu, nIon, nWater: nW,
             step, exportState, setCharge, setPotential, setCpmSites, setElectrodeMode, setProbe, setTemperature,
             relax,
+            setBias(fn) {
+                if (fn !== null && typeof fn !== 'function') throw new TypeError('setBias takes a function or null');
+                bias = fn;
+            },
             sample() {
                 profiles.ions.sample(store);
                 profiles.water.sample(store);
@@ -3836,6 +3867,8 @@
         };
     }
 
+    exports.AU_ION_2D = AU_ION_2D;
+    exports.AU_ION_3D = AU_ION_3D;
     exports.AbsorbingBoundary = AbsorbingBoundary;
     exports.AndersenForce = AndersenForce;
     exports.AttractorForce = AttractorForce;

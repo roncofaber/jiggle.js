@@ -225,7 +225,8 @@ test('a start is rejected for a larger box or a different model', () => {
 });
 
 test('packed pair forces match an O(N^2) DSF and Lennard-Jones sum after list rebuilds', () => {
-    const scene = relaxed({ chargeMode: 'uniform', charge: 0.3, farEvery: 1, electrodeMode: 'frozen' });
+    const auIon = { Na: { epsilon: 0.05, sigma: 3.5 }, Cl: { epsilon: 2.0, sigma: 2.9 } };
+    const scene = relaxed({ chargeMode: 'uniform', charge: 0.3, farEvery: 1, electrodeMode: 'frozen', auIon });
     const rebuilds = scene.pairs.rebuilds;
     for (let k = 0; k < 150; k++) scene.step();
     assert.ok(scene.pairs.rebuilds > rebuilds + 1);
@@ -248,7 +249,8 @@ test('packed pair forces match an O(N^2) DSF and Lennard-Jones sum after list re
             }
             const ti = ff[store.species[i]], tj = ff[store.species[j]];
             if (ti && tj && r < rcL && !(store.species[i] === 'Au' && store.species[j] === 'Au')) {
-                const m = ljMix(ti, tj), s6 = m.sigma ** 6, r2 = Math.max(d2, 3), r6i = 1 / r2 ** 3;
+                const ion = store.species[i] === 'Au' ? store.species[j] : store.species[j] === 'Au' ? store.species[i] : null;
+                const m = auIon[ion] ?? ljMix(ti, tj), s6 = m.sigma ** 6, r2 = Math.max(d2, 3), r6i = 1 / r2 ** 3;
                 const fc = 48 * m.epsilon * s6 * s6 / rcL ** 14 - 24 * m.epsilon * s6 / rcL ** 8;
                 f += (48 * m.epsilon * s6 * s6 * r6i * r6i - 24 * m.epsilon * s6 * r6i) / r2 - fc;
             }

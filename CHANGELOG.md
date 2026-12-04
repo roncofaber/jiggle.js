@@ -12,6 +12,7 @@
 - `DSFKernel` (damped shifted force 1/r Coulomb, usable as the `ConstantPotential` kernel) and `PackedPairForce` (cell-sorted Verlet-list Coulomb and Lennard-Jones).
 - `ConstantPotential` accepts any kernel with `rc`, `rc2`, `probe`, `energy` and `energyR2`.
 - `ConstantPotential` option `invertEvery` (and `createWaterSlab` option `cpmInvertEvery`): factorize the matrix every N steps and reuse it in between instead of iterating; `createWaterSlab` `setTemperature(T)`.
+- `createWaterSlab` option `auIon`, `AU_ION_3D` and `AU_ION_2D`: explicit gold-ion Lennard-Jones terms from Roncoroni et al. (J. Chem. Phys. 2026), refitted to the 2D scene by umbrella sampling; and `scene.setBias(fn)` for external forces.
 - `relaxGoldSlab`: cell and layer relaxation of the bare gold slab. `createWaterSlab` builds both electrodes as one relaxed slab stacked ABAB through the x boundary, and `latticeA` defaults to its relaxed row spacing.
 - `createWaterSlab` options `thermostat` (`'csvr'`, the default, for stochastic velocity rescaling per group, or `'langevin'`) and `tau`.
 
