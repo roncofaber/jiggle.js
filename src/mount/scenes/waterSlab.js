@@ -70,6 +70,13 @@ export async function createScene(options = {}, view) {
             else if (slab.cursor.active) slab.setProbe(null);
         },
         relax(steps = RELAX_STEPS) { slab.relax(steps); },
+        finite() {
+            const s = slab.store;
+            for (let i = 0; i < s.count; i++) {
+                if (!Number.isFinite(s.x[i]) || !Number.isFinite(s.y[i]) || !Number.isFinite(s.vx[i]) || !Number.isFinite(s.vy[i])) return false;
+            }
+            return true;
+        },
         readout: () => ({ temperature: temperature(), timeFs: slab.timeFs }),
         observables() {
             const n = slab.nAu + slab.nWater + slab.nIon;
