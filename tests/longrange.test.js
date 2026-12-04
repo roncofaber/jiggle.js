@@ -2,6 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EwaldKernel } from '../src/forces/EwaldKernel.js';
 import { erfc, COULOMB_K } from '../src/forces/DSFKernel.js';
+import { EwaldForce } from '../src/forces/EwaldForce.js';
+import { CoulombPairForce } from '../src/forces/CoulombPairForce.js';
+import { reciprocalPairTable } from '../src/forces/ewald2d.js';
+import { fft2d } from '../src/utils/fft.js';
+import { Simulation, PeriodicBoundary, createRng } from '../src/index.js';
 
 const rel = (a, b) => Math.abs(a - b) / Math.abs(b);
 
@@ -29,4 +34,93 @@ test('EwaldKernel alpha meets the accuracy', () => {
     assert.ok(Math.abs(erfc(alpha * 6) - 1e-5) < 1e-9);
     const k = new EwaldKernel({ cutoff: 6, accuracy: 1e-5 });
     assert.ok(rel(k.exclusionEnergyR2(0), -2 * k.C * k.alpha / Math.sqrt(Math.PI)) < 1e-9);
+});
+
+function chargedBox({ width, height, n, seed, extra = 0 }) {
+    const sim = new Simulation({ count: 0, width, height, boundary: new PeriodicBoundary() });
+    const store = sim.store, rng = createRng(seed), q = [];
+    for (let i = 0; i < n; i++) q.push(rng.random() * 2 - 1);
+    const mean = q.reduce((a, b) => a + b, 0) / n;
+    for (let i = 0; i < n; i++) store.add({ x: rng.random() * width, y: rng.random() * height, charge: q[i] - mean });
+    if (extra) store.add({ x: rng.random() * width, y: rng.random() * height, charge: extra });
+    for (const k of ['x', 'y', 'fx', 'fy', 'charge']) { const w = new Float64Array(store._cap); w.set(store[k]); store[k] = w; }
+    return { sim, store };
+}
+
+// Direct sum over complete image cells whose centre lies within R.
+function imageSum(store, W, H, R) {
+    const { x, y, charge: q, count: n } = store, C = COULOMB_K;
+    let e = 0;
+    const fx = new Float64Array(n), fy = new Float64Array(n);
+    const M = Math.ceil(R / W), N = Math.ceil(R / H);
+    for (let m = -M; m <= M; m++) for (let k = -N; k <= N; k++) {
+        const ox = m * W, oy = k * H;
+        if (Math.hypot(ox, oy) > R) continue;
+        for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) {
+            if (m === 0 && k === 0 && i === j) continue;
+            const dx = x[i] - x[j] - ox, dy = y[i] - y[j] - oy, r = Math.hypot(dx, dy), u = C * q[i] * q[j] / r;
+            e += 0.5 * u;
+            fx[i] += u * dx / (r * r); fy[i] += u * dy / (r * r);
+        }
+    }
+    return { e, fx, fy };
+}
+
+const ewaldTotal = (pair, kspace, store, sim) => {
+    const r = kspace.potentialEnergy(store, sim);
+    return pair.potentialEnergy(store, sim) + r.reciprocal + r.self + r.background;
+};
+
+test('Ewald matches the brute-force image sum', () => {
+    const W = 23, H = 31, { sim, store } = chargedBox({ width: W, height: H, n: 12, seed: 3 });
+    const a = imageSum(store, W, H, 3000), b = imageSum(store, W, H, 6000);
+    const ref = { e: 2 * b.e - a.e, fx: b.fx.map((v, i) => 2 * v - a.fx[i]), fy: b.fy.map((v, i) => 2 * v - a.fy[i]) };
+    const kernel = new EwaldKernel({ cutoff: 10, accuracy: 1e-8, tableSize: 65536 });
+    const pair = new CoulombPairForce({ kernel }), kspace = new EwaldForce({ kernel });
+    assert.ok(rel(ewaldTotal(pair, kspace, store, sim), ref.e) < 1e-6, `energy ${ewaldTotal(pair, kspace, store, sim)} vs ${ref.e}`);
+    store.resetForces();
+    pair.apply(store, sim);
+    kspace.apply(store, sim);
+    const fmax = Math.max(...ref.fx.map(Math.abs), ...ref.fy.map(Math.abs));
+    for (let i = 0; i < store.count; i++) {
+        assert.ok(Math.abs(store.fx[i] - ref.fx[i]) < 1e-6 * fmax && Math.abs(store.fy[i] - ref.fy[i]) < 1e-6 * fmax, `force ${i}`);
+    }
+});
+
+test('Ewald background term handles a net charge', () => {
+    const { sim, store } = chargedBox({ width: 23, height: 31, n: 12, seed: 3, extra: 1 });
+    const k1 = new EwaldKernel({ cutoff: 10, accuracy: 1e-8 });
+    const k2 = new EwaldKernel({ cutoff: 10, accuracy: 1e-8, alpha: 1.3 * k1.alpha });
+    const e1 = ewaldTotal(new CoulombPairForce({ kernel: k1 }), new EwaldForce({ kernel: k1 }), store, sim);
+    const e2 = ewaldTotal(new CoulombPairForce({ kernel: k2 }), new EwaldForce({ kernel: k2 }), store, sim);
+    assert.ok(rel(e2, e1) < 1e-6, `${e1} vs ${e2}`);
+});
+
+test('reciprocalPairTable matches the direct sum', () => {
+    const { sim, store } = chargedBox({ width: 23, height: 31, n: 2, seed: 1 });
+    const kernel = new EwaldKernel({ cutoff: 6 }), kspace = new EwaldForce({ kernel });
+    kspace.potentialEnergy(store, sim);
+    const table = reciprocalPairTable({ alpha: kernel.alpha, width: 23, height: 31, coupling: kernel.C });
+    const rng = createRng(5);
+    for (let t = 0; t < 20; t++) {
+        const dx = (rng.random() - 0.5) * 46, dy = (rng.random() - 0.5) * 62;
+        assert.ok(Math.abs(table.at(dx, dy) - kspace.pairPotential(dx, dy)) < 1e-7 * kernel.C, `(${dx}, ${dy})`);
+    }
+});
+
+test('fft2d round trip and known transform', () => {
+    const nx = 8, ny = 16, re = new Float64Array(nx * ny), im = new Float64Array(nx * ny);
+    re[0] = 1;
+    fft2d(re, im, nx, ny);
+    for (let k = 0; k < nx * ny; k++) assert.ok(Math.abs(re[k] - 1) < 1e-12 && Math.abs(im[k]) < 1e-12);
+    const rng = createRng(2), a = Float64Array.from({ length: nx * ny }, rng.random), b = Float64Array.from({ length: nx * ny }, rng.random);
+    const ar = a.slice(), br = b.slice();
+    fft2d(ar, br, nx, ny);
+    fft2d(ar, br, nx, ny, true);
+    for (let k = 0; k < nx * ny; k++) assert.ok(Math.abs(ar[k] - a[k]) < 1e-12 && Math.abs(br[k] - b[k]) < 1e-12);
+});
+
+test('EwaldForce rejects a box smaller than twice the cutoff', () => {
+    const { sim, store } = chargedBox({ width: 11, height: 31, n: 4, seed: 1 });
+    assert.throws(() => new EwaldForce({ kernel: new EwaldKernel({ cutoff: 6 }) }).apply(store, sim), RangeError);
 });
