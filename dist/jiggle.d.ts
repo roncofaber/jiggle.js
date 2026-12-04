@@ -220,6 +220,7 @@ export interface WaterSlabOptions {
     potential?: number;
     cpmEvery?: number;
     cpmSites?: 'surface' | 'all';
+    cpmInvertEvery?: number;
     ionBin?: number;
     waterBin?: number;
     window?: number;
@@ -297,6 +298,8 @@ export interface WaterSlabScene {
     setPotential(dV: number): void;
     setCpmSites(mode: 'surface' | 'all'): void;
     setElectrodeMode(mode: ElectrodeMode): void;
+    /** Sets the thermostat target in K. */
+    setTemperature(T: number): void;
     /** Pins the cursor to (x, y), moving there over `steps` steps; null removes it. */
     setProbe(p: { x: number; y: number } | null, steps?: number): void;
     cursor: { readonly index: number; readonly sigma: number; readonly active: boolean; readonly x: number; readonly y: number };
@@ -480,6 +483,8 @@ export interface ConstantPotentialOptions {
     sites?: 'surface' | 'all';
     planeLeft: number;
     planeRight: number;
+    /** Steps between Cholesky factorizations of the matrix, reused in between; 0 solves iteratively each update. */
+    invertEvery?: number;
 }
 
 /** Caches particle indices: the electrode atoms must not be removed from the simulation. */
@@ -491,6 +496,8 @@ export class ConstantPotential {
     solves: number;
     iterations: number;
     failures: number;
+    invertEvery: number;
+    factorizations: number;
     sites: 'surface' | 'all';
     planeLeft: number;
     planeRight: number;

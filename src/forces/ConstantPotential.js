@@ -4,8 +4,9 @@ import { SlabBoundary } from '../boundaries/SlabBoundary.js';
 // Add before the Coulomb force: the charges it solves make that force the exact derivative of E = U_coul - sum q V.
 export class ConstantPotential {
     constructor({ coulomb, left, right, potential = 0, every = 4, tolerance = 1e-6,
-                  maxIterations = 200, selfRadius = 1.0, sites = 'surface', planeLeft, planeRight }) {
+                  maxIterations = 200, selfRadius = 1.0, sites = 'surface', planeLeft, planeRight, invertEvery = 0 }) {
         if (!Number.isInteger(every) || every <= 0) throw new RangeError('every must be a positive integer');
+        if (!Number.isInteger(invertEvery) || invertEvery < 0) throw new RangeError('invertEvery must be a non-negative integer');
         if (!Number.isFinite(tolerance) || tolerance <= 0) throw new RangeError('tolerance must be finite and positive');
         if (!Number.isInteger(maxIterations) || maxIterations <= 0) throw new RangeError('maxIterations must be a positive integer');
         if (!Number.isFinite(selfRadius) || selfRadius < 0) throw new RangeError('selfRadius must be finite and non-negative');
@@ -16,6 +17,7 @@ export class ConstantPotential {
         this.planeLeft     = planeLeft;
         this.planeRight    = planeRight;
         this.every         = every;
+        this.invertEvery   = invertEvery;
         this.tolerance     = tolerance;
         this.maxIterations = maxIterations;
         this.diag          = coulomb.energy(selfRadius);
@@ -48,6 +50,12 @@ export class ConstantPotential {
         this.iterations = 0;
         this.failures = 0;
         this._ys = new Int32Array(3);
+        this._chol = null;
+        this._cholN = 0;
+        this._cholOnes = null;
+        this._factorAge = 0;
+        this._needFactor = true;
+        this.factorizations = 0;
         this.setPotential(potential);
     }
 
@@ -63,11 +71,13 @@ export class ConstantPotential {
         if (!['surface', 'all'].includes(mode)) throw new RangeError(`Unknown cpmSites: ${mode}`);
         this.sites = mode;
         this._stale = true;
+        this._needFactor = true;
     }
 
     invalidate() { this._stale = true; }
 
     apply(store, sim) {
+        this._factorAge++;
         if (this._stale || ++this._since >= this.every) this.update(store, sim);
     }
 
@@ -85,7 +95,8 @@ export class ConstantPotential {
             this._since = 0;
             return;
         }
-        this._assemble(store, sim);
+        const direct = this.invertEvery > 0 && this._refactor(store, sim, m);
+        if (!direct) this._assemble(store, sim);
         this._electrolytePotential(store, sim);
         const { x, y, _cx: cx, _cy: cy, _b, _ones, phi, volt, _actA: actA } = this;
         for (let c = 0; c < m; c++) {
@@ -93,15 +104,20 @@ export class ConstantPotential {
             cx[c] = x[actA[c]];
             cy[c] = y[actA[c]];
         }
-        const ix = this._solve(cx, _b), iy = this._solve(cy, _ones);
         this._since = 0;
-        if (ix < 0 || iy < 0) {
-            this.failures++;
-            x.fill(0);
-            y.fill(0);
-            return;
+        if (direct) {
+            this._cholSolve(_b, cx);
+            cy.set(this._cholOnes.subarray(0, m));
+        } else {
+            const ix = this._solve(cx, _b), iy = this._solve(cy, _ones);
+            if (ix < 0 || iy < 0) {
+                this.failures++;
+                x.fill(0);
+                y.fill(0);
+                return;
+            }
+            this.iterations += ix + iy;
         }
-        this.iterations += ix + iy;
         this.solves++;
         let sx = 0, sy = 0;
         for (let c = 0; c < m; c++) { sx += cx[c]; sy += cy[c]; }
@@ -138,19 +154,67 @@ export class ConstantPotential {
             }
             if (on) { actA[m] = a; active[m++] = gold[a]; }
         }
+        if (changed) this._needFactor = true;
         if (changed && this._selected) this.siteChanges++;
         this._selected = true;
         this.nActive = m;
         return m;
     }
 
-    onResize() { this._stale = true; }
+    onResize() { this._stale = true; this._needFactor = true; }
 
     _solve(q, b) {
         const it = this._cg(q, b);
         if (it >= 0) return it;
         q.fill(0);
         return this._cg(q, b);
+    }
+
+    // Between factorizations the inverse is that of the gold positions at the last one, so the charges lag the gold motion slightly.
+    _refactor(store, sim, m) {
+        if (!this._needFactor && this._factorAge < this.invertEvery && this._cholN === m) return true;
+        this._assemble(store, sim);
+        if (!this._chol || this._chol.length < m * m) { this._chol = new Float64Array(m * m); this._cholOnes = new Float64Array(m); }
+        const L = this._chol.fill(0, 0, m * m), { diag, _rowStart, _cols, _vals } = this;
+        for (let a = 0; a < m; a++) {
+            L[a * m + a] = diag;
+            for (let k = _rowStart[a], e = _rowStart[a + 1]; k < e; k++) L[_cols[k] * m + a] = _vals[k];
+        }
+        for (let j = 0; j < m; j++) {
+            const rj = j * m;
+            let d = L[rj + j];
+            for (let k = 0; k < j; k++) d -= L[rj + k] * L[rj + k];
+            if (!(d > 0)) { this._cholN = 0; this._needFactor = true; return false; }
+            const ljj = Math.sqrt(d);
+            L[rj + j] = ljj;
+            for (let i = j + 1; i < m; i++) {
+                const ri = i * m;
+                let v = L[ri + j];
+                for (let k = 0; k < j; k++) v -= L[ri + k] * L[rj + k];
+                L[ri + j] = v / ljj;
+            }
+        }
+        this._cholN = m;
+        this._factorAge = 0;
+        this._needFactor = false;
+        this.factorizations++;
+        this._cholSolve(this._ones, this._cholOnes);
+        return true;
+    }
+
+    _cholSolve(b, out) {
+        const L = this._chol, m = this._cholN;
+        for (let i = 0; i < m; i++) {
+            const ri = i * m;
+            let v = b[i];
+            for (let k = 0; k < i; k++) v -= L[ri + k] * out[k];
+            out[i] = v / L[ri + i];
+        }
+        for (let i = m - 1; i >= 0; i--) {
+            let v = out[i];
+            for (let k = i + 1; k < m; k++) v -= L[k * m + i] * out[k];
+            out[i] = v / L[i * m + i];
+        }
     }
 
     _assemble(store, sim) {

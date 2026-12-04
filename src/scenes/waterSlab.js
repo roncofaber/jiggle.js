@@ -117,7 +117,7 @@ export function createWaterSlab({
     coulombCutoff = 6, ljCutoff = 6, skin = 2.0, nearRadius = 3.5, farEvery = 2, thermostatEvery = 6,
     auLayers = 3, latticeA = 3.28,
     electrodeMode = 'anchored', charge = 0.5,
-    chargeMode = 'potential', potential = 0, cpmEvery = 4, cpmSites = 'surface',
+    chargeMode = 'potential', potential = 0, cpmEvery = 4, cpmSites = 'surface', cpmInvertEvery = 0,
     ionBin = 1.0, waterBin = 0.5, window = 900,
     selfRadius = 1.0,
     cursorSigma = 4.0, cursorEpsilon = 3.0, cursorCharge = 1, cursorCutoff = 8, cursorGrowSteps = 40,
@@ -248,7 +248,6 @@ export function createWaterSlab({
     const cb = new Float64Array(nW), sb = new Float64Array(nW);
     const bfx = new Float64Array(nW), bfy = new Float64Array(nW), btau = new Float64Array(nW);
     waterPos.forEach((p, b) => { bx[b] = p.x; by[b] = p.y; th[b] = p.theta ?? Math.random() * 2 * Math.PI; });
-    const siteIndex = (b, k) => k === 0 ? oIndex[b] : hIndex[2 * b + k - 1];
 
     if (cursorCutoff > height / 2) throw new RangeError('cursorCutoff must not exceed height / 2');
     for (const t of LJ_TYPES) {
@@ -264,7 +263,7 @@ export function createWaterSlab({
     const meanX = list => list.reduce((t, i) => t + store.x[i], 0) / list.length;
     const cpm = chargeMode === 'potential'
         ? new ConstantPotential({
-            coulomb, left: electrodes.left, right: electrodes.right, potential, every: cpmEvery, sites: cpmSites, selfRadius,
+            coulomb, left: electrodes.left, right: electrodes.right, potential, every: cpmEvery, sites: cpmSites, selfRadius, invertEvery: cpmInvertEvery,
             planeLeft: surfXL - rowGap / 2 - meanX(electrodes.left),
             planeRight: surfXR + rowGap / 2 - meanX(electrodes.right),
         })
@@ -307,30 +306,38 @@ export function createWaterSlab({
         pairs.invalidate();
     };
 
+    // The water geometry is symmetric: offY[0] = 0, offX[2] = offX[1], offY[2] = -offY[1].
+    const oOff = offX[0], hOffX = offX[1], hOffY = offY[1];
+    const wrapY = v => {
+        if (v >= 0 && v < height) return v;
+        const r = v % height + (v < 0 ? height : 0);
+        return r < height || r !== r ? r : 0;
+    };
+
     const syncSites = () => {
-        const H = height;
         for (let b = 0; b < nW; b++) {
             const c = Math.cos(th[b]), s = Math.sin(th[b]);
             cb[b] = c; sb[b] = s;
-            for (let k = 0; k < 3; k++) {
-                const i = siteIndex(b, k);
-                x[i] = bx[b] + c * offX[k] - s * offY[k];
-                y[i] = ((by[b] + s * offX[k] + c * offY[k]) % H + H) % H;
-            }
+            const X = bx[b], Y = by[b], ax = c * hOffX, ay = s * hOffX, ex = s * hOffY, ey = c * hOffY;
+            let i = oIndex[b];
+            x[i] = X + c * oOff; y[i] = wrapY(Y + s * oOff);
+            i = hIndex[2 * b];
+            x[i] = X + ax - ex; y[i] = wrapY(Y + ay + ey);
+            i = hIndex[2 * b + 1];
+            x[i] = X + ax + ex; y[i] = wrapY(Y + ay - ey);
         }
     };
 
     const gatherForces = () => {
         for (let b = 0; b < nW; b++) {
             const c = cb[b], s = sb[b];
-            let Fx = 0, Fy = 0, tau = 0;
-            for (let k = 0; k < 3; k++) {
-                const i = siteIndex(b, k);
-                const dx = c * offX[k] - s * offY[k], dy = s * offX[k] + c * offY[k];
-                Fx += fx[i]; Fy += fy[i];
-                tau += dx * fy[i] - dy * fx[i];
-            }
-            bfx[b] = Fx; bfy[b] = Fy; btau[b] = tau;
+            const o = oIndex[b], h1 = hIndex[2 * b], h2 = hIndex[2 * b + 1];
+            const ax = c * hOffX, ay = s * hOffX, ex = s * hOffY, ey = c * hOffY;
+            bfx[b] = fx[o] + fx[h1] + fx[h2];
+            bfy[b] = fy[o] + fy[h1] + fy[h2];
+            btau[b] = c * oOff * fy[o] - s * oOff * fx[o]
+                + (ax - ex) * fy[h1] - (ay + ey) * fx[h1]
+                + (ax + ex) * fy[h2] - (ay - ey) * fx[h2];
         }
     };
 
@@ -401,10 +408,12 @@ export function createWaterSlab({
     const wrap = () => {
         const W = width, H = height, period = 2 * W;
         for (let b = 0; b < nW; b++) {
-            const fold = ((bx[b] % period) + period) % period;
+            const X = bx[b], Y = by[b];
+            if (X >= 0 && X <= W && Y >= 0 && Y < H) continue;
+            const fold = ((X % period) + period) % period;
             if (Number.isFinite(fold)) {
                 if (fold > W) { bx[b] = period - fold; bvx[b] = -bvx[b]; } else bx[b] = fold;
-                by[b] = ((by[b] % H) + H) % H;
+                by[b] = ((Y % H) + H) % H;
             }
         }
         for (let i = 0; i < nPoint; i++) {
@@ -415,12 +424,14 @@ export function createWaterSlab({
 
     const siteVelocities = () => {
         for (let b = 0; b < nW; b++) {
-            const c = cb[b], s = sb[b];
-            for (let k = 0; k < 3; k++) {
-                const i = siteIndex(b, k);
-                vx[i] = bvx[b] - om[b] * (s * offX[k] + c * offY[k]);
-                vy[i] = bvy[b] + om[b] * (c * offX[k] - s * offY[k]);
-            }
+            const c = cb[b], s = sb[b], w = om[b], vX = bvx[b], vY = bvy[b];
+            const ax = c * hOffX, ay = s * hOffX, ex = s * hOffY, ey = c * hOffY;
+            let i = oIndex[b];
+            vx[i] = vX - w * s * oOff; vy[i] = vY + w * c * oOff;
+            i = hIndex[2 * b];
+            vx[i] = vX - w * (ay + ey); vy[i] = vY + w * (ax - ex);
+            i = hIndex[2 * b + 1];
+            vx[i] = vX - w * (ay - ey); vy[i] = vY + w * (ax + ex);
         }
     };
 
@@ -453,6 +464,11 @@ export function createWaterSlab({
         cpm.update(store, sim);
         pairs.invalidateFar();
     };
+    const setTemperature = T => {
+        if (!Number.isFinite(T) || T < 0) throw new RangeError('temperature must be finite and non-negative');
+        thermostat.temperature = T;
+    };
+
     const setCpmSites = mode => {
         if (!cpm) throw new Error("setCpmSites needs chargeMode 'potential'");
         cpm.setSites(mode);
@@ -634,7 +650,7 @@ export function createWaterSlab({
             get x() { return x[cur]; },
             get y() { return y[cur]; },
         }, surfXL, surfXR, nAu, nIon, nWater: nW,
-        step, exportState, setCharge, setPotential, setCpmSites, setElectrodeMode, setProbe,
+        step, exportState, setCharge, setPotential, setCpmSites, setElectrodeMode, setProbe, setTemperature,
         relax,
         sample() {
             profiles.ions.sample(store);

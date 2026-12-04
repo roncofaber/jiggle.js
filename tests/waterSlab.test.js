@@ -103,6 +103,17 @@ function assertEquipotential(scene) {
     assert.ok(spread < 1e-6, `potential spread ${spread} kcal/(mol e)`);
 }
 
+test('the factorized constant-potential matrix is reused between factorizations and solves exactly', () => {
+    const scene = relaxed({ potential: 15, cpmEvery: 1, cpmInvertEvery: 1000, electrodeMode: 'frozen' });
+    scene.step();
+    const f0 = scene.cpm.factorizations;
+    for (let k = 0; k < 20; k++) scene.step();
+    scene.cpm.update(scene.store, scene.sim);
+    assertEquipotential(scene);
+    assert.ok(f0 >= 1);
+    assert.equal(scene.cpm.factorizations, f0);
+});
+
 test('constant potential with water: equipotential, neutral, inactive gold exactly 0', () => {
     const scene = relaxed({ potential: 15, cpmEvery: 1, cursorCharge: 3 });
     scene.cpm.tolerance = 1e-12;

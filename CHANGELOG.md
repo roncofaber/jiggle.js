@@ -8,6 +8,7 @@
 - `createWaterSlab` option `selfRadius` (constant-potential capacitance) and a cursor: `setProbe({ x, y }, steps)` pins an extra Lennard-Jones and Coulomb site (options `cursorSigma`, `cursorEpsilon`, `cursorCharge`, `cursorCutoff`, `cursorGrowSteps`) that acts on every species alike and enters the constant-potential solve; `setProbe` only marks the charges stale.
 - `DSFKernel` (damped shifted force 1/r Coulomb, usable as the `ConstantPotential` kernel) and `PackedPairForce` (cell-sorted Verlet-list Coulomb and Lennard-Jones).
 - `ConstantPotential` accepts any kernel with `rc`, `rc2`, `probe`, `energy` and `energyR2`.
+- `ConstantPotential` option `invertEvery` (and `createWaterSlab` option `cpmInvertEvery`): factorize the matrix every N steps and reuse it in between instead of iterating; `createWaterSlab` `setTemperature(T)`.
 
 ## [0.5.0]
 
