@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createWaterSlab, TIP3P } from '../src/index.js';
+import { createWaterSlab, relaxGoldSlab, TIP3P } from '../src/index.js';
 import { erfc } from '../src/forces/DSFKernel.js';
 import { ljMix } from '../src/utils/mixingRules.js';
 import { ELECTRODE_FF } from '../src/scenes/electrodeSlab.js';
@@ -333,5 +333,20 @@ test('the cursor force on a gold atom is minus the derivative of its pair energy
         const energy = r => qq * coulomb.probeKernel.energyR2(r * r);
         const fd = -(energy(d - h) - energy(d + h)) / (2 * h);
         assert.ok(Math.abs(f) > 0.01 && Math.abs(f - fd) < 1e-3 * Math.abs(fd) + 1e-6, `d ${d}: force ${f}, finite difference ${fd}`);
+    }
+});
+
+test('the gold is built as one relaxed slab stacked ABAB through the x boundary', () => {
+    const { spacing, gaps, energy } = relaxGoldSlab({ auLayers: 6 });
+    const e = a => relaxGoldSlab({ auLayers: 6, spacing: a }).energy;
+    for (const d of [-0.01, 0.01]) assert.ok(e(spacing + d) > energy, `spacing ${spacing + d}`);
+    const scene = createWaterSlab({ width: 70, height: 12 * spacing });
+    const { store, electrodes } = scene;
+    const layer = (side, k) => electrodes[side].slice(k * 12, (k + 1) * 12);
+    const backL = layer('left', 0), backR = layer('right', 0);
+    assert.ok(Math.abs(store.x[backL[0]] + 70 - store.x[backR[0]] - gaps[2]) < 1e-4);
+    assert.ok(Math.abs(Math.abs(store.y[backR[0]] - store.y[backL[0]]) - spacing / 2) < 1e-4);
+    for (const side of ['left', 'right']) for (let k = 0; k < 2; k++) {
+        assert.ok(Math.abs(Math.abs(store.y[layer(side, k + 1)[0]] - store.y[layer(side, k)[0]]) - spacing / 2) < 1e-4);
     }
 });

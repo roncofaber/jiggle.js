@@ -317,6 +317,9 @@ export interface WaterSlabScene {
 
 export function createWaterSlab(options: WaterSlabOptions): WaterSlabScene;
 
+/** Relaxed bare gold slab: row spacing (optimised when spacing is null), gaps between consecutive layers, energy per atom. */
+export function relaxGoldSlab(options?: { auLayers?: number; ljCutoff?: number; spacing?: number | null }): { spacing: number; gaps: number[]; energy: number };
+
 export interface DSFKernelOptions {
     cutoff?: number;
     alpha?: number;

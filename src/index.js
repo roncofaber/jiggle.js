@@ -30,5 +30,5 @@ export { AbsorbingBoundary }  from './boundaries/AbsorbingBoundary.js';
 export { CellGrid }           from './utils/CellGrid.js';
 export { RollingProfile }     from './utils/RollingProfile.js';
 export { createElectrodeSlab, ELECTRODE_FF } from './scenes/electrodeSlab.js';
-export { createWaterSlab, TIP3P } from './scenes/waterSlab.js';
+export { createWaterSlab, relaxGoldSlab, TIP3P } from './scenes/waterSlab.js';
 export { KB, FORCE_CONV }    from './utils/units.js';

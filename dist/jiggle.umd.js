@@ -3098,6 +3098,67 @@
         return Knew > 0 ? Math.sqrt(Knew / K) : 0;
     }
 
+    const goldCache = new Map();
+
+    const goldenMin = (f, lo, hi, tol = 1e-7) => {
+        const r = (Math.sqrt(5) - 1) / 2;
+        let a = lo, b = hi, c = b - r * (b - a), d = a + r * (b - a), fc = f(c), fd = f(d);
+        while (b - a > tol) {
+            if (fc < fd) { b = d; d = c; fd = fc; c = b - r * (b - a); fc = f(c); }
+            else { a = c; c = d; fc = fd; d = a + r * (b - a); fd = f(d); }
+        }
+        return (a + b) / 2;
+    };
+
+    // Energy minimum of the bare gold slab with the scene's shifted-force Lennard-Jones: rows periodic
+    // along y at `spacing` (optimised when null, as a cell relaxation) and layer gaps relaxed in x.
+    function relaxGoldSlab({ auLayers = 3, ljCutoff = 6, spacing = null } = {}) {
+        positiveInt('auLayers', auLayers);
+        positive('ljCutoff', ljCutoff);
+        if (spacing !== null) positive('spacing', spacing);
+        const key = `${auLayers},${ljCutoff},${spacing}`;
+        if (goldCache.has(key)) return goldCache.get(key);
+        const { epsilon, sigma } = FF.Au;
+        const rc2 = ljCutoff * ljCutoff, s6 = sigma ** 6;
+        const u = r2 => { const q = s6 / (r2 * r2 * r2); return 4 * epsilon * q * (q - 1); };
+        const fcut = (48 * epsilon * s6 * s6) / rc2 ** 7 - (24 * epsilon * s6) / rc2 ** 4;
+        const pair = r2 => (r2 < rc2 ? u(r2) - u(rc2) + fcut * (r2 - rc2) / 2 : 0);
+        const energy = (a, gaps) => {
+            const xs = [0];
+            for (const g of gaps) xs.push(xs[xs.length - 1] + g);
+            const kMax = Math.ceil(ljCutoff / a) + 1;
+            let e = 0;
+            for (let l = 0; l < auLayers; l++) for (let m = 0; m < auLayers; m++) {
+                const dx2 = (xs[l] - xs[m]) ** 2;
+                if (dx2 >= rc2) continue;
+                const shift = 0.5 * ((l % 2) - (m % 2));
+                for (let k = -kMax; k <= kMax; k++) {
+                    if (l === m && k === 0) continue;
+                    e += 0.5 * pair(dx2 + ((k + shift) * a) ** 2);
+                }
+            }
+            return e / auLayers;
+        };
+        const relaxGaps = a => {
+            const gaps = Array(auLayers - 1).fill(a * Math.sqrt(3) / 2);
+            for (let sweep = 0; sweep < 50; sweep++) {
+                let moved = 0;
+                for (let g = 0; g < gaps.length; g++) {
+                    const old = gaps[g];
+                    gaps[g] = goldenMin(v => { gaps[g] = v; return energy(a, gaps); }, 0.5 * sigma, 1.5 * sigma);
+                    moved = Math.max(moved, Math.abs(gaps[g] - old));
+                }
+                if (moved < 1e-6) break;
+            }
+            return gaps;
+        };
+        const a = spacing ?? goldenMin(v => energy(v, relaxGaps(v)), 0.9 * sigma, 1.4 * sigma, 1e-6);
+        const gaps = relaxGaps(a);
+        const result = { spacing: a, gaps, energy: energy(a, gaps) };
+        goldCache.set(key, result);
+        return result;
+    }
+
     const STATE_VERSION = 1;
     const OVERLAP = 0.7;
 
@@ -3132,6 +3193,11 @@
             if (x !== null && y >= 0 && y < height) items.push({ kind, x, y });
         });
         const typeOf = it => LJ_INDEX[it.kind === 'W' ? 'O' : it.kind];
+        const oCom = 2 * TIP3P.mH * TIP3P.rOH * Math.cos(TIP3P.angle / 2) / (TIP3P.mO + 2 * TIP3P.mH);
+        for (const it of items) {
+            it.hx = it.kind === 'W' ? it.x - oCom * Math.cos(it.theta) : it.x;
+            it.hy = it.kind === 'W' ? it.y - oCom * Math.sin(it.theta) : it.y;
+        }
         const alive = new Uint8Array(items.length).fill(1);
         const close = (a, b, dx, dy) => {
             dy -= height * Math.round(dy / height);
@@ -3141,14 +3207,14 @@
         items.forEach((it, i) => {
             const t = typeOf(it);
             if (it.x < xMin || it.x > xMax) { alive[i] = 0; return; }
-            for (const g of gold) if (close(t, 0, it.x - g.x, it.y - g.y)) { alive[i] = 0; break; }
+            for (const g of gold) if (close(t, 0, it.hx - g.x, it.hy - g.y)) { alive[i] = 0; break; }
         });
         for (let i = 0; i < items.length; i++) {
             if (!alive[i]) continue;
             for (let j = i + 1; j < items.length; j++) {
                 if (!alive[j] || !alive[i]) continue;
                 const a = items[i], b = items[j];
-                if (!close(typeOf(a), typeOf(b), a.x - b.x, a.y - b.y)) continue;
+                if (!close(typeOf(a), typeOf(b), a.hx - b.hx, a.hy - b.hy)) continue;
                 if (a.kind !== 'W' && b.kind === 'W') alive[j] = 0; else alive[i] = 0;
             }
         }
@@ -3183,7 +3249,7 @@
         waterDensity = 0.08, pairsPerWater = 1 / 22,
         waterScale = 0.6, ionScale = 0.6, ionMassScale = 1,
         coulombCutoff = 6, ljCutoff = 6, skin = 2.0, nearRadius = 3.5, farEvery = 2, thermostatEvery = 6,
-        auLayers = 3, latticeA = 2.94,
+        auLayers = 3, latticeA = null,
         electrodeMode = 'anchored', charge = 0.5,
         chargeMode = 'potential', potential = 0, cpmEvery = 4, cpmSites = 'surface', cpmInvertEvery = 0,
         ionBin = 1.0, waterBin = 0.5, window = 900,
@@ -3191,7 +3257,10 @@
         cursorSigma = 4.0, cursorEpsilon = 3.0, cursorCharge = 1, cursorCutoff = 8, cursorGrowSteps = 40,
         start = null, healSteps = null,
     } = {}) {
-        for (const [name, v] of Object.entries({ width, height, dt, latticeA, coulombCutoff, ljCutoff, maxSpeed, ionMassScale, cursorSigma, cursorCutoff })) positive(name, v);
+        for (const [name, v] of Object.entries({ width, height, dt, coulombCutoff, ljCutoff, maxSpeed, ionMassScale, cursorSigma, cursorCutoff })) positive(name, v);
+        positiveInt('auLayers', auLayers);
+        if (latticeA === null) latticeA = relaxGoldSlab({ auLayers: 2 * auLayers, ljCutoff }).spacing;
+        positive('latticeA', latticeA);
         for (const [name, v] of Object.entries({ temperature, cursorEpsilon, gamma, ionGamma, waterDensity, pairsPerWater, waterScale, ionScale, skin, nearRadius })) nonNegative(name, v);
         for (const [name, v] of Object.entries({ auLayers, cpmEvery, farEvery, thermostatEvery })) positiveInt(name, v);
         if (!['csvr', 'langevin'].includes(thermostatKind)) throw new RangeError(`Unknown thermostat: ${thermostatKind}`);
@@ -3211,8 +3280,13 @@
 
         const nRows = Math.max(3, Math.round(height / latticeA));
         const ySp = height / nRows;
-        const rowGap = ySp * Math.sqrt(3) / 2;
-        const surfXL = 1.2 + (auLayers - 1) * rowGap, surfXR = width - surfXL;
+        // The two electrodes are halves of one slab of 2 * auLayers layers that continues through the
+        // x boundary, in ABAB stacking, so the back layers face each other across the relaxed central gap.
+        const { gaps } = relaxGoldSlab({ auLayers: 2 * auLayers, ljCutoff, spacing: ySp });
+        const layerX = [gaps[auLayers - 1] / 2];
+        for (let k = 0; k < auLayers - 1; k++) layerX.push(layerX[k] + gaps[auLayers + k]);
+        const surfGap = gaps[2 * auLayers - 2];
+        const surfXL = layerX[auLayers - 1], surfXR = width - surfXL;
         if (surfXR - surfXL - 5.2 <= 0) throw new RangeError('Electrode geometry leaves no positive fluid extent');
 
         const sim = new Simulation({ count: 0, width, height, boundary: new SlabBoundary(), dt, maxSpeed });
@@ -3220,9 +3294,10 @@
         const electrodes = { left: [], right: [] };
         const surfL = [], surfR = [], backL = [], backR = [];
         const addAu = (xpos, layer, side) => {
+            const shift = (layer + (side === 'right' ? 1 : 0)) % 2 ? 0.5 : 0;
             for (let row = 0; row < nRows; row++) {
                 const i = store.add({
-                    x: xpos, y: (row + (layer % 2 ? 0.5 : 0)) * ySp,
+                    x: xpos, y: (row + shift) * ySp,
                     mass: FF.Au.mass, species: 'Au', radius: FF.Au.sigma / 2, charge: 0, fixed: false,
                 });
                 electrodes[side].push(i);
@@ -3230,9 +3305,8 @@
                 if (layer === auLayers - 1) (side === 'left' ? surfL : surfR).push(i);
             }
         };
-        const x0 = 1.2;
-        for (let layer = 0; layer < auLayers; layer++) addAu(x0 + layer * rowGap, layer, 'left');
-        for (let layer = 0; layer < auLayers; layer++) addAu(width - x0 - layer * rowGap, layer, 'right');
+        for (let layer = 0; layer < auLayers; layer++) addAu(layerX[layer], layer, 'left');
+        for (let layer = 0; layer < auLayers; layer++) addAu(width - layerX[layer], layer, 'right');
         const nAu = store.count;
 
         let waterPos, ionList;
@@ -3334,8 +3408,8 @@
         const cpm = chargeMode === 'potential'
             ? new ConstantPotential({
                 coulomb, left: electrodes.left, right: electrodes.right, potential, every: cpmEvery, sites: cpmSites, selfRadius, invertEvery: cpmInvertEvery,
-                planeLeft: surfXL - rowGap / 2 - meanX(electrodes.left),
-                planeRight: surfXR + rowGap / 2 - meanX(electrodes.right),
+                planeLeft: surfXL - surfGap / 2 - meanX(electrodes.left),
+                planeRight: surfXR + surfGap / 2 - meanX(electrodes.right),
             })
             : null;
 
@@ -3799,5 +3873,6 @@
     exports.VortexForce = VortexForce;
     exports.createElectrodeSlab = createElectrodeSlab;
     exports.createWaterSlab = createWaterSlab;
+    exports.relaxGoldSlab = relaxGoldSlab;
 
 }));
