@@ -1,10 +1,22 @@
 import { SlabBoundary } from '../boundaries/SlabBoundary.js';
+import { KB } from '../utils/units.js';
+import { createRng } from '../utils/random.js';
+
+const MODES = ['potential', 'charge', 'thermo'];
 
 // A_ii = e(selfRadius = 1 A) keeps A positive definite (lambda_min 1.1 on the initial lattice) and sets the capacitance.
 // Add before the Coulomb force: the charges it solves make that force the exact derivative of E = U_coul - sum q V.
+// Each solve finds the charges the electrolyte induces at zero potential (s = -A^-1 phi) and each electrode's response to
+// a unit potential (A^-1 1_L, A^-1 1_R); their sums form the 2 x 2 macro capacitance (as LAMMPS fix electrode), from which
+// mode 'potential' fixes the potential difference, 'charge' the charge Q on the left electrode (-Q on the right), and
+// 'thermo' moves Q as the thermo-potentiostat of Deissenbeck et al. (PRL 126, 136803, 2021), as LAMMPS fix electrode/thermo.
 export class ConstantPotential {
     constructor({ coulomb, left, right, potential = 0, every = 1, tolerance = 1e-6,
-                  maxIterations = 200, selfRadius = 1.0, sites = 'surface', planeLeft, planeRight, invertEvery = 0 }) {
+                  maxIterations = 200, selfRadius = 1.0, sites = 'surface', planeLeft, planeRight, invertEvery = 0,
+                  mode = 'potential', charge = 0, temperature = 300, thermoTau = 100, rng = createRng() }) {
+        if (!MODES.includes(mode)) throw new RangeError(`Unknown constant-potential mode: ${mode}`);
+        if (!Number.isFinite(charge)) throw new RangeError('charge must be finite');
+        if (!Number.isFinite(thermoTau) || thermoTau <= 0) throw new RangeError('thermoTau must be finite and positive');
         if (!Number.isInteger(every) || every <= 0) throw new RangeError('every must be a positive integer');
         if (!Number.isInteger(invertEvery) || invertEvery < 0) throw new RangeError('invertEvery must be a non-negative integer');
         if (!Number.isFinite(tolerance) || tolerance <= 0) throw new RangeError('tolerance must be finite and positive');
@@ -13,6 +25,15 @@ export class ConstantPotential {
         if (!['surface', 'all'].includes(sites)) throw new RangeError(`Unknown cpmSites: ${sites}`);
         if (!Number.isFinite(planeLeft) || !Number.isFinite(planeRight)) throw new RangeError('planeLeft and planeRight must be finite');
         this.coulomb       = coulomb;
+        this.mode          = mode;
+        this.targetCharge  = charge;
+        this.temperature   = temperature;
+        this.thermoTau     = thermoTau;
+        this.rng           = rng;
+        this.charge        = 0;
+        this.potentialDifference = 0;
+        this.vacuumCapacitance   = 0;
+        this._steps        = 0;
         this.sites         = sites;
         this.planeLeft     = planeLeft;
         this.planeRight    = planeRight;
@@ -28,19 +49,22 @@ export class ConstantPotential {
         this.volt = new Float64Array(n);
         this.phi  = new Float64Array(n);
         this.x    = new Float64Array(n);
-        this.y    = new Float64Array(n);
+        this.yL   = new Float64Array(n);
+        this.yR   = new Float64Array(n);
         this.active  = new Int32Array(n);
         this.nActive = 0;
         this.siteChanges = 0;
         this._actA = new Int32Array(n);
         this._mask = new Uint8Array(n);
         this._cx = new Float64Array(n);
-        this._cy = new Float64Array(n);
+        this._cl = new Float64Array(n);
+        this._cr = new Float64Array(n);
+        this._onesL = new Float64Array(n);
+        this._onesR = new Float64Array(n);
         this._r   = new Float64Array(n);
         this._p   = new Float64Array(n);
         this._Ap  = new Float64Array(n);
         this._b   = new Float64Array(n);
-        this._ones = new Float64Array(n).fill(1);
         this._rowStart = new Int32Array(n + 1);
         this._cols = new Int32Array(n * 64);
         this._vals = new Float64Array(n * 64);
@@ -52,7 +76,8 @@ export class ConstantPotential {
         this._ys = new Int32Array(3);
         this._chol = null;
         this._cholN = 0;
-        this._cholOnes = null;
+        this._cholL = null;
+        this._cholR = null;
         this._factorAge = 0;
         this._needFactor = true;
         this.factorizations = 0;
@@ -67,6 +92,26 @@ export class ConstantPotential {
         this._stale = true;
     }
 
+    setCharge(Q) {
+        if (!Number.isFinite(Q)) throw new RangeError('charge must be finite');
+        this.mode = 'charge';
+        this.targetCharge = Q;
+        this._stale = true;
+    }
+
+    // Electrostatic energy of the electrode charges beyond the pair terms: self energy, and the work of the potentiostat
+    // (-sum q V) at constant potential. Pair energy plus this is conserved when the charges are solved every step.
+    energy(store) {
+        const { charge } = store;
+        let e = 0;
+        for (let a = 0; a < this.n; a++) {
+            const q = charge[this.gold[a]];
+            e += 0.5 * this.diag * q * q;
+            if (this.mode === 'potential') e -= q * this.volt[a];
+        }
+        return e;
+    }
+
     setSites(mode) {
         if (!['surface', 'all'].includes(mode)) throw new RangeError(`Unknown cpmSites: ${mode}`);
         this.sites = mode;
@@ -78,6 +123,7 @@ export class ConstantPotential {
 
     apply(store, sim) {
         this._factorAge++;
+        this._steps++;
         if (this._stale || ++this._since >= this.every) this.update(store, sim);
     }
 
@@ -98,39 +144,73 @@ export class ConstantPotential {
         const direct = this.invertEvery > 0 && this._refactor(store, sim, m);
         if (!direct) this._assemble(store, sim);
         this._electrolytePotential(store, sim);
-        const { x, y, _cx: cx, _cy: cy, _b, _ones, phi, volt, _actA: actA } = this;
+        const { nLeft, _cx: cs, _cl: cl, _cr: cr, _b, _onesL, _onesR, phi, volt, _actA: actA } = this;
+        let q0 = 0;
         for (let c = 0; c < m; c++) {
-            _b[c] = volt[actA[c]] - phi[c];
-            cx[c] = x[actA[c]];
-            cy[c] = y[actA[c]];
+            const a = actA[c], left = a < nLeft;
+            if (left) q0 += charge[this.gold[a]];
+            _b[c] = -phi[c];
+            _onesL[c] = left ? 1 : 0;
+            _onesR[c] = left ? 0 : 1;
+            cs[c] = this.x[a];
+            cl[c] = this.yL[a];
+            cr[c] = this.yR[a];
         }
+        const elapsed = this._steps * sim.dt;
+        this._steps = 0;
         this._since = 0;
         if (direct) {
-            this._cholSolve(_b, cx);
-            cy.set(this._cholOnes.subarray(0, m));
-            let s = 0;
-            for (let c = 0; c < m; c++) s += cx[c];
-            if (!Number.isFinite(s)) { this.failures++; return; }
+            this._cholSolve(_b, cs);
+            cl.set(this._cholL.subarray(0, m));
+            cr.set(this._cholR.subarray(0, m));
         } else {
-            const ix = this._solve(cx, _b), iy = this._solve(cy, _ones);
-            if (ix < 0 || iy < 0) {
+            const is = this._solve(cs, _b), il = this._solve(cl, _onesL), ir = this._solve(cr, _onesR);
+            if (is < 0 || il < 0 || ir < 0) {
                 this.failures++;
-                x.fill(0);
-                y.fill(0);
+                this.x.fill(0); this.yL.fill(0); this.yR.fill(0);
                 return;
             }
-            this.iterations += ix + iy;
+            this.iterations += is + il + ir;
+        }
+        let sL = 0, sR = 0, LL = 0, LR = 0, RL = 0, RR = 0;
+        for (let c = 0; c < m; c++) {
+            if (actA[c] < nLeft) { sL += cs[c]; LL += cl[c]; LR += cr[c]; } else { sR += cs[c]; RL += cl[c]; RR += cr[c]; }
+        }
+        if (!Number.isFinite(sL + sR + LL + LR + RL + RR)) { this.failures++; return; }
+        const CLR = 0.5 * (LR + RL), det = LL * RR - CLR * CLR;
+        this.vacuumCapacitance = det > 0 ? det / (LL + RR + 2 * CLR) : 0;
+        let psiL, psiR;
+        const atCharge = Q => {
+            psiL = ((Q - sL) * RR - CLR * (-Q - sR)) / det;
+            psiR = (LL * (-Q - sR) - CLR * (Q - sL)) / det;
+        };
+        if (this.mode === 'potential' || !(det > 0)) {
+            const vL = volt[0], vR = volt[this.n - 1];
+            const mu = (sL + sR + vL * (LL + RL) + vR * (LR + RR)) / (LL + LR + RL + RR);
+            psiL = vL - mu;
+            psiR = vR - mu;
+        } else if (this.mode === 'charge') {
+            atCharge(this.targetCharge);
+        } else {
+            atCharge(q0);
+            const C0 = this.vacuumCapacitance, c = Math.exp(-elapsed / this.thermoTau);
+            const kT = KB * this.temperature;
+            const Q = q0 - C0 * (psiL - psiR - this.potential) * (1 - c) + Math.sqrt(Math.max(0, kT * C0 * (1 - c * c))) * this.rng.gaussian();
+            atCharge(Q);
         }
         this.solves++;
-        let sx = 0, sy = 0;
-        for (let c = 0; c < m; c++) { sx += cx[c]; sy += cy[c]; }
-        const mu = sx / sy;
+        let qL = 0;
         for (let a = 0; a < this.n; a++) charge[this.gold[a]] = 0;
         for (let c = 0; c < m; c++) {
-            x[actA[c]] = cx[c];
-            y[actA[c]] = cy[c];
-            charge[this.active[c]] = cx[c] - mu * cy[c];
+            const a = actA[c], q = cs[c] + psiL * cl[c] + psiR * cr[c];
+            this.x[a] = cs[c];
+            this.yL[a] = cl[c];
+            this.yR[a] = cr[c];
+            charge[this.active[c]] = q;
+            if (a < nLeft) qL += q;
         }
+        this.charge = qL;
+        this.potentialDifference = psiL - psiR;
         this._stale = false;
     }
 
@@ -153,7 +233,8 @@ export class ConstantPotential {
                 changed = true;
                 mask[a] = on;
                 this.x[a] = 0;
-                this.y[a] = 0;
+                this.yL[a] = 0;
+                this.yR[a] = 0;
             }
             if (on) { actA[m] = a; active[m++] = gold[a]; }
         }
@@ -177,7 +258,7 @@ export class ConstantPotential {
     _refactor(store, sim, m) {
         if (!this._needFactor && this._factorAge < this.invertEvery && this._cholN === m) return true;
         this._assemble(store, sim);
-        if (!this._chol || this._chol.length < m * m) { this._chol = new Float64Array(m * m); this._cholOnes = new Float64Array(m); }
+        if (!this._chol || this._chol.length < m * m) { this._chol = new Float64Array(m * m); this._cholL = new Float64Array(m); this._cholR = new Float64Array(m); }
         const L = this._chol.fill(0, 0, m * m), { diag, _rowStart, _cols, _vals } = this;
         for (let a = 0; a < m; a++) {
             L[a * m + a] = diag;
@@ -201,7 +282,10 @@ export class ConstantPotential {
         this._factorAge = 0;
         this._needFactor = false;
         this.factorizations++;
-        this._cholSolve(this._ones, this._cholOnes);
+        const { _onesL, _onesR, _actA, nLeft } = this;
+        for (let c = 0; c < m; c++) { _onesL[c] = _actA[c] < nLeft ? 1 : 0; _onesR[c] = 1 - _onesL[c]; }
+        this._cholSolve(_onesL, this._cholL);
+        this._cholSolve(_onesR, this._cholR);
         return true;
     }
 

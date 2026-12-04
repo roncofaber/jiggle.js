@@ -394,3 +394,37 @@ test('a seed makes a scene reproducible without Math.random', () => {
     assert.deepEqual(run(7), a);
     assert.notDeepEqual(run(8), a);
 });
+
+const electrodeCharges = scene => {
+    const { cpm, store } = scene;
+    let left = 0, right = 0;
+    for (let a = 0; a < cpm.n; a++) (a < cpm.nLeft ? (left += store.charge[cpm.gold[a]]) : (right += store.charge[cpm.gold[a]]));
+    return { left, right };
+};
+
+test('constant charge holds each electrode at its charge and reverses constant potential', () => {
+    const scene = relaxed({ potential: 15, electrodeMode: 'frozen' });
+    for (let k = 0; k < 50; k++) scene.step();
+    const { left } = electrodeCharges(scene);
+    const before = Array.from(scene.store.charge);
+    scene.cpm.setCharge(left);
+    scene.cpm.update(scene.store, scene.sim);
+    assert.ok(Math.abs(scene.cpm.potentialDifference - 15) < 1e-6, `potential difference ${scene.cpm.potentialDifference}`);
+    scene.store.charge.forEach((q, i) => assert.ok(Math.abs(q - before[i]) < 1e-9));
+
+    const fixed = relaxed({ chargeMode: 'charge', electrodeCharge: 0.4 });
+    for (let k = 0; k < 20; k++) fixed.step();
+    const q = electrodeCharges(fixed);
+    assert.ok(Math.abs(q.left - 0.4) < 1e-9 && Math.abs(q.right + 0.4) < 1e-9, `${q.left} ${q.right}`);
+});
+
+test('the thermo-potentiostat samples electrode charge with mean C0 dV and variance kT C0', () => {
+    const dV = 20, T = 300;
+    const scene = createWaterSlab({ ...BOX, waterDensity: 0, electrodeMode: 'frozen', chargeMode: 'thermo', potential: dV, temperature: T, thermoTau: 50, seed: 11 });
+    const C0 = scene.cpm.vacuumCapacitance, kT = 0.0019872067 * T;
+    const qs = [];
+    for (let k = 0; k < 40000; k++) { scene.step(); if (k > 1000 && k % 10 === 0) qs.push(electrodeCharges(scene).left); }
+    const mean = qs.reduce((a, b) => a + b) / qs.length, variance = qs.reduce((a, q) => a + (q - mean) ** 2, 0) / qs.length;
+    assert.ok(Math.abs(mean - C0 * dV) < 0.1 * C0 * dV, `mean ${mean} against ${C0 * dV}`);
+    assert.ok(Math.abs(variance / (kT * C0) - 1) < 0.2, `variance ${variance} against ${kT * C0}`);
+});

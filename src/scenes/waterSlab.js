@@ -211,7 +211,7 @@ export function createWaterSlab({
     coulombCutoff = 6, coulombAlpha = 0.2, ljCutoff = 6, skin = 2.5, nearRadius = 3.5, farEvery = 2, farScheme = 'respa', thermostatEvery = 6,
     auLayers = 3, latticeA = null,
     electrodeMode = 'anchored', charge = 0.5,
-    chargeMode = 'potential', potential = 0, cpmEvery = 1, cpmSites = 'surface', cpmInvertEvery = 0,
+    chargeMode = 'potential', potential = 0, electrodeCharge = 0, thermoTau = 100, cpmEvery = 1, cpmSites = 'surface', cpmInvertEvery = 0,
     ionBin = 1.0, waterBin = 0.5, window = 900,
     selfRadius = 1.0,
     cursorSigma = 4.0, cursorEpsilon = 3.0, cursorCharge = 1, cursorCutoff = 8, cursorGrowSteps = 40,
@@ -229,7 +229,9 @@ export function createWaterSlab({
     positive('tau', tau);
     if (!Number.isFinite(charge)) throw new RangeError('charge must be finite');
     if (!Number.isFinite(potential)) throw new RangeError('potential must be finite');
-    if (!['uniform', 'potential'].includes(chargeMode)) throw new RangeError(`Unknown charge mode: ${chargeMode}`);
+    if (!['uniform', 'potential', 'charge', 'thermo'].includes(chargeMode)) throw new RangeError(`Unknown charge mode: ${chargeMode}`);
+    if (!Number.isFinite(electrodeCharge)) throw new RangeError('electrodeCharge must be finite');
+    positive('thermoTau', thermoTau);
     if (!['surface', 'all'].includes(cpmSites)) throw new RangeError(`Unknown cpmSites: ${cpmSites}`);
     if (!['anchored', 'frozen', 'recenter'].includes(electrodeMode)) throw new RangeError(`Unknown electrode mode: ${electrodeMode}`);
     if (!Number.isFinite(cursorCharge)) throw new RangeError('cursorCharge must be finite');
@@ -379,9 +381,10 @@ export function createWaterSlab({
     });
     const thermostat = new ThermalForce({ temperature, gamma: ionGamma, rng });
     const meanX = list => list.reduce((t, i) => t + store.x[i], 0) / list.length;
-    const cpm = chargeMode === 'potential'
+    const cpm = chargeMode !== 'uniform'
         ? new ConstantPotential({
             coulomb, left: electrodes.left, right: electrodes.right, potential, every: cpmEvery, sites: cpmSites, selfRadius, invertEvery: cpmInvertEvery,
+            mode: chargeMode, charge: electrodeCharge, temperature, thermoTau, rng,
             planeLeft: surfXL - surfGap / 2 - meanX(electrodes.left),
             planeRight: surfXR + surfGap / 2 - meanX(electrodes.right),
         })
@@ -592,25 +595,32 @@ export function createWaterSlab({
     };
 
     const setCharge = q => {
-        if (cpm) throw new Error("setCharge needs chargeMode 'uniform'; use setPotential");
+        if (cpm) throw new Error("setCharge needs chargeMode 'uniform'; use setPotential or setElectrodeCharge");
         if (!Number.isFinite(q)) throw new RangeError('charge must be finite');
         for (const i of surfL) store.charge[i] = q;
         for (const i of surfR) store.charge[i] = -q;
         pairs.invalidateFar();
     };
     const setPotential = dV => {
-        if (!cpm) throw new Error("setPotential needs chargeMode 'potential'; use setCharge");
+        if (!cpm || cpm.mode === 'charge') throw new Error("setPotential needs chargeMode 'potential' or 'thermo'");
         cpm.setPotential(dV);
+        cpm.update(store, sim);
+        pairs.invalidateFar();
+    };
+    const setElectrodeCharge = Q => {
+        if (!cpm || cpm.mode !== 'charge') throw new Error("setElectrodeCharge needs chargeMode 'charge'");
+        cpm.setCharge(Q);
         cpm.update(store, sim);
         pairs.invalidateFar();
     };
     const setTemperature = T => {
         if (!Number.isFinite(T) || T < 0) throw new RangeError('temperature must be finite and non-negative');
         thermostat.temperature = T;
+        if (cpm) cpm.temperature = T;
     };
 
     const setCpmSites = mode => {
-        if (!cpm) throw new Error("setCpmSites needs chargeMode 'potential'");
+        if (!cpm) throw new Error("setCpmSites needs a constant-potential charge mode");
         cpm.setSites(mode);
         cpm.update(store, sim);
         pairs.invalidateFar();
@@ -801,7 +811,7 @@ export function createWaterSlab({
             get x() { return x[cur]; },
             get y() { return y[cur]; },
         }, surfXL, surfXR, nAu, nIon, nWater: nW,
-        step, exportState, setCharge, setPotential, setCpmSites, setElectrodeMode, setProbe, setCursorCharge, setTemperature,
+        step, exportState, setCharge, setPotential, setElectrodeCharge, setCpmSites, setElectrodeMode, setProbe, setCursorCharge, setTemperature,
         relax,
         setBias(fn) {
             if (fn !== null && typeof fn !== 'function') throw new TypeError('setBias takes a function or null');
