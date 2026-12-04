@@ -149,6 +149,17 @@ test('PPPM forces match Ewald within the accuracy', () => {
     assert.ok(Math.abs(ea - eb) < 1e-5 * Math.abs(ea), `energy ${ea} vs ${eb}`);
 });
 
+test('PPPM at a looser accuracy picks a coarser mesh that still meets it', () => {
+    const { sim, store } = chargedBox({ width: 40, height: 48, n: 200, seed: 7 });
+    const kernel = new EwaldKernel({ cutoff: 6, accuracy: 1e-4 });
+    const ewald = new EwaldForce({ kernel, accuracy: 1e-10 }), pppm = new PPPMForce({ kernel, accuracy: 1e-4 });
+    const a = kspaceForces(ewald, store, sim), b = kspaceForces(pppm, store, sim);
+    let d2 = 0;
+    for (let i = 0; i < store.count; i++) d2 += (a.fx[i] - b.fx[i]) ** 2 + (a.fy[i] - b.fy[i]) ** 2;
+    assert.ok(Math.sqrt(d2 / store.count) < 1e-4 * kernel.C, `rms error ${Math.sqrt(d2 / store.count) / kernel.C}`);
+    assert.ok(pppm.mx * pppm.my < 64 * 64, `mesh ${pppm.mx}x${pppm.my}`);
+});
+
 test('PPPM potentialAt matches Ewald', () => {
     const { sim, store } = chargedBox({ width: 40, height: 48, n: 60, seed: 8 });
     const kernel = new EwaldKernel({ cutoff: 6, accuracy: 1e-5 });

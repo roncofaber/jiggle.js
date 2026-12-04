@@ -1,16 +1,10 @@
 import { greens, backgroundEnergy, checkPeriodicBox, reciprocalPairTable } from './ewald2d.js';
-import { fft2d, nextPow2 } from '../utils/fft.js';
+import { fft2d } from '../utils/fft.js';
 
 const TWO_PI = 2 * Math.PI;
 const ALIASES = 2;
+const MIN_MESH = 8;
 const MAX_MESH = 4096;
-
-// Cardinal B-spline of order p at t (support [0, p]).
-function bspline(p, t) {
-    if (t <= 0 || t >= p) return 0;
-    if (p === 1) return 1;
-    return (t * bspline(p - 1, t) + (p - t) * bspline(p - 1, t - 1)) / (p - 1);
-}
 
 const sinc = x => (Math.abs(x) < 1e-12 ? 1 : Math.sin(x) / x);
 const signed = (i, n) => (i < n / 2 ? i : i - n);
@@ -18,8 +12,8 @@ const signed = (i, n) => (i < n / 2 ? i : i - n);
 // Particle-particle particle-mesh for the reciprocal part of the quasi-2D Ewald sum (Hockney and Eastwood):
 // B-spline charge assignment of order P, the influence function optimal for ik-differentiation, and the
 // same weights to interpolate the mesh field back, so total momentum is conserved. Accuracy is the RMS force
-// error relative to the force between two unit charges 1 A apart, as LAMMPS: by default the mesh starts at
-// about 1 A spacing and is refined until the Hockney-Eastwood error estimate meets it.
+// error relative to the force between two unit charges 1 A apart, as LAMMPS: by default the mesh is the coarsest
+// power-of-two mesh, refined along the coarser spacing, whose Hockney-Eastwood error estimate meets it.
 export class PPPMForce {
     constructor({ kernel, accuracy = 1e-5, order = 5, mesh = null }) {
         if (!Number.isFinite(accuracy) || accuracy <= 0 || accuracy >= 1) throw new RangeError('accuracy must be in (0, 1)');
@@ -49,7 +43,7 @@ export class PPPMForce {
             [mx, my] = this.mesh;
             this._influence(mx, my);
         } else {
-            mx = nextPow2(Math.ceil(W)); my = nextPow2(Math.ceil(H));
+            mx = MIN_MESH; my = MIN_MESH;
             for (;;) {
                 this._influence(mx, my);
                 if (this.estimatedError <= this.accuracy || (mx >= MAX_MESH && my >= MAX_MESH)) break;
@@ -94,9 +88,14 @@ export class PPPMForce {
         this.estimatedError = Math.sqrt(Math.max(0, Q)) * this._qScale / C;
     }
 
+    // Cardinal B-spline weights M_P(f + j), j = 0..P-1, raised from order 2 by the Cox-de Boor recurrence.
     _weights(u, w) {
         const P = this.order, f = u - Math.floor(u);
-        for (let j = 0; j < P; j++) w[j] = bspline(P, f + j);
+        w[0] = f; w[1] = 1 - f;
+        for (let k = 2; k < P; k++) {
+            w[k] = 0;
+            for (let j = k; j >= 0; j--) w[j] = ((f + j) * w[j] + (k + 1 - f - j) * (j > 0 ? w[j - 1] : 0)) / k;
+        }
     }
 
     // Visits the P x P mesh points of a charge at (x, y): cb(index, weight).
