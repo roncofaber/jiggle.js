@@ -80,8 +80,8 @@ export async function createScene(options = {}, view) {
         readout: () => ({ temperature: temperature(), timeFs: slab.timeFs }),
         observables() {
             const n = slab.nAu + slab.nWater + slab.nIon;
-            const ke = slab.kinetic().total / n, pe = slab.potentialEnergy() / n;
-            return { t: slab.timeFs, T: temperature(), target, ke, pe, total: ke + pe };
+            const e = slab.energy(), ke = e.kinetic / n, pe = e.potential / n;
+            return { t: slab.timeFs, T: temperature(), target, ke, pe, total: ke + pe, conserved: e.conserved / n, epoch: e.epoch };
         },
         calls: {
             setPotential: v => slab.setPotential(v),

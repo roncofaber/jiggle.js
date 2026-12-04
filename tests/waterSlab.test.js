@@ -428,3 +428,28 @@ test('the thermo-potentiostat samples electrode charge with mean C0 dV and varia
     assert.ok(Math.abs(mean - C0 * dV) < 0.1 * C0 * dV, `mean ${mean} against ${C0 * dV}`);
     assert.ok(Math.abs(variance / (kT * C0) - 1) < 0.2, `variance ${variance} against ${kT * C0}`);
 });
+
+test('the conserved energy stays flat while the thermostat heats the scene', () => {
+    const scene = relaxed({ potential: 15, seed: 4 });
+    const e0 = scene.energy();
+    scene.setTemperature(450);
+    for (let k = 0; k < 1500; k++) scene.step();
+    const e1 = scene.energy();
+    const gained = e1.kinetic + e1.potential - e0.kinetic - e0.potential;
+    assert.ok(e1.heat - e0.heat > 50, `heat ${e1.heat - e0.heat}`);
+    assert.ok(Math.abs(gained - (e1.heat - e0.heat)) < 0.02 * (e1.heat - e0.heat), `gained ${gained}, heat ${e1.heat - e0.heat}`);
+    assert.equal(e1.epoch, e0.epoch);
+});
+
+test('a gliding cursor does work that the conserved energy accounts for', () => {
+    const scene = relaxed({ potential: 15, tau: 1e15, seed: 9 });
+    scene.setProbe({ x: scene.surfXL + 12, y: 8 });
+    for (let k = 0; k < 100; k++) scene.step();
+    const e0 = scene.energy();
+    scene.setProbe({ x: scene.surfXL + 40, y: 26 }, 600);
+    for (let k = 0; k < 600; k++) scene.step();
+    const e1 = scene.energy(), work = e1.work - e0.work;
+    assert.ok(Math.abs(work) > 2, `work ${work}`);
+    assert.ok(Math.abs(e1.conserved - e0.conserved) < 0.1 * Math.abs(work), `conserved moved ${e1.conserved - e0.conserved} for work ${work}`);
+    assert.equal(e1.epoch, e0.epoch);
+});

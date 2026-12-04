@@ -403,12 +403,17 @@ export function createWaterSlab({
 
     const ionSlots = Int32Array.from({ length: nIon }, (_, k) => nAu + k);
     const stats = { bodyResets: 0, speedCaps: 0, omegaCaps: 0 };
+    // heat: energy the thermostats put in; work: energy the moving cursor put in; epoch: counts discrete external changes
+    // (settings, cursor on, off or growing, relax), across which the conserved energy jumps.
+    const account = { heat: 0, work: 0, epoch: 0 };
+    const bump = () => { account.epoch++; };
     const state = { gamma, maxOmega: 0.3, thermostat: thermostatKind };
     let thermoCount = 0, timeFs = 0;
     const { x, y, vx, vy, fx, fy, mass, fixed } = store;
 
     let recenterConstraints = [];
     const setElectrodeMode = mode => {
+        bump();
         if (!['anchored', 'frozen', 'recenter'].includes(mode)) throw new RangeError(`Unknown electrode mode: ${mode}`);
         for (const constraint of recenterConstraints) sim.removeConstraint(constraint);
         recenterConstraints = [];
@@ -518,7 +523,7 @@ export function createWaterSlab({
         }
     };
 
-    const thermalize = () => {
+    const thermalizeVelocities = () => {
         const dtT = sim.dt * thermostatEvery, kBT = KB * thermostat.temperature * FORCE_CONV;
         if (state.thermostat === 'langevin') {
             thermostat.apply(store, { dt: dtT, _fconv: FORCE_CONV });
@@ -578,6 +583,12 @@ export function createWaterSlab({
         }
     };
 
+    const thermalize = () => {
+        const k0 = kinetic().total;
+        thermalizeVelocities();
+        account.heat += kinetic().total - k0;
+    };
+
     const advance = () => {
         const h = 0.5 * sim.dt;
         kick(h);
@@ -587,14 +598,16 @@ export function createWaterSlab({
         wrap();
         for (const c of recenterConstraints) c.apply(store, sim);
         syncSites();
-        moveCursor();
+        const fpx = cursorState.fx, fpy = cursorState.fy, moved = moveCursor();
         computeForces();
+        if (moved) account.work += 0.5 * ((fpx + cursorState.fx) * moved.dx + (fpy + cursorState.fy) * moved.dy);
         kick(h);
         guards();
         siteVelocities();
     };
 
     const setCharge = q => {
+        bump();
         if (cpm) throw new Error("setCharge needs chargeMode 'uniform'; use setPotential or setElectrodeCharge");
         if (!Number.isFinite(q)) throw new RangeError('charge must be finite');
         for (const i of surfL) store.charge[i] = q;
@@ -602,12 +615,14 @@ export function createWaterSlab({
         pairs.invalidateFar();
     };
     const setPotential = dV => {
+        bump();
         if (!cpm || cpm.mode === 'charge') throw new Error("setPotential needs chargeMode 'potential' or 'thermo'");
         cpm.setPotential(dV);
         cpm.update(store, sim);
         pairs.invalidateFar();
     };
     const setElectrodeCharge = Q => {
+        bump();
         if (!cpm || cpm.mode !== 'charge') throw new Error("setElectrodeCharge needs chargeMode 'charge'");
         cpm.setCharge(Q);
         cpm.update(store, sim);
@@ -620,6 +635,7 @@ export function createWaterSlab({
     };
 
     const setCpmSites = mode => {
+        bump();
         if (!cpm) throw new Error("setCpmSites needs a constant-potential charge mode");
         cpm.setSites(mode);
         cpm.update(store, sim);
@@ -627,7 +643,7 @@ export function createWaterSlab({
     };
     const cursorRc2 = cursorCutoff * cursorCutoff;
     const cA12 = new Float64Array(4), cA6 = new Float64Array(4), cFc = new Float64Array(4);
-    const cursorState = { on: false, grow: 1, scale: 1, q: cursorCharge, tx: 0, ty: 0, left: 0, dx: 0, dy: 0 };
+    const cursorState = { on: false, grow: 1, scale: 1, q: cursorCharge, tx: 0, ty: 0, left: 0, dx: 0, dy: 0, fx: 0, fy: 0 };
     const probe = { x: 0, y: 0, q: 0 };
 
     const setCursorScale = s => {
@@ -643,6 +659,7 @@ export function createWaterSlab({
         probe.q = cursorState.q * s;
     };
     const setCursorCharge = q => {
+        bump();
         if (!Number.isFinite(q)) throw new RangeError('cursor charge must be finite');
         cursorState.q = q;
         probe.q = q * cursorState.scale;
@@ -652,6 +669,7 @@ export function createWaterSlab({
 
     const cursorForces = () => {
         const px = x[cur], py = y[cur], q = probe.q;
+        let sx = 0, sy = 0;
         const tab = cursorKernel.table, tn = cursorKernel.n, scale = tn / cursorRc2;
         for (let i = 0; i < total; i++) {
             if (i === cur) continue;
@@ -672,19 +690,27 @@ export function createWaterSlab({
                 f += q * store.charge[i] * (tab[k] + (tab[k + 1] - tab[k]) * (u - k));
             }
             fx[i] += f * dx; fy[i] += f * dy;
+            sx += f * dx; sy += f * dy;
         }
+        cursorState.fx = sx; cursorState.fy = sy;
     };
 
     const moveCursor = () => {
         const c = cursorState;
-        if (!c.on) return;
+        if (!c.on) return null;
+        let moved = null;
         if (c.left > 0) {
             c.left--;
+            const x0 = x[cur], y0 = y[cur];
             x[cur] = c.left === 0 ? c.tx : x[cur] + c.dx;
             y[cur] = c.left === 0 ? c.ty : wrapY(y[cur] + c.dy);
+            let dy = y[cur] - y0;
+            dy -= height * Math.round(dy / height);
+            moved = { dx: x[cur] - x0, dy };
         }
-        if (c.grow < cursorGrowSteps) setCursorScale(++c.grow / cursorGrowSteps);
+        if (c.grow < cursorGrowSteps) { setCursorScale(++c.grow / cursorGrowSteps); bump(); }
         probe.x = x[cur]; probe.y = y[cur];
+        return moved;
     };
 
     const setProbe = (p, steps = 1) => {
@@ -693,6 +719,8 @@ export function createWaterSlab({
             if (!c.on) return;
             c.on = false;
             coulomb.probe = null;
+            c.fx = c.fy = 0;
+            bump();
         } else {
             for (const k of ['x', 'y']) if (!Number.isFinite(p[k])) throw new RangeError(`probe ${k} must be finite`);
             positiveInt('steps', steps);
@@ -712,9 +740,39 @@ export function createWaterSlab({
             if (cursorGrowSteps === 0) c.grow = 1;
             probe.x = c.tx; probe.y = c.ty;
             coulomb.probe = probe;
+            c.fx = c.fy = 0;
+            bump();
         }
         pairs.invalidateFar();
         if (cpm) cpm.invalidate();
+    };
+
+    const probeEnergy = () => {
+        if (!cursorState.on) return 0;
+        const px = x[cur], py = y[cur], q = probe.q, rc6 = cursorRc2 ** 3;
+        let e = 0;
+        for (let i = 0; i < total; i++) {
+            if (i === cur) continue;
+            const dx = x[i] - px;
+            if (dx * dx >= cursorRc2) continue;
+            let dy = y[i] - py;
+            dy -= height * Math.round(dy / height);
+            const d2 = dx * dx + dy * dy;
+            if (d2 >= cursorRc2) continue;
+            const t = ljType[i];
+            if (t >= 0) {
+                const r2 = d2 < 3 ? 3 : d2, i6 = 1 / (r2 * r2 * r2);
+                e += cA12[t] / 12 * (i6 * i6 - 1 / (rc6 * rc6)) - cA6[t] / 6 * (i6 - 1 / rc6) + cFc[t] * (r2 - cursorRc2) / 2;
+            }
+            if (store.charge[i] !== 0) e += q * store.charge[i] * cursorKernel.energyR2(d2);
+        }
+        return e;
+    };
+
+    // Pair energy, the electrode self and potentiostat terms, and the cursor's interaction with every site.
+    const potentialEnergy = () => {
+        const e = pairs.potentialEnergy(store, sim);
+        return e.coulomb + e.lj + (cpm ? cpm.energy(store) : 0) + probeEnergy();
     };
 
     const initVelocities = () => {
@@ -740,6 +798,7 @@ export function createWaterSlab({
     siteVelocities();
 
     const relax = (steps = 3000) => {
+        bump();
         const dt0 = sim.dt, g0 = state.gamma, gi0 = thermostat.gamma, mv0 = sim.maxSpeed, mo0 = state.maxOmega, kind0 = state.thermostat;
         sim.dt = 0.5;
         state.thermostat = 'langevin';
@@ -776,7 +835,7 @@ export function createWaterSlab({
         }
     }
 
-    const kinetic = () => {
+    function kinetic() {
         let gold = 0, ions = 0, trans = 0, rot = 0, nGold = 0;
         for (let i = 0; i < nPoint; i++) {
             if (fixed[i]) continue;
@@ -789,7 +848,7 @@ export function createWaterSlab({
         }
         const c = 1 / FORCE_CONV;
         return { gold: gold * c, ions: ions * c, trans: trans * c, rot: rot * c, nGold, total: (gold + ions + trans + rot) * c };
-    };
+    }
 
     const round = v => Math.round(v * 1000) / 1000;
     const exportState = () => {
@@ -816,6 +875,7 @@ export function createWaterSlab({
         setBias(fn) {
             if (fn !== null && typeof fn !== 'function') throw new TypeError('setBias takes a function or null');
             bias = fn;
+            bump();
         },
         sample() {
             profiles.ions.sample(store, ionSlots);
@@ -829,9 +889,12 @@ export function createWaterSlab({
                 ions: k.ions / (nIon * KB), gold: k.nGold ? k.gold / (k.nGold * KB) : 0,
             };
         },
-        potentialEnergy() {
-            const e = pairs.potentialEnergy(store, sim);
-            return e.coulomb + e.lj;
+        potentialEnergy,
+        // The conserved energy is kinetic + potential - heat - work; it is defined for the 'uniform', 'potential' and
+        // 'charge' modes with charges solved every step, and excludes setBias forces.
+        energy() {
+            const k = kinetic().total, u = potentialEnergy();
+            return { kinetic: k, potential: u, heat: account.heat, work: account.work, conserved: k + u - account.heat - account.work, epoch: account.epoch };
         },
         get timeFs() { return timeFs; },
     };
