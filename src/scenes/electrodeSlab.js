@@ -5,15 +5,9 @@ import { ConstantPotential }     from '../forces/ConstantPotential.js';
 import { ThermalForce }          from '../forces/ThermalForce.js';
 import { GroupRecenter }         from '../constraints/GroupRecenter.js';
 import { SlabBoundary }          from '../boundaries/SlabBoundary.js';
-import { RollingProfile }        from '../utils/RollingProfile.js';
-import { createRng }         from '../utils/random.js';
-
-export const ELECTRODE_FF = {
-    Na: { epsilon: 0.08744, sigma: 2.4393, mass: 22.99,  q: +1 },
-    Cl: { epsilon: 0.03559, sigma: 4.4777, mass: 35.45,  q: -1 },
-    W:  { epsilon: 0.102,   sigma: 3.188,  mass: 18.015, q: 0 },
-    Au: { epsilon: 5.29,    sigma: 2.629,  mass: 196.97, q: 0 },
-};
+import { RollingProfile }        from '../analysis/RollingProfile.js';
+import { createRng }             from '../utils/random.js';
+import { ELECTRODE_FF }          from '../forcefields.js';
 
 export function createElectrodeSlab({
     width, height,

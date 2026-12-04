@@ -1,5 +1,4 @@
 import { besselK0, besselK1 } from '../utils/bessel.js';
-import { SlabBoundary }       from '../boundaries/SlabBoundary.js';
 
 // 2D screened Coulomb: U = C qi qj K0(r/lambda), shifted-force at rc.
 // Force/r is tabulated against r^2, so the pair loop has no sqrt or Bessel call.
@@ -52,8 +51,8 @@ export class ScreenedCoulomb2DForce {
 
         const bc        = sim.boundary;
         const periodic  = bc?.isPeriodic ?? false;
-        const periodicX = periodic && !(bc instanceof SlabBoundary);
-        const periodicY = periodic;
+        const periodicX = bc?.periodicX ?? periodic;
+        const periodicY = bc?.periodicY ?? periodic;
         const nx        = Math.max(1, Math.floor(sim.width / this.rc));
         const ny        = Math.max(1, Math.floor(sim.height / this.rc));
         const cellW     = sim.width / nx;

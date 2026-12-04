@@ -1,4 +1,3 @@
-import { SlabBoundary } from '../boundaries/SlabBoundary.js';
 import { KB } from '../utils/units.js';
 import { createRng } from '../utils/random.js';
 
@@ -129,7 +128,7 @@ export class ConstantPotential {
 
     update(store, sim) {
         const bc = sim.boundary;
-        if (bc?.isPeriodic && !(bc instanceof SlabBoundary)) {
+        if (bc?.periodicX ?? bc?.isPeriodic) {
             throw new Error('ConstantPotential needs a boundary that is not periodic in x');
         }
         const m = this._selectSites(store);

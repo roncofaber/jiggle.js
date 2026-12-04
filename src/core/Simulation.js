@@ -175,7 +175,7 @@ export class Simulation {
         const { fixed, count } = this.store;
         let n = 0;
         for (let i = 0; i < count; i++) if (!fixed[i]) n++;
-        const momentum = this.boundary instanceof PeriodicBoundary && n === count && n > 1;
+        const bc = this.boundary, momentum = !!(bc?.periodicX && bc?.periodicY) && n === count && n > 1;
         return 2 * n - (momentum ? 2 : 0);
     }
 

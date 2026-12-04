@@ -1,5 +1,7 @@
 export class AbsorbingBoundary {
     isPeriodic = false;
+    periodicX = false;
+    periodicY = false;
 
     constructor({ onRemove = null } = {}) {
         this.onRemove = onRemove;

@@ -1,5 +1,4 @@
-import { ELECTRODE_FF } from '../scenes/electrodeSlab.js';
-import { TIP3P } from '../scenes/waterSlab.js';
+import { ELECTRODE_FF, TIP3P } from '../forcefields.js';
 
 export const WATER_SLAB_THEME = {
     bg: '#1E2A44', line: '#111111', water: '#EE5D50', h: '#FFFFFF', Na: '#9B5DE0', Cl: '#3DBE5A', Au: '#F2C230',

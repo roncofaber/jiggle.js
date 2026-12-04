@@ -1,5 +1,7 @@
 export class SlabBoundary {
     isPeriodic = true;
+    periodicX = false;
+    periodicY = true;
 
     constructor() {
         this._mi = new Float64Array(2);

@@ -1,5 +1,7 @@
 export class ReflectiveBoundary {
     isPeriodic = false;
+    periodicX = false;
+    periodicY = false;
 
     applyPosition(store, i, sim) {
         while (store.x[i] < 0)           { store.x[i] = -store.x[i];                  store.vx[i] =  Math.abs(store.vx[i]); }

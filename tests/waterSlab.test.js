@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createWaterSlab, relaxGoldSlab, TIP3P, KB } from '../src/index.js';
 import { erfc } from '../src/forces/DSFKernel.js';
 import { ljMix } from '../src/utils/mixingRules.js';
-import { ELECTRODE_FF } from '../src/scenes/electrodeSlab.js';
+import { ELECTRODE_FF } from '../src/forcefields.js';
 
 const BOX = { width: 70, height: 34 };
 

@@ -1,5 +1,7 @@
 export class PeriodicBoundary {
     isPeriodic = true;
+    periodicX = true;
+    periodicY = true;
 
     constructor() {
         this._mi = new Float64Array(2);
