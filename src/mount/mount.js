@@ -20,10 +20,9 @@ const selfUrl = () => (typeof JIGGLE_UMD === 'undefined' ? import.meta.url : nul
 
 export function mount(canvas, {
     scene, options = {}, renderer = {}, speed = 600, budgetMs = 20, worker = 'auto', workerUrl = null,
-    reducedMotion = 'auto', maxDpr = 2, pointer = true, canvases = {},
+    reducedMotion = 'auto', maxDpr = 2, pointer = true, canvases = {}, debug = false,
 } = {}) {
     const reduced = reducedMotion === 'auto' ? !!globalThis.window?.matchMedia?.('(prefers-reduced-motion: reduce)').matches : !!reducedMotion;
-    const debug = false;
     const listeners = {};
     const emit = (event, value) => { for (const fn of listeners[event] ?? []) fn(value); };
     const lastCalls = {}, lastSet = { speed, budgetMs };
@@ -70,7 +69,11 @@ export function mount(canvas, {
             w.terminate();
             host = null;
             const fresh = c => { const n = c.cloneNode(); c.replaceWith(n); return n; };
+            io.unobserve(canvas);
+            ro.unobserve(canvas);
             canvas = fresh(canvas);
+            io.observe(canvas);
+            ro.observe(canvas);
             extras = Object.fromEntries(Object.entries(extras).map(([k, c]) => [k, fresh(c)]));
             attachPointer();
             startOnMain();

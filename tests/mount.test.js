@@ -49,3 +49,50 @@ test('mount runs a scene module on the main thread and a resize keeps the calls 
     assert.deepEqual(globalThis.__sceneCalls.slice(2), [['build', 300], ['setPotential', 5]]);
     sim.destroy();
 });
+
+test('after a worker fails to start, the main-thread fallback keeps running on the fresh canvas', async () => {
+    globalThis.__sceneCalls = [];
+    const observers = [];
+    let frames = 0;
+    const makeCanvas = () => {
+        const c = {
+            style: {}, width: 0, height: 0, clientWidth: 200, clientHeight: 0, attached: true,
+            addEventListener() {}, removeEventListener() {},
+            getContext: () => new Proxy({}, { get: () => () => {} }),
+            getBoundingClientRect: () => ({ left: 0, top: 0 }),
+            transferControlToOffscreen: () => ({}),
+            cloneNode: () => makeCanvas(),
+            replaceWith() { c.attached = false; for (const o of observers) if (o.targets.includes(c)) o.cb([{ target: c, isIntersecting: false }]); },
+        };
+        return c;
+    };
+    Object.assign(globalThis, {
+        document: { baseURI: 'http://localhost/', hidden: false, addEventListener() {}, removeEventListener() {} },
+        window: { matchMedia: () => ({ matches: false }), devicePixelRatio: 1 },
+        IntersectionObserver: class {
+            constructor(cb) { this.cb = cb; this.targets = []; observers.push(this); }
+            observe(t) { this.targets.push(t); queueMicrotask(() => this.cb([{ target: t, isIntersecting: t.attached }])); }
+            unobserve(t) { this.targets = this.targets.filter(x => x !== t); }
+            disconnect() {}
+        },
+        ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
+        Worker: class {
+            constructor(url, opts) { void opts.type; if (url === 'http://') throw new TypeError('bad url'); setTimeout(() => this.onerror({ message: 'boom', preventDefault() {} })); }
+            postMessage() {}
+            terminate() {}
+        },
+        requestAnimationFrame: () => { frames++; return 1; },
+        cancelAnimationFrame: () => {},
+    });
+    const errors = console.error;
+    console.error = () => {};
+    try {
+        const sim = mount(makeCanvas(), { scene: FIXTURE, workerUrl: 'http://localhost/worker.js' });
+        await once(sim, 'ready');
+        await new Promise(r => setTimeout(r, 10));
+        assert.ok(frames > 0, 'the fallback never requested a frame');
+        sim.destroy();
+    } finally {
+        console.error = errors;
+    }
+});

@@ -34,4 +34,5 @@ export { createElectrodeSlab, ELECTRODE_FF } from './scenes/electrodeSlab.js';
 export { createWaterSlab, relaxGoldSlab, AU_ION_2D, AU_ION_3D, TIP3P } from './scenes/waterSlab.js';
 export { KB, FORCE_CONV }    from './utils/units.js';
 export { mount }              from './mount/mount.js';
+export { layout as waterSlabLayout } from './mount/scenes/waterSlab.js';
 import './mount/host.js';
