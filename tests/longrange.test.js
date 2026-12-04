@@ -4,6 +4,7 @@ import { EwaldKernel } from '../src/forces/EwaldKernel.js';
 import { erfc, COULOMB_K } from '../src/forces/DSFKernel.js';
 import { EwaldForce } from '../src/forces/EwaldForce.js';
 import { CoulombPairForce } from '../src/forces/CoulombPairForce.js';
+import { PPPMForce } from '../src/forces/PPPMForce.js';
 import { reciprocalPairTable } from '../src/forces/ewald2d.js';
 import { fft2d } from '../src/utils/fft.js';
 import { Simulation, PeriodicBoundary, createRng } from '../src/index.js';
@@ -123,4 +124,43 @@ test('fft2d round trip and known transform', () => {
 test('EwaldForce rejects a box smaller than twice the cutoff', () => {
     const { sim, store } = chargedBox({ width: 11, height: 31, n: 4, seed: 1 });
     assert.throws(() => new EwaldForce({ kernel: new EwaldKernel({ cutoff: 6 }) }).apply(store, sim), RangeError);
+});
+
+// Accuracy as in LAMMPS: RMS force error relative to the force between two unit charges 1 A apart.
+function kspaceForces(force, store, sim) {
+    store.resetForces();
+    force.apply(store, sim);
+    return { fx: Float64Array.from(store.fx.subarray(0, store.count)), fy: Float64Array.from(store.fy.subarray(0, store.count)) };
+}
+
+test('PPPM forces match Ewald within the accuracy', () => {
+    const { sim, store } = chargedBox({ width: 40, height: 48, n: 200, seed: 7 });
+    const kernel = new EwaldKernel({ cutoff: 6, accuracy: 1e-5 });
+    const ewald = new EwaldForce({ kernel, accuracy: 1e-10 }), pppm = new PPPMForce({ kernel, accuracy: 1e-5 });
+    const a = kspaceForces(ewald, store, sim), b = kspaceForces(pppm, store, sim);
+    let d2 = 0;
+    for (let i = 0; i < store.count; i++) d2 += (a.fx[i] - b.fx[i]) ** 2 + (a.fy[i] - b.fy[i]) ** 2;
+    assert.ok(Math.sqrt(d2 / store.count) < 1e-5 * kernel.C, `rms error ${Math.sqrt(d2 / store.count) / kernel.C}`);
+    const ea = ewald.potentialEnergy(store, sim).reciprocal, eb = pppm.potentialEnergy(store, sim).reciprocal;
+    assert.ok(Math.abs(ea - eb) < 1e-5 * Math.abs(ea), `energy ${ea} vs ${eb}`);
+});
+
+test('PPPM potentialAt matches Ewald', () => {
+    const { sim, store } = chargedBox({ width: 40, height: 48, n: 60, seed: 8 });
+    const kernel = new EwaldKernel({ cutoff: 6, accuracy: 1e-5 });
+    const ewald = new EwaldForce({ kernel, accuracy: 1e-10 }), pppm = new PPPMForce({ kernel, accuracy: 1e-5 });
+    const sites = Int32Array.from([0, 1, 2, 3, 4]), skip = new Uint8Array(store.count);
+    for (let i = 0; i < 15; i++) skip[i] = 1;
+    const a = new Float64Array(5), b = new Float64Array(5);
+    ewald.potentialAt(store, sim, sites, a, skip);
+    pppm.potentialAt(store, sim, sites, b, skip);
+    for (let k = 0; k < 5; k++) assert.ok(Math.abs(a[k] - b[k]) < 1e-4 * kernel.C, `site ${k}: ${a[k]} vs ${b[k]}`);
+});
+
+test('PPPM conserves momentum', () => {
+    const { sim, store } = chargedBox({ width: 40, height: 48, n: 200, seed: 9 });
+    const f = kspaceForces(new PPPMForce({ kernel: new EwaldKernel({ cutoff: 6 }) }), store, sim);
+    let sx = 0, sy = 0, fmax = 0;
+    for (let i = 0; i < store.count; i++) { sx += f.fx[i]; sy += f.fy[i]; fmax = Math.max(fmax, Math.abs(f.fx[i]), Math.abs(f.fy[i])); }
+    assert.ok(Math.abs(sx) < 1e-10 * fmax * store.count && Math.abs(sy) < 1e-10 * fmax * store.count, `${sx}, ${sy}`);
 });

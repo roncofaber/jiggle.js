@@ -14,6 +14,7 @@ export { ScreenedCoulomb2DForce } from './forces/ScreenedCoulomb2DForce.js';
 export { DSFKernel }          from './forces/DSFKernel.js';
 export { EwaldKernel }        from './forces/EwaldKernel.js';
 export { EwaldForce }         from './forces/EwaldForce.js';
+export { PPPMForce }          from './forces/PPPMForce.js';
 export { CoulombPairForce }   from './forces/CoulombPairForce.js';
 export { PackedPairForce }    from './forces/PackedPairForce.js';
 export { ConstantPotential }  from './forces/ConstantPotential.js';
