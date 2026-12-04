@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.0]
+
+### Added
+- `mount(canvas, options)`: runs a scene in a worker started from jiggle's own file, or on the main thread, with fixed-step catch-up paced by the wall clock, a per-frame compute budget, pausing when hidden or off screen, resizing and mouse probe; settings changed through the handle survive rebuilds.
+- `createWaterSlabRenderer`, `WATER_SLAB_THEME` and `WATER_SLAB_SIZES`: themable water-slab drawing with charge halos, periodic copies and an optional concentration-profile strip.
+- `waterSlabLayout` and the built-in `'waterSlab'` scene module with profile sampling and temperature ramps in simulated time.
+- `createWaterSlab` `scene.cursor.charge`.
+
 ## [0.6.0]
 
 ### Changed

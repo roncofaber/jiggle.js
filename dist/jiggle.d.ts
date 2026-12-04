@@ -310,7 +310,7 @@ export interface WaterSlabScene {
     setCursorCharge(q: number): void;
     /** Pins the cursor to (x, y), moving there over `steps` steps; null removes it. */
     setProbe(p: { x: number; y: number } | null, steps?: number): void;
-    cursor: { readonly index: number; readonly sigma: number; readonly active: boolean; readonly x: number; readonly y: number };
+    cursor: { readonly index: number; readonly sigma: number; readonly active: boolean; readonly charge: number; readonly x: number; readonly y: number };
     relax(steps?: number): void;
     /** Calls fn(store, sim) after the pair forces of every force evaluation, to add forces (for example an umbrella restraint); null removes it. */
     setBias(fn: ((store: any, sim: any) => void) | null): void;
@@ -693,3 +693,113 @@ export class CanvasRenderer {
     constructor(canvas: HTMLCanvasElement, options?: CanvasRendererOptions);
     render(store: ParticleStore, mouse?: { x: number | null; y: number | null }, sim?: Simulation | null): void;
 }
+
+export interface WaterSlabTheme {
+    bg: string; line: string; water: string; h: string; Na: string; Cl: string; Au: string;
+    probe: string; chargePos: string; chargeNeg: string; guide: string; waterLine: string;
+}
+
+export interface WaterSlabSizes {
+    line: number; lineGlyph: number; oScale: number; clScale: number; hRadius: number; waterAlpha: number; cursorScale: number;
+    haloScale: number; profileAlpha: number; pad: number; dash: number; guideLine: number; profWater: number; profIon: number;
+}
+
+export const WATER_SLAB_THEME: WaterSlabTheme;
+export const WATER_SLAB_SIZES: WaterSlabSizes;
+
+type Context2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+
+export interface WaterSlabRendererOptions {
+    theme?: Partial<WaterSlabTheme>;
+    sizes?: Partial<WaterSlabSizes>;
+    /** Device pixel ratio of the canvas backing store. */
+    dpr?: number;
+    /** Pixels per Å. */
+    scale: number;
+    /** A second context for the concentration profiles. */
+    profiles?: Context2D | null;
+    makeCanvas?: (size: number) => HTMLCanvasElement | OffscreenCanvas;
+}
+
+export interface WaterSlabRenderer {
+    /** Draws the scene; `elapsedMs` (real time since the last draw) sets the halo brightness smoothing. */
+    draw(options?: { elapsedMs?: number }): void;
+    drawProfiles(options?: { ready?: boolean }): void;
+    resize(options: { dpr?: number; scale?: number }): void;
+}
+
+export function createWaterSlabRenderer(ctx: Context2D, scene: WaterSlabScene, options: WaterSlabRendererOptions): WaterSlabRenderer;
+
+export interface WaterSlabLayoutLimits {
+    boxWidth?: number; boxHeight?: number; minScale?: number; minHeightPx?: number; maxHeightPx?: number;
+}
+
+/** Box size in Å and scale in px/Å for a canvas width: at most boxWidth wide, at least minScale px/Å, height in whole gold rows. */
+export function waterSlabLayout(view: { cssWidth: number }, limits?: WaterSlabLayoutLimits, slab?: { auLayers?: number; ljCutoff?: number }):
+    { width: number; height: number; scale: number; heightPx: number };
+
+export interface MountView { cssWidth: number; cssHeight: number; dpr: number; extras: Record<string, { cssWidth: number; cssHeight: number }> }
+
+/** What a scene module's `createScene` returns; the engine drives it one fixed step at a time. */
+export interface MountScene {
+    dt: number;
+    readonly timeFs: number;
+    layout: { width: number; height: number; scale: number; heightPx: number };
+    fresh: boolean;
+    warning: string | null;
+    step(): void;
+    afterStep(): void;
+    setProbe(point: { x: number; y: number } | null, steps: number): void;
+    relax(steps?: number): void;
+    readout(): Record<string, number>;
+    observables(): Record<string, number> & { t: number };
+    calls: Record<string, (...args: any[]) => void>;
+    renderer(ctx: Context2D, extras: Record<string, Context2D>, data: object): { draw(o?: { elapsedMs?: number }): void; drawProfiles(o?: { ready?: boolean }): void };
+    finite?(): boolean;
+}
+
+export interface MountOptions {
+    /** 'waterSlab', or the URL of a module exporting createScene(options, view). */
+    scene: string;
+    /** Structured-cloneable options for the scene; for the water slab, createWaterSlab options plus start (URL or exported state), layout, sampleEveryFs, profileWindowFs, rampKPerPs. */
+    options?: object;
+    /** Structured-cloneable renderer data, for the water slab { theme, sizes }. */
+    renderer?: object;
+    /** Simulated fs per real second (default 600). */
+    speed?: number;
+    /** Real ms of stepping per frame before the simulation slows down (default 20). */
+    budgetMs?: number;
+    worker?: 'auto' | false;
+    workerUrl?: string | null;
+    reducedMotion?: 'auto' | boolean;
+    maxDpr?: number;
+    /** Mouse over the canvas moves the probe; filter returning false turns it off for that event. */
+    pointer?: boolean | { filter(event: PointerEvent): boolean };
+    /** Extra canvases the renderer draws into, for the water slab { profiles }. */
+    canvases?: Record<string, HTMLCanvasElement>;
+    debug?: boolean;
+}
+
+export interface MountStats { fps?: number; physMs?: number; drawMs?: number; simSpeed: number; speed: number; readout: Record<string, number>; finite?: boolean }
+
+export interface MountHandle {
+    readonly canvas: HTMLCanvasElement;
+    set(key: 'speed' | 'budgetMs', value: number): void;
+    /** Calls a method of the scene's `calls`; the last call of each method is replayed after a rebuild. */
+    call(method: string, ...args: any[]): void;
+    /** Samples of the scene's observables every `everyFs` of simulated time. */
+    observe(everyFs: number, fn: (msg: { reset?: boolean; list: Array<Record<string, number>> }) => void): void;
+    unobserve(): void;
+    on(event: 'ready', fn: () => void): () => void;
+    on(event: 'layout', fn: (layout: { width: number; height: number; scale: number; heightPx: number }) => void): () => void;
+    on(event: 'stats', fn: (stats: MountStats) => void): () => void;
+    on(event: 'error' | 'warning', fn: (message: string) => void): () => void;
+    /** Moves the probe to (x, y) in CSS px of the canvas; null removes it. */
+    probe(x: number | null, y?: number): void;
+    pause(): void;
+    resume(): void;
+    rebuild(options?: { options?: object; renderer?: object }): void;
+    destroy(): void;
+}
+
+export function mount(canvas: HTMLCanvasElement, options: MountOptions): MountHandle;

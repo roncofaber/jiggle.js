@@ -39,6 +39,21 @@ function loop(now) {
 requestAnimationFrame(loop);
 ```
 
+## Mount a scene
+
+`mount` runs a scene on a canvas, with the frame loop, pausing, resizing and the mouse handled for you:
+
+```js
+import { mount } from './jiggle.esm.js';
+const sim = mount(document.querySelector('canvas'), { scene: 'waterSlab', options: { potential: 9.2 } });
+```
+
+- Time: `speed` is simulated fs per real second (default 600). Each display frame runs the fixed steps owed for the real time that passed, so the simulation advances at the same pace at 30, 60 or 144 Hz. Stepping is capped at `budgetMs` per frame (default 20): a device that cannot keep up runs in slow motion, and the `stats` event reports the achieved `simSpeed` in ps/s. After a stall or a hidden tab it carries on without catching up.
+- Worker: where the browser allows it (module workers and `transferControlToOffscreen`), the scene runs in a worker started from jiggle's own file, so a site still copies only `jiggle.esm.js`. Pass `workerUrl` when a bundler moves that file. A worker that fails to start, and the UMD build, run on the main thread instead.
+- Scenes: `'waterSlab'` is built in; `options` are `createWaterSlab` options plus `start` (a URL or an `exportState()` object), `layout` limits, `sampleEveryFs` and `profileWindowFs` (concentration profiles in simulated time) and `rampKPerPs` (temperature ramp). Any other value of `scene` is the URL of a module exporting `createScene(options, view)`; see `MountScene` in the type declarations.
+- Renderer: the water slab is drawn by `createWaterSlabRenderer` (also usable on its own), themed with `renderer: { theme, sizes }` over `WATER_SLAB_THEME` and `WATER_SLAB_SIZES`; `canvases: { profiles }` adds a concentration-profile strip.
+- Handle: `call('setPotential', v)`, `call('setTemperature', T)` and `call('setCursorCharge', q)` reach the scene and are replayed after a rebuild; `set('speed', fsPerS)`; `observe(everyFs, fn)` for samples of temperature and energies; `on('ready' | 'layout' | 'stats' | 'warning' | 'error', fn)`; `probe(x, y)`, `pause()`, `resume()`, `rebuild()`, `destroy()`. `pointer: { filter }` turns the mouse probe off where the filter returns false; `prefers-reduced-motion` draws one frame after 8 ps instead of animating.
+
 ## Simulation
 
 ```js

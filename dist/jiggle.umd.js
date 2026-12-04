@@ -4,6 +4,9 @@
     (global = typeof globalThis !== 'undefined' ? globalThis : global || self, factory(global.Jiggle = {}));
 })(this, (function (exports) { 'use strict';
 
+    var JIGGLE_UMD = true;
+
+    var _documentCurrentScript = typeof document !== 'undefined' ? document.currentScript : null;
     // Structure-of-Arrays particle container.
     // Numeric fields are typed arrays; string species is a plain Array.
     // Removal is O(1) swap-with-last; addition doubles capacity when full.
@@ -2780,43 +2783,6 @@
         }
     }
 
-    class ReflectiveBoundary {
-        isPeriodic = false;
-
-        applyPosition(store, i, sim) {
-            while (store.x[i] < 0)           { store.x[i] = -store.x[i];                  store.vx[i] =  Math.abs(store.vx[i]); }
-            while (store.x[i] > sim.width)   { store.x[i] = 2 * sim.width  - store.x[i]; store.vx[i] = -Math.abs(store.vx[i]); }
-            while (store.y[i] < 0)           { store.y[i] = -store.y[i];                  store.vy[i] =  Math.abs(store.vy[i]); }
-            while (store.y[i] > sim.height)  { store.y[i] = 2 * sim.height - store.y[i]; store.vy[i] = -Math.abs(store.vy[i]); }
-        }
-
-        minImage(dx, dy) { return [dx, dy]; }
-    }
-
-    class AbsorbingBoundary {
-        isPeriodic = false;
-
-        constructor({ onRemove = null } = {}) {
-            this.onRemove = onRemove;
-        }
-
-        applyPosition() {}
-
-        minImage(dx, dy) { return [dx, dy]; }
-
-        // Modifies store in-place (O(1) swap-remove per absorbed particle).
-        // Iterates backwards so swap-removal never skips an unprocessed index.
-        filterParticles(store, sim) {
-            const { width, height } = sim;
-            for (let i = store.count - 1; i >= 0; i--) {
-                if (store.x[i] < 0 || store.x[i] > width || store.y[i] < 0 || store.y[i] > height) {
-                    if (this.onRemove) this.onRemove(store, i);
-                    store.remove(i);
-                }
-            }
-        }
-    }
-
     // Windowed histograms with O(bins) updates and exact current-window means.
     class RollingProfile {
         constructor({ width, bin, window, groups, axis = 'x', classify }) {
@@ -3881,6 +3847,7 @@
             water: body, electrodes, cursor: {
                 index: cur, sigma: cursorSigma,
                 get active() { return cursorState.on; },
+                get charge() { return cursorState.q; },
                 get x() { return x[cur]; },
                 get y() { return y[cur]; },
             }, surfXL, surfXR, nAu, nIon, nWater: nW,
@@ -3907,6 +3874,738 @@
                 return e.coulomb + e.lj;
             },
             get timeFs() { return timeFs; },
+        };
+    }
+
+    const WATER_SLAB_THEME = {
+        bg: '#1E2A44', line: '#111111', water: '#EE5D50', h: '#FFFFFF', Na: '#9B5DE0', Cl: '#3DBE5A', Au: '#F2C230',
+        probe: '#FF7A45', chargePos: '#E5303C', chargeNeg: '#2F80ED', guide: '#7A808E', waterLine: '#D9483D',
+    };
+
+    const WATER_SLAB_SIZES = {
+        line: 1.5, lineGlyph: 2, oScale: 0.6, clScale: 0.8, hRadius: 0.5, waterAlpha: 0.6, cursorScale: 0.6, haloScale: 2.8,
+        profileAlpha: 0.3, pad: 8, dash: 4, guideLine: 1, profWater: 1.5, profIon: 2.5,
+    };
+
+    const HALO_FRACTION = 0.35;
+    const HALO_TAU_MS = 325; // smoothing of the largest |q|: 5% per frame at 60 Hz
+    const HALO_MIN_Q = 0.005; // e, keeps noise near 0 V from saturating
+    const HALO_MIN_ALPHA = 0.02;
+    const HALO_RES = 0.5; // halo sprites are rasterized at this fraction of the canvas resolution: a radial fade loses nothing
+    const PROFILE_YMAX = 4; // relative to the bulk
+    const PROFILE_INSET = 1.5; // Å from each electrode surface
+
+    const defaultMakeCanvas = size => {
+        if (typeof OffscreenCanvas === 'function') return new OffscreenCanvas(size, size);
+        const c = document.createElement('canvas');
+        c.width = c.height = size;
+        return c;
+    };
+
+    // Draws a createWaterSlab scene: sprites per species, gold charge halos, periodic copies across y, the cursor probe,
+    // and, on an optional second context, the concentration profiles relative to the middle of the cell.
+    function createWaterSlabRenderer(ctx, scene, { theme = {}, sizes = {}, dpr = 1, scale, profiles = null, makeCanvas = defaultMakeCanvas } = {}) {
+        const COL = { ...WATER_SLAB_THEME, ...theme };
+        const N = { ...WATER_SLAB_SIZES, ...sizes };
+        const H = scene.sim.height, W = scene.sim.width;
+        let sprites = null, haloMax = 0;
+
+        const ions = sp => Int32Array.from({ length: scene.nIon }, (_, k) => scene.nAu + k).filter(i => scene.store.species[i] === sp);
+        const slots = { Au: Int32Array.from({ length: scene.nAu }, (_, k) => k), Na: ions('Na'), Cl: ions('Cl'), O: scene.water.o, H: scene.water.h };
+
+        function makeSprite(fill, rPx, { glyph = null, alpha = 1 } = {}) {
+            const size = Math.ceil((2 * rPx + 4) * dpr);
+            const c = makeCanvas(size);
+            const g = c.getContext('2d');
+            g.scale(dpr, dpr);
+            const mid = size / dpr / 2;
+            g.beginPath(); g.arc(mid, mid, rPx, 0, Math.PI * 2);
+            g.globalAlpha = alpha; g.fillStyle = fill; g.fill();
+            g.globalAlpha = 1;
+            g.lineWidth = N.line; g.strokeStyle = COL.line; g.stroke();
+            if (glyph) {
+                const a = rPx * 0.45;
+                g.lineWidth = N.lineGlyph; g.lineCap = 'round';
+                g.beginPath(); g.moveTo(mid - a, mid); g.lineTo(mid + a, mid);
+                if (glyph === '+') { g.moveTo(mid, mid - a); g.lineTo(mid, mid + a); }
+                g.stroke();
+            }
+            return { c, half: size / dpr / 2 };
+        }
+
+        function makeHalo(fill, rPx) {
+            const size = Math.max(1, Math.ceil(2 * rPx * dpr * HALO_RES));
+            const c = makeCanvas(size);
+            const g = c.getContext('2d');
+            const mid = size / 2;
+            g.fillStyle = fill;
+            g.fillRect(0, 0, size, size);
+            const fade = g.createRadialGradient(mid, mid, 0, mid, mid, mid);
+            fade.addColorStop(0, 'black');
+            fade.addColorStop(1, 'transparent');
+            g.globalCompositeOperation = 'destination-in';
+            g.fillStyle = fade;
+            g.fillRect(0, 0, size, size);
+            return { c, half: rPx, px: 2 * rPx * dpr };
+        }
+
+        function makeSprites() {
+            const r = sp => ELECTRODE_FF[sp].sigma / 2 * scale;
+            const probeR = scene.cursor.sigma / 2 * scale * N.cursorScale;
+            sprites = {
+                Na: makeSprite(COL.Na, r('Na'), { glyph: '+' }),
+                Cl: makeSprite(COL.Cl, r('Cl') * N.clScale, { glyph: '-' }),
+                O: makeSprite(COL.water, TIP3P.O.sigma / 2 * scale * N.oScale, { alpha: N.waterAlpha }),
+                H: makeSprite(COL.h, N.hRadius * scale),
+                Au: makeSprite(COL.Au, r('Au') - 0.5),
+                probe: { '+': makeSprite(COL.probe, probeR, { glyph: '+' }), '-': makeSprite(COL.probe, probeR, { glyph: '-' }), 0: makeSprite(COL.probe, probeR) },
+                haloP: makeHalo(COL.chargePos, r('Au') * N.haloScale),
+                haloM: makeHalo(COL.chargeNeg, r('Au') * N.haloScale),
+            };
+        }
+
+        const blit = (s, xA, yA) => ctx.drawImage(s.c, (xA * scale - s.half) * dpr, (yA * scale - s.half) * dpr);
+        const blitHalo = (s, xA, yA) => ctx.drawImage(s.c, (xA * scale - s.half) * dpr, (yA * scale - s.half) * dpr, s.px, s.px);
+
+        function drawSpecies(sp) {
+            const s = scene.store, spr = sprites[sp], idx = slots[sp], rr = spr.half / scale;
+            for (let k = 0; k < idx.length; k++) {
+                const i = idx[k];
+                blit(spr, s.x[i], s.y[i]);
+                if (s.y[i] < rr) blit(spr, s.x[i], s.y[i] + H);
+                if (s.y[i] > H - rr) blit(spr, s.x[i], s.y[i] - H);
+            }
+        }
+
+        function drawHalos(elapsedMs) {
+            const s = scene.store, q = s.charge;
+            let frameMax = 0;
+            for (let i = 0; i < scene.nAu; i++) frameMax = Math.max(frameMax, Math.abs(q[i]));
+            haloMax = haloMax ? haloMax + (1 - Math.exp(-elapsedMs / HALO_TAU_MS)) * (frameMax - haloMax) : frameMax;
+            const full = Math.max(HALO_MIN_Q, HALO_FRACTION * haloMax);
+            for (let i = 0; i < scene.nAu; i++) {
+                const alpha = Math.min(1, Math.abs(q[i]) / full);
+                if (alpha < HALO_MIN_ALPHA) continue;
+                const spr = q[i] > 0 ? sprites.haloP : sprites.haloM, rr = spr.half / scale;
+                ctx.globalAlpha = alpha;
+                blitHalo(spr, s.x[i], s.y[i]);
+                if (s.y[i] < rr) blitHalo(spr, s.x[i], s.y[i] + H);
+                if (s.y[i] > H - rr) blitHalo(spr, s.x[i], s.y[i] - H);
+            }
+            ctx.globalAlpha = 1;
+        }
+
+        function draw({ elapsedMs = 1000 / 60 } = {}) {
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            ctx.fillStyle = COL.bg;
+            ctx.fillRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+            drawSpecies('O'); drawSpecies('H'); drawSpecies('Na'); drawSpecies('Cl');
+            drawHalos(elapsedMs);
+            drawSpecies('Au');
+            if (scene.cursor.active) {
+                const q = scene.cursor.charge;
+                blit(sprites.probe[q > 0 ? '+' : q < 0 ? '-' : 0], scene.cursor.x, scene.cursor.y);
+            }
+        }
+
+        function bulkMean(arr, bin) {
+            const lo = Math.floor(W * 0.35 / bin), hi = Math.floor(W * 0.65 / bin);
+            let a = 0;
+            for (let b = lo; b < hi; b++) a += arr[b];
+            return a / (hi - lo) || 1;
+        }
+
+        function drawProfiles({ ready = true } = {}) {
+            if (!profiles) return;
+            const h = profiles.canvas.height, xPx = xA => xA * scale * dpr;
+            profiles.setTransform(1, 0, 0, 1, 0, 0);
+            profiles.clearRect(0, 0, profiles.canvas.width, h);
+            if (!ready) return;
+            profiles.globalAlpha = N.profileAlpha;
+            const pad = N.pad * dpr, base = h - pad, span = h - 2 * pad;
+            const yOf = v => base - Math.min(v, PROFILE_YMAX) / PROFILE_YMAX * span;
+            const xl = scene.surfXL + PROFILE_INSET, xr = scene.surfXR - PROFILE_INSET;
+            profiles.setLineDash([N.dash * dpr, N.dash * dpr]); profiles.strokeStyle = COL.guide; profiles.lineWidth = N.guideLine * dpr;
+            profiles.beginPath(); profiles.moveTo(xPx(xl), yOf(1)); profiles.lineTo(xPx(xr), yOf(1)); profiles.stroke();
+            profiles.setLineDash([]);
+            const series = [
+                [scene.profiles.water, 'W', COL.waterLine, N.profWater],
+                [scene.profiles.ions, 'Na', COL.Na, N.profIon],
+                [scene.profiles.ions, 'Cl', COL.Cl, N.profIon],
+            ];
+            for (const [prof, group, col, lw] of series) {
+                const raw = prof.mean(group), bin = prof.bin, bulk = bulkMean(raw, bin);
+                const lo = Math.ceil(xl / bin), hi = Math.floor(xr / bin) - 1;
+                profiles.strokeStyle = col; profiles.lineWidth = lw * dpr; profiles.lineJoin = 'round';
+                profiles.beginPath();
+                for (let b = lo; b <= hi; b++) {
+                    const px = xPx((b + 0.5) * bin), py = yOf(raw[b] / bulk);
+                    b === lo ? profiles.moveTo(px, py) : profiles.lineTo(px, py);
+                }
+                profiles.stroke();
+            }
+            profiles.globalAlpha = 1;
+        }
+
+        makeSprites();
+
+        return {
+            draw,
+            drawProfiles,
+            resize(next) {
+                ({ dpr = dpr, scale = scale } = next);
+                makeSprites();
+            },
+        };
+    }
+
+    class ReflectiveBoundary {
+        isPeriodic = false;
+
+        applyPosition(store, i, sim) {
+            while (store.x[i] < 0)           { store.x[i] = -store.x[i];                  store.vx[i] =  Math.abs(store.vx[i]); }
+            while (store.x[i] > sim.width)   { store.x[i] = 2 * sim.width  - store.x[i]; store.vx[i] = -Math.abs(store.vx[i]); }
+            while (store.y[i] < 0)           { store.y[i] = -store.y[i];                  store.vy[i] =  Math.abs(store.vy[i]); }
+            while (store.y[i] > sim.height)  { store.y[i] = 2 * sim.height - store.y[i]; store.vy[i] = -Math.abs(store.vy[i]); }
+        }
+
+        minImage(dx, dy) { return [dx, dy]; }
+    }
+
+    class AbsorbingBoundary {
+        isPeriodic = false;
+
+        constructor({ onRemove = null } = {}) {
+            this.onRemove = onRemove;
+        }
+
+        applyPosition() {}
+
+        minImage(dx, dy) { return [dx, dy]; }
+
+        // Modifies store in-place (O(1) swap-remove per absorbed particle).
+        // Iterates backwards so swap-removal never skips an unprocessed index.
+        filterParticles(store, sim) {
+            const { width, height } = sim;
+            for (let i = store.count - 1; i >= 0; i--) {
+                if (store.x[i] < 0 || store.x[i] > width || store.y[i] < 0 || store.y[i] > height) {
+                    if (this.onRemove) this.onRemove(store, i);
+                    store.remove(i);
+                }
+            }
+        }
+    }
+
+    const STALL_S = 0.25; // a frame after a longer gap runs at most this much real time of steps
+    const STATS_MS = 250;
+    const PROFILES_MS = 100; // extra canvases (profile strips) are redrawn at most this often
+    const STATIC_FS = 8000; // reduced motion: simulated time run before the single frame
+    const STATIC_SLICE_MS = 12;
+    const STATIC_STEPS = 12; // steps between budget checks in a static slice
+    const RELAX_SLICE = 10;
+    const RELAX_STEPS$1 = 500;
+
+    const defaultFrame = () => (typeof requestAnimationFrame === 'function'
+        ? [cb => requestAnimationFrame(cb), id => cancelAnimationFrame(id)]
+        : [cb => setTimeout(() => cb(performance.now()), 16), id => clearTimeout(id)]);
+
+    // Runs one scene on a canvas: fixed MD steps owed by the wall clock, capped by a compute budget, drawn once per frame.
+    // The same engine runs in a worker (messages from mount through the host) and on the main thread (direct calls).
+    function createEngine({
+        canvas, extras = {}, post, loadScene, now = () => performance.now(),
+        requestFrame, cancelFrame, reduced = false, debug = false, setTimer = (fn, ms) => setTimeout(fn, ms),
+    }) {
+        if (!requestFrame) [requestFrame, cancelFrame] = defaultFrame();
+        const ctx = canvas.getContext('2d', { alpha: false });
+        const extraCtx = Object.fromEntries(Object.entries(extras).map(([k, c]) => [k, c.getContext('2d')]));
+        const clock = new SimulationClock({ stepsPerSecond: 300, maxFrameSeconds: STALL_S });
+        let scene = null, renderer = null, buildId = 0, loopId = 0, active = true, failed = false;
+        let speed = 600, budgetMs = 20, probe = null, dirty = true, profilesReady = true;
+        let everyFs = 0, nextObs = Infinity;
+        let lastFrame = 0, lastProfiles = -Infinity;
+        const stats = { t0: 0, frames: 0, fs0: 0, physMs: 0, drawMs: 0 };
+
+        function setSpeed(fsPerS) {
+            speed = fsPerS;
+            if (!scene) return;
+            clock.stepsPerSecond = speed / scene.dt;
+            clock.maxStepsPerFrame = Math.ceil(clock.stepsPerSecond * STALL_S) + 1;
+        }
+
+        const fail = err => {
+            failed = true;
+            stop();
+            post({ type: 'error', message: String(err && err.stack || err) });
+        };
+
+        function observe() {
+            if (scene.timeFs < nextObs - 1e-9) return null;
+            nextObs += everyFs;
+            return scene.observables();
+        }
+
+        function stepOnce(samples) {
+            scene.step();
+            scene.afterStep();
+            if (everyFs) { const s = observe(); if (s) samples.push(s); }
+        }
+
+        function frame(t) {
+            loopId = 0;
+            try {
+                const elapsedMs = lastFrame ? t - lastFrame : 0;
+                lastFrame = t;
+                const owed = clock.tick(t);
+                const t0 = now(), samples = [];
+                if (probe) scene.setProbe(probe, Math.max(1, owed)); else scene.setProbe(null);
+                let ran = 0;
+                for (; ran < owed; ran++) {
+                    if (ran > 0) { const used = now() - t0; if (used + used / ran > budgetMs) break; }
+                    stepOnce(samples);
+                }
+                const t1 = now();
+                if (ran || dirty) { renderer.draw({ elapsedMs }); dirty = false; }
+                if (extraCtx && t - lastProfiles >= PROFILES_MS) { renderer.drawProfiles({ ready: true }); lastProfiles = t; }
+                const t2 = now();
+                if (samples.length) post({ type: 'samples', list: samples });
+                stats.frames++;
+                stats.physMs += t1 - t0;
+                stats.drawMs += t2 - t1;
+                if (t - stats.t0 >= STATS_MS) postStats(t);
+            } catch (err) {
+                fail(err);
+                return;
+            }
+            if (active && !failed) loopId = requestFrame(frame);
+        }
+
+        function postStats(t) {
+            const span = t - stats.t0, n = Math.max(1, stats.frames);
+            post({
+                type: 'stats', fps: stats.frames * 1000 / span, physMs: stats.physMs / n, drawMs: stats.drawMs / n,
+                simSpeed: (scene.timeFs - stats.fs0) / span, speed: speed / 1000, readout: scene.readout(),
+                ...(debug ? { finite: scene.finite?.() } : {}),
+            });
+            Object.assign(stats, { t0: t, frames: 0, fs0: scene.timeFs, physMs: 0, drawMs: 0 });
+        }
+
+        function stop() {
+            if (loopId) cancelFrame(loopId);
+            loopId = 0;
+        }
+
+        function start() {
+            if (reduced || failed || loopId || !scene || !active) return;
+            clock.reset();
+            lastFrame = 0;
+            Object.assign(stats, { t0: now(), frames: 0, fs0: scene.timeFs, physMs: 0, drawMs: 0 });
+            dirty = true;
+            loopId = requestFrame(frame);
+        }
+
+        // Long work for reduced motion runs in short slices on timers, so the page stays responsive meanwhile.
+        async function slices(id, work) {
+            for (let more = true; more;) {
+                await new Promise(r => setTimer(r, 0));
+                if (id !== buildId) return false;
+                const t0 = now();
+                while (more && now() - t0 < STATIC_SLICE_MS) more = work();
+            }
+            return true;
+        }
+
+        async function renderStatic(id) {
+            profilesReady = false;
+            renderer.drawProfiles({ ready: false });
+            renderer.draw({ elapsedMs: 0 });
+            let left = Math.round(STATIC_FS / scene.dt);
+            const samples = [];
+            const ok = await slices(id, () => {
+                for (let k = 0; k < STATIC_STEPS && left > 0; k++, left--) stepOnce(samples);
+                return left > 0;
+            });
+            if (!ok) return;
+            if (samples.length) post({ type: 'samples', list: samples });
+            profilesReady = true;
+            renderer.draw({ elapsedMs: 0 });
+            renderer.drawProfiles({ ready: profilesReady });
+            post({ type: 'stats', readout: scene.readout(), speed: 0, simSpeed: 0 });
+        }
+
+        function size(view, box) {
+            canvas.width = Math.round(view.cssWidth * view.dpr);
+            canvas.height = Math.round(box.heightPx * view.dpr);
+            for (const [k, c] of Object.entries(extras)) {
+                const v = view.extras?.[k] ?? { cssWidth: view.cssWidth, cssHeight: 0 };
+                c.width = Math.round(v.cssWidth * view.dpr);
+                c.height = Math.round(v.cssHeight * view.dpr);
+            }
+        }
+
+        async function build(msg) {
+            stop();
+            const id = ++buildId;
+            failed = false;
+            try {
+                const module = await loadScene(msg.scene);
+                const next = await module.createScene(msg.options ?? {}, msg.view);
+                if (id !== buildId) return;
+                scene = next;
+                if (scene.warning) post({ type: 'warning', message: scene.warning });
+                for (const [method, args] of Object.entries(msg.replay?.calls ?? {})) scene.calls[method]?.(...args);
+                budgetMs = msg.replay?.set?.budgetMs ?? msg.budgetMs ?? budgetMs;
+                setSpeed(msg.replay?.set?.speed ?? msg.speed ?? speed);
+                size(msg.view, scene.layout);
+                renderer = scene.renderer(ctx, extraCtx, msg.renderer ?? {});
+                post({ type: 'layout', ...scene.layout });
+                if (scene.fresh) {
+                    if (reduced) {
+                        let relaxed = 0;
+                        if (!await slices(id, () => { scene.relax(RELAX_SLICE); relaxed += RELAX_SLICE; return relaxed < RELAX_STEPS$1; })) return;
+                    } else scene.relax(RELAX_STEPS$1);
+                }
+                if (everyFs) restartObserve();
+                post({ type: 'ready' });
+                if (reduced) renderStatic(id);
+                else { renderer.draw({ elapsedMs: 0 }); renderer.drawProfiles({ ready: true }); start(); }
+            } catch (err) {
+                if (id === buildId) fail(err);
+            }
+        }
+
+        function restartObserve() {
+            nextObs = everyFs ? (Math.floor(scene.timeFs / everyFs + 1e-9) + 1) * everyFs : Infinity;
+            post({ type: 'samples', reset: true, list: [] });
+        }
+
+        function handle(msg) {
+            switch (msg.type) {
+            case 'build':
+                build(msg);
+                break;
+            case 'set':
+                if (msg.key === 'speed') setSpeed(msg.value);
+                else if (msg.key === 'budgetMs') budgetMs = msg.value;
+                break;
+            case 'call':
+                if (!scene) break;
+                try { scene.calls[msg.method](...(msg.args ?? [])); } catch (err) { post({ type: 'error', message: String(err && err.message || err) }); }
+                if (reduced) { stop(); renderStatic(++buildId); }
+                break;
+            case 'probe':
+                probe = msg.x == null || !scene ? null : { x: msg.x / scene.layout.scale, y: msg.y / scene.layout.scale };
+                dirty = true;
+                break;
+            case 'observe':
+                everyFs = msg.everyFs || 0;
+                if (scene) restartObserve();
+                break;
+            case 'run':
+                active = msg.active;
+                active ? start() : stop();
+                break;
+            case 'stop':
+                buildId++;
+                active = false;
+                stop();
+                break;
+            }
+        }
+
+        return { handle };
+    }
+
+    const LAYOUT = { boxWidth: 205, boxHeight: 74, minScale: 4, minHeightPx: 440, maxHeightPx: 640 };
+    const RELAX_STEPS = 500;
+
+    const rowCache = new Map();
+    function goldRow(auLayers, ljCutoff) {
+        const key = `${auLayers}/${ljCutoff}`;
+        if (!rowCache.has(key)) rowCache.set(key, relaxGoldSlab({ auLayers: 2 * auLayers, ljCutoff }).spacing);
+        return rowCache.get(key);
+    }
+
+    // The box is at most boxWidth wide and drawn at no less than minScale px/Å; its height is a whole number of relaxed
+    // gold rows, so the gold starts unstrained. Width and height are computed in Å directly: cssWidth / (cssWidth / boxWidth)
+    // can round to just above boxWidth, larger than a stored start.
+    function layout({ cssWidth }, limits = {}, { auLayers = 3, ljCutoff = 6 } = {}) {
+        const { boxWidth, boxHeight, minScale, minHeightPx, maxHeightPx } = { ...LAYOUT, ...limits };
+        const scale = Math.max(minScale, cssWidth / boxWidth);
+        const width = cssWidth >= boxWidth * minScale ? boxWidth : cssWidth / minScale;
+        const target = Math.min(maxHeightPx, Math.max(minHeightPx, boxHeight * scale));
+        const row = goldRow(auLayers, ljCutoff);
+        const height = Math.round(target / scale / row) * row;
+        return { width, height, scale, heightPx: height * scale };
+    }
+
+    async function loadStart(start) {
+        if (typeof start !== 'string') return start;
+        try {
+            const r = await fetch(start);
+            return r.ok ? await r.json() : null;
+        } catch {
+            return null;
+        }
+    }
+
+    async function createScene(options = {}, view) {
+        const { start, layout: limits, sampleEveryFs = 10, profileWindowFs = 10000, rampKPerPs = 50, ...slabOptions } = options;
+        const box = layout(view, limits, slabOptions);
+        const opts = { ...slabOptions, width: box.width, height: box.height, window: Math.round(profileWindowFs / sampleEveryFs) };
+        const state = await loadStart(start ?? null);
+        let slab = null, warning = null;
+        if (state) {
+            try { slab = createWaterSlab({ ...opts, start: state }); } catch (err) { warning = 'Stored start unusable: ' + err.message; }
+        }
+        const fresh = !slab;
+        if (!slab) slab = createWaterSlab(opts);
+
+        const dt = slab.sim.dt;
+        let goal = slabOptions.temperature ?? 300, target = goal, nextSample = slab.timeFs + sampleEveryFs;
+        const rampPerStep = rampKPerPs * dt / 1000;
+        const temperature = () => slab.temperatures().waterTrans;
+
+        return {
+            slab, dt, layout: box, fresh, warning,
+            get timeFs() { return slab.timeFs; },
+            step() { slab.step(); },
+            afterStep() {
+                if (slab.timeFs >= nextSample - 1e-9) {
+                    slab.sample();
+                    nextSample += sampleEveryFs;
+                }
+                if (target !== goal) {
+                    target = Math.abs(goal - target) <= rampPerStep ? goal : target + Math.sign(goal - target) * rampPerStep;
+                    slab.setTemperature(target);
+                }
+            },
+            setProbe(point, steps) {
+                if (point) slab.setProbe(point, steps);
+                else if (slab.cursor.active) slab.setProbe(null);
+            },
+            relax(steps = RELAX_STEPS) { slab.relax(steps); },
+            finite() {
+                const s = slab.store;
+                for (let i = 0; i < s.count; i++) {
+                    if (!Number.isFinite(s.x[i]) || !Number.isFinite(s.y[i]) || !Number.isFinite(s.vx[i]) || !Number.isFinite(s.vy[i])) return false;
+                }
+                return true;
+            },
+            readout: () => ({ temperature: temperature(), timeFs: slab.timeFs }),
+            observables() {
+                const n = slab.nAu + slab.nWater + slab.nIon;
+                const ke = slab.kinetic().total / n, pe = slab.potentialEnergy() / n;
+                return { t: slab.timeFs, T: temperature(), target, ke, pe, total: ke + pe };
+            },
+            calls: {
+                setPotential: v => slab.setPotential(v),
+                setTemperature: T => { goal = T; },
+                setCursorCharge: q => slab.setCursorCharge(q),
+            },
+            renderer: (ctx, extras = {}, data = {}) => createWaterSlabRenderer(ctx, slab, { ...data, dpr: view.dpr, scale: box.scale, profiles: extras.profiles ?? null }),
+        };
+    }
+
+    var waterSlab = /*#__PURE__*/Object.freeze({
+        __proto__: null,
+        LAYOUT: LAYOUT,
+        createScene: createScene,
+        layout: layout
+    });
+
+    const BUILT_IN = { waterSlab };
+
+    // A built-in scene by name, or a scene module loaded from a URL.
+    const loadScene = async scene => BUILT_IN[scene] ?? import(/* @vite-ignore */ /* webpackIgnore: true */ scene);
+    const isBuiltInScene = scene => Object.hasOwn(BUILT_IN, scene);
+
+    const HOST_MARK = 'jiggle-host';
+
+    // True only in a dedicated worker that mount started with the marker in its URL, so importing jiggle anywhere else,
+    // including a user's own worker, installs nothing.
+    function isHostScope(scope) {
+        return !!scope && typeof scope.importScripts === 'function' && typeof scope.postMessage === 'function'
+            && !('document' in scope) && scope.location?.hash === '#' + HOST_MARK;
+    }
+
+    function installHost(scope) {
+        let engine = null, queue = Promise.resolve();
+        const post = msg => scope.postMessage(msg);
+        scope.onmessage = e => {
+            const msg = e.data;
+            queue = queue.then(() => {
+                try {
+                    if (msg.type === 'init') engine = createEngine({ canvas: msg.canvas, extras: msg.extras, post, loadScene, reduced: msg.reduced, debug: msg.debug });
+                    else engine?.handle(msg);
+                } catch (err) {
+                    post({ type: 'error', message: String(err && err.stack || err) });
+                }
+            });
+        };
+        scope.onunhandledrejection = e => post({ type: 'error', message: String(e.reason && e.reason.stack || e.reason) });
+    }
+
+    if (isHostScope(globalThis)) installHost(globalThis);
+
+    const RESIZE_DEBOUNCE_MS = 200;
+
+    // A module worker option getter fires only in browsers that know the option; the invalid URL makes the constructor throw
+    // before any request.
+    function supportsModuleWorker() {
+        if (typeof Worker !== 'function') return false;
+        let read = false;
+        try { new Worker('http://', { get type() { read = true; return 'module'; } }); } catch { /* invalid URL on purpose */ }
+        return read;
+    }
+
+    const canTransfer = c => typeof c.transferControlToOffscreen === 'function';
+
+    // The UMD build defines JIGGLE_UMD in its intro; there import.meta.url points at a classic script, so no worker.
+    const selfUrl = () => (typeof JIGGLE_UMD === 'undefined' ? (typeof document === 'undefined' && typeof location === 'undefined' ? require('u' + 'rl').pathToFileURL(__filename).href : typeof document === 'undefined' ? location.href : (_documentCurrentScript && _documentCurrentScript.tagName.toUpperCase() === 'SCRIPT' && _documentCurrentScript.src || new URL('jiggle.umd.js', document.baseURI).href)) : null);
+
+    function mount(canvas, {
+        scene, options = {}, renderer = {}, speed = 600, budgetMs = 20, worker = 'auto', workerUrl = null,
+        reducedMotion = 'auto', maxDpr = 2, pointer = true, canvases = {}, debug = false,
+    } = {}) {
+        const reduced = reducedMotion === 'auto' ? !!globalThis.window?.matchMedia?.('(prefers-reduced-motion: reduce)').matches : !!reducedMotion;
+        const listeners = {};
+        const emit = (event, value) => { for (const fn of listeners[event] ?? []) fn(value); };
+        const lastCalls = {}, lastSet = { speed, budgetMs };
+        let extras = { ...canvases };
+        let send = () => {}, host = null, ready = false, destroyed = false, paused = false, inView = true;
+        let observer = null, lastWidth = -1, resizeTimer = 0, probeFrame = 0, probeNext = null;
+
+        const base = () => globalThis.document?.baseURI;
+        const resolve = url => (typeof url === 'string' && base() ? new URL(url, base()).href : url);
+        const sceneRef = isBuiltInScene(scene) ? scene : resolve(String(scene));
+        let opts = { ...options, ...(typeof options.start === 'string' ? { start: resolve(options.start) } : {}) };
+        let rendererData = renderer;
+
+        const view = () => ({
+            cssWidth: canvas.clientWidth,
+            cssHeight: canvas.clientHeight,
+            dpr: Math.min(globalThis.window?.devicePixelRatio || 1, maxDpr),
+            extras: Object.fromEntries(Object.entries(extras).map(([k, c]) => [k, { cssWidth: c.clientWidth, cssHeight: c.clientHeight }])),
+        });
+
+        function onMessage(msg) {
+            switch (msg.type) {
+            case 'ready': ready = true; emit('ready'); break;
+            case 'layout': canvas.style.height = msg.heightPx + 'px'; emit('layout', msg); break;
+            case 'stats': emit('stats', msg); break;
+            case 'samples': observer?.(msg); break;
+            case 'warning': emit('warning', msg.message); break;
+            case 'error': emit('error', msg.message); break;
+            }
+        }
+
+        function startOnMain() {
+            const engine = createEngine({ canvas, extras, post: onMessage, loadScene, reduced, debug });
+            send = msg => engine.handle(msg);
+        }
+
+        function startWorker(url) {
+            const all = { main: canvas, ...extras };
+            const offscreen = Object.fromEntries(Object.entries(all).map(([k, c]) => [k, c.transferControlToOffscreen()]));
+            const w = new Worker(url, { type: 'module' });
+            const failOver = reason => {
+                if (ready || host !== w) return;
+                console.error('jiggle worker failed to start, running on the main thread:', reason);
+                w.terminate();
+                host = null;
+                const fresh = c => { const n = c.cloneNode(); c.replaceWith(n); return n; };
+                io.unobserve(canvas);
+                ro.unobserve(canvas);
+                canvas = fresh(canvas);
+                io.observe(canvas);
+                ro.observe(canvas);
+                extras = Object.fromEntries(Object.entries(extras).map(([k, c]) => [k, fresh(c)]));
+                attachPointer();
+                startOnMain();
+                if (!destroyed) build();
+            };
+            w.onmessage = e => (e.data.type === 'error' && !ready ? failOver(e.data.message) : onMessage(e.data));
+            w.onerror = e => { e.preventDefault?.(); ready ? emit('error', e.message || String(e)) : failOver(e.message || e); };
+            w.onmessageerror = () => (ready ? emit('error', 'unreadable message from the worker') : failOver('unreadable message'));
+            host = w;
+            const { main, ...rest } = offscreen;
+            w.postMessage({ type: 'init', canvas: main, extras: rest, reduced, debug }, Object.values(offscreen));
+            send = msg => host?.postMessage(msg);
+        }
+
+        function build() {
+            lastWidth = canvas.clientWidth;
+            send({ type: 'build', scene: sceneRef, options: opts, renderer: rendererData, view: view(), speed, budgetMs, replay: { calls: { ...lastCalls }, set: { ...lastSet } } });
+            sendRun();
+        }
+
+        const sendRun = () => send({ type: 'run', active: inView && !paused && !globalThis.document?.hidden });
+
+        function queueProbe(next) {
+            probeNext = next;
+            if (probeFrame) return;
+            probeFrame = requestAnimationFrame(() => { probeFrame = 0; send({ type: 'probe', ...probeNext }); });
+        }
+
+        const filter = typeof pointer === 'object' && pointer.filter ? pointer.filter : () => true;
+        const onMove = e => {
+            if (e.pointerType !== 'mouse') return;
+            if (!filter(e)) { queueProbe({ x: null }); return; }
+            const r = canvas.getBoundingClientRect();
+            queueProbe({ x: e.clientX - r.left, y: e.clientY - r.top });
+        };
+        const onLeave = () => queueProbe({ x: null });
+        function attachPointer() {
+            if (!pointer) return;
+            canvas.addEventListener('pointermove', onMove);
+            canvas.addEventListener('pointerleave', onLeave);
+        }
+
+        const url = workerUrl ?? (selfUrl() ? Object.assign(new URL(selfUrl()), { hash: HOST_MARK }).href : null);
+        const useWorker = worker !== false && url && supportsModuleWorker() && [canvas, ...Object.values(extras)].every(canTransfer);
+        if (useWorker) startWorker(url); else startOnMain();
+        attachPointer();
+
+        const io = new IntersectionObserver(entries => { inView = entries[entries.length - 1].isIntersecting; sendRun(); });
+        const ro = new ResizeObserver(() => {
+            if (canvas.clientWidth === lastWidth) return;
+            clearTimeout(resizeTimer);
+            resizeTimer = setTimeout(build, RESIZE_DEBOUNCE_MS);
+        });
+        const onVisibility = () => sendRun();
+        globalThis.document?.addEventListener('visibilitychange', onVisibility);
+
+        build();
+        io.observe(canvas);
+        ro.observe(canvas);
+
+        return {
+            get canvas() { return canvas; },
+            set(key, value) { lastSet[key] = value; send({ type: 'set', key, value }); },
+            call(method, ...args) { lastCalls[method] = args; send({ type: 'call', method, args }); },
+            observe(everyFs, fn) { observer = fn; send({ type: 'observe', everyFs }); },
+            unobserve() { observer = null; send({ type: 'observe', everyFs: 0 }); },
+            on(event, fn) { (listeners[event] ??= []).push(fn); return () => { listeners[event] = listeners[event].filter(f => f !== fn); }; },
+            probe(x, y) { queueProbe(x == null ? { x: null } : { x, y }); },
+            pause() { paused = true; sendRun(); },
+            resume() { paused = false; sendRun(); },
+            rebuild({ options: o, renderer: r } = {}) {
+                if (o) opts = { ...opts, ...o, ...(typeof o.start === 'string' ? { start: resolve(o.start) } : {}) };
+                if (r) rendererData = r;
+                build();
+            },
+            destroy() {
+                destroyed = true;
+                send({ type: 'stop' });
+                host?.terminate();
+                clearTimeout(resizeTimer);
+                if (probeFrame) cancelAnimationFrame(probeFrame);
+                io.disconnect();
+                ro.disconnect();
+                globalThis.document?.removeEventListener('visibilitychange', onVisibility);
+                canvas.removeEventListener('pointermove', onMove);
+                canvas.removeEventListener('pointerleave', onLeave);
+            },
         };
     }
 
@@ -3947,8 +4646,13 @@
     exports.TIP3P = TIP3P;
     exports.ThermalForce = ThermalForce;
     exports.VortexForce = VortexForce;
+    exports.WATER_SLAB_SIZES = WATER_SLAB_SIZES;
+    exports.WATER_SLAB_THEME = WATER_SLAB_THEME;
     exports.createElectrodeSlab = createElectrodeSlab;
     exports.createWaterSlab = createWaterSlab;
+    exports.createWaterSlabRenderer = createWaterSlabRenderer;
+    exports.mount = mount;
     exports.relaxGoldSlab = relaxGoldSlab;
+    exports.waterSlabLayout = layout;
 
 }));
