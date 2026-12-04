@@ -276,7 +276,7 @@ transform internally, so all callbacks keep working in CSS pixels.
 
 ## RollingProfile
 
-`RollingProfile` accumulates per-group position histograms and returns exact means over the most recent samples. `sample(store)` bins the current particles, `push(hists)` adds precomputed histograms, and `mean(group)` returns a `Float64Array`. `setWindow(window)` changes the window length and resets the buffer.
+`RollingProfile` accumulates per-group position histograms and returns exact means over the most recent samples. `sample(store, indices)` bins the current particles (only the given store slots, if `indices` is passed), `push(hists)` adds precomputed histograms, and `mean(group)` returns a `Float64Array`. `setWindow(window)` changes the window length and resets the buffer.
 
 ```js
 const ions = new RollingProfile({
@@ -352,7 +352,7 @@ The scene exposes `sim`, `store`, `coulomb`, `cpm` (the `ConstantPotential` forc
 
 `createWaterSlab` builds the same two gold electrodes with explicit rigid two-dimensional water (TIP3P geometry, O-H 0.9572 Å and H-O-H 104.52°, charges and O Lennard-Jones from TIP3P-Ewald, Price and Brooks 2004, Lennard-Jones on O only) and NaCl (Joung-Cheatham from `ELECTRODE_FF`). Water and ion charges are scaled by `waterScale = ionScale = 0.6`, which keeps two-dimensional water liquid and uniform at `waterDensity = 0.08` Å^-2. Waters are rigid bodies (centre of mass and one angle) with Langevin translation and rotation; after every step the O and H sites in `store` are current (H positions are wrapped in y like every site, so take H minus O with the minimum image).
 
-Coulomb is the damped shifted force of Fennell and Gezelter (`DSFKernel`, `alpha = 2 / coulombCutoff`, 332.0637 kcal Å/(mol e²), intramolecular pairs excluded); Lennard-Jones is shifted in force/r so it is the exact derivative of its energy. `PackedPairForce` evaluates both from cell-sorted Verlet lists (skin 2 Å, rebuilt when a site has moved half the skin), with the Coulomb pairs beyond `nearRadius + skin` evaluated every `farEvery`-th step and the thermostat applied every `thermostatEvery`-th step. The scene needs `height >= 3 * (max(coulombCutoff, ljCutoff) + skin)`.
+Coulomb is the damped shifted force of Fennell and Gezelter (`DSFKernel`, `alpha = 2 / coulombCutoff`, 332.0637 kcal Å/(mol e²), intramolecular pairs excluded); Lennard-Jones is shifted in force/r so it is the exact derivative of its energy. `PackedPairForce` evaluates both from cell-sorted Verlet lists (skin 2.5 Å, rebuilt when a site has moved half the skin), with the Coulomb pairs beyond `nearRadius + skin` evaluated every `farEvery`-th step and the thermostat applied every `thermostatEvery`-th step. With `farScheme: 'respa'` (the default) those far forces act as an impulse r-RESPA kick, `farEvery` times their weight on the steps that evaluate them, which keeps the integrator time-reversible; `'hold'` reuses the last far force on the steps in between, which heats a system without a thermostat by about 0.1% of its kinetic energy per ps. The scene needs `height >= 3 * (max(coulombCutoff, ljCutoff) + skin)`.
 
 Constant potential uses `ConstantPotential` with the DSF kernel: the matrix is `A_ij = DSFKernel.energy(r_ij)` over the charged gold sites, including gold-gold pairs, and the right-hand side includes every charged non-electrode site (water O and H, ions) and the probe, so the forces at the solved charges are exact derivatives of the constant-potential energy. The diagonal is the kernel at `selfRadius = 1` Å (about 210 kcal/(mol e²)); it is a capacitance parameter, not the DSF self energy, which is negative and would make `A` indefinite. Charges are re-solved every `cpmEvery` steps and, on that step, the far Coulomb pairs are re-evaluated.
 
@@ -378,7 +378,8 @@ scene.setProbe({ x: 100, y: 40 }, 5);
 | `waterScale`, `ionScale` | `0.6` | Charge scale of water and ions (a stored start must have been made with the same values) |
 | `ionMassScale` | `1` | Multiplier on the ion masses |
 | `coulombCutoff`, `ljCutoff` | `6` | Cutoffs in Å |
-| `skin`, `nearRadius`, `farEvery`, `thermostatEvery` | `2`, `3.5`, `2`, `6` | List skin in Å, near Coulomb radius in Å, far-pair and thermostat intervals in steps |
+| `skin`, `nearRadius`, `farEvery`, `thermostatEvery` | `2.5`, `3.5`, `2`, `6` | List skin in Å, near Coulomb radius in Å, far-pair and thermostat intervals in steps |
+| `farScheme` | `'respa'` | How far Coulomb pairs enter between evaluations: `'respa'` (impulse kicks) or `'hold'` (last force reused) |
 | `auLayers`, `electrodeMode`, `charge` | as `createElectrodeSlab` | Gold layers per electrode, anchoring (`'anchored'`, `'frozen'`, `'recenter'`) and uniform surface charge |
 | `latticeA` | relaxed | Gold row spacing in Å; defaults to `relaxGoldSlab({ auLayers: 2 * auLayers, ljCutoff }).spacing` (2.9403 Å for 3 layers and a 6 Å cutoff) |
 | `chargeMode`, `potential`, `cpmEvery`, `cpmSites` | `'potential'`, `0`, `4`, `'surface'` | As `createElectrodeSlab` |

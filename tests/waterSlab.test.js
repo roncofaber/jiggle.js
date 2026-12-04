@@ -70,8 +70,8 @@ test('total energy is conserved at the default dt without a thermostat', () => {
         if (k % 50 === 0) { ke += scene.kinetic().total; worst = Math.max(worst, Math.abs(energy() - e0)); }
     }
     ke /= 20;
-    // 3 ps; the far-pair every-other-step split drifts about 0.25% of the kinetic energy per ps, a dropped force 3% or more
-    assert.ok(worst < 0.02 * ke, `energy moved ${worst} kcal/mol against kinetic energy ${ke}`);
+    // 3 ps; r-RESPA moves it about 0.07% of the kinetic energy, holding the far force between evaluations 0.2%, a dropped force 3% or more
+    assert.ok(worst < 0.0015 * ke, `energy moved ${worst} kcal/mol against kinetic energy ${ke}`);
 });
 
 test('pair force is the finite-difference derivative of the energy', () => {
@@ -319,6 +319,23 @@ test('setCursorCharge gives the dynamics of a cursor built with that charge', ()
     for (let i = 0; i < a.length; i++) assert.ok(Math.abs(a[i] - b[i]) < 1e-9, `site ${i}`);
 });
 
+test('a non-finite velocity resets its molecule without spreading to its neighbours', () => {
+    const scene = relaxed({ potential: 15 });
+    scene.water.vx[0] = NaN;
+    for (let k = 0; k < 2; k++) scene.step();
+    const resets = scene.stats.bodyResets;
+    for (let k = 0; k < 20; k++) scene.step();
+    assert.equal(scene.stats.bodyResets, resets);
+    assert.ok(Array.from(scene.store.x).every(Number.isFinite));
+});
+
+test('exportState rounds y inside the box, which loading requires', () => {
+    const scene = createWaterSlab({ ...BOX });
+    scene.water.y[0] = BOX.height - 1e-4;
+    const y = scene.exportState().water[1];
+    assert.ok(y >= 0 && y < BOX.height, `exported y ${y}`);
+});
+
 test('deactivating the cursor leaves no trace in the dynamics', () => {
     const run = toggled => {
         randomState = 5;
@@ -334,7 +351,7 @@ test('deactivating the cursor leaves no trace in the dynamics', () => {
 });
 
 test('the cursor force on a gold atom is minus the derivative of its pair energy, also beyond the liquid cutoff', () => {
-    const scene = relaxed({ chargeMode: 'uniform', charge: 0.3, cursorEpsilon: 0, cursorGrowSteps: 0, thermostat: 'langevin', gamma: 0, ionGamma: 0 });
+    const scene = relaxed({ chargeMode: 'uniform', charge: 0.3, cursorEpsilon: 0, cursorGrowSteps: 0, thermostat: 'langevin', gamma: 0, ionGamma: 0, farEvery: 1 });
     const { store, coulomb } = scene;
     const g = scene.electrodes.left.at(-1);
     scene.sim.dt = 1e-9;

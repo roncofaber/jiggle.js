@@ -11,7 +11,7 @@ const CELLS = 2;
 // The LJ force is shifted in force/r, so it is the exact derivative of
 // U(r) - U(rc) + fc (r^2 - rc^2) / 2 with fc = f(rc) the force/r at the cutoff.
 export class PackedPairForce {
-    constructor({ kernel, ljCutoff, skin = 2.0, nearRadius = 3.5, farEvery = 2,
+    constructor({ kernel, ljCutoff, skin = 2.0, nearRadius = 3.5, farEvery = 2, farScheme = 'hold',
                   ljType, ljTypes, ljPairs = [], molId, alwaysCharged, anchored }) {
         this.k = kernel;
         this.rcC = kernel.rc;
@@ -19,7 +19,9 @@ export class PackedPairForce {
         this.rcL2 = ljCutoff * ljCutoff;
         this.skin = skin;
         this.nearRadius = nearRadius;
+        if (!['hold', 'respa'].includes(farScheme)) throw new RangeError(`Unknown farScheme: ${farScheme}`);
         this.farEvery = farEvery;
+        this.farScheme = farScheme;
         this.ljType = ljType;
         this.molId = molId;
         this.alwaysCharged = alwaysCharged;
@@ -53,7 +55,7 @@ export class PackedPairForce {
         this.cj = new Int32Array(c); this.cs = new Float64Array(c);
         this.fj = new Int32Array(c); this.fs = new Float64Array(c);
         this.lj = new Int32Array(c); this.ls = new Float64Array(c);
-        this.la12 = new Float64Array(c); this.la6 = new Float64Array(c); this.lfc = new Float64Array(c);
+        this.ltp = new Uint16Array(c);
     }
 
     invalidate() { this.stale = true; }
@@ -78,7 +80,7 @@ export class PackedPairForce {
         const t0 = performance.now();
         const { x, y, charge, count } = store;
         const W = sim.width, H = sim.height, hH = 0.5 * H;
-        const { ljType, molId, alwaysCharged, anchored, nt, a12, a6, fc } = this;
+        const { ljType, molId, alwaysCharged, anchored, nt } = this;
         const rl = Math.max(this.rcC, this.rcL) + this.skin, rl2 = rl * rl;
         const rC2 = (this.rcC + this.skin) ** 2, rL2 = (this.rcL + this.skin) ** 2;
         const nx = Math.max(1, Math.floor(W / (rl / CELLS))), ny = Math.floor(H / (rl / CELLS));
@@ -124,7 +126,7 @@ export class PackedPairForce {
             let s1l = yl, s1h = yh, s2l = 0, s2h = -1;
             if (yl < 0) { s1l = 0; s2l = ny + yl; s2h = ny - 1; }
             else if (yh >= ny) { s1h = ny - 1; s2h = yh - ny; }
-            for (let ox = -CELLS; ox <= CELLS; ox++) {
+            for (let ox = 0; ox <= CELLS; ox++) {
                 const ax = ci + ox;
                 if (ax < 0 || ax >= nx) continue;
                 const base = ax * ny;
@@ -151,10 +153,8 @@ export class PackedPairForce {
                         }
                         const tb = lt[b];
                         if (d2 < rL2 && ta >= 0 && tb >= 0 && !(fa && lfix[b])) {
-                            if (nL >= this.lj.length) this._grow('lj', 'ls', 'la12', 'la6', 'lfc');
-                            const tp = ta * nt + tb;
-                            this.lj[nL] = b; this.ls[nL] = sy;
-                            this.la12[nL] = a12[tp]; this.la6[nL] = a6[tp]; this.lfc[nL++] = fc[tp];
+                            if (nL >= this.lj.length) this._grow('lj', 'ls', 'ltp');
+                            this.lj[nL] = b; this.ls[nL] = sy; this.ltp[nL++] = ta * nt + tb;
                         }
                     }
                 }
@@ -198,16 +198,21 @@ export class PackedPairForce {
         }
     }
 
-    _coulomb(start, jj, ss, outX, outY) {
+    // Near pairs are almost all inside the cutoff, so their loop stays branch-free; most far pairs lie
+    // in the skin beyond it, where the force is zero, so the far loop skips them.
+    _coulomb(start, jj, ss, outX, outY, skipBeyond) {
         const { lx, ly, lq, n } = this;
         const tab = this.k.table, tn = this.k.n, scale = tn / this.k.rc2;
         for (let a = 0; a < n; a++) {
-            const xa = lx[a], ya = ly[a], qa = lq[a];
+            const qa = lq[a];
+            if (qa === 0) continue;
+            const xa = lx[a], ya = ly[a];
             let fxa = 0, fya = 0;
             for (let p = start[a], e = start[a + 1]; p < e; p++) {
                 const b = jj[p];
                 const dx = xa - lx[b], dy = ya - ly[b] + ss[p];
                 const u = (dx * dx + dy * dy) * scale;
+                if (skipBeyond && u >= tn) continue;
                 const t = u < tn ? u | 0 : tn;
                 const f = qa * lq[b] * (tab[t] + (tab[t + 1] - tab[t]) * (u - t));
                 const gx = f * dx, gy = f * dy;
@@ -221,10 +226,20 @@ export class PackedPairForce {
         this._prepare(store, sim);
         const { lfx, lfy, n } = this;
         this._coulomb(this.cStart, this.cj, this.cs, lfx, lfy);
-        if (this.nFar) {
+        if (this.nFar && this.farScheme === 'respa') {
+            // Impulse r-RESPA: the far force, evaluated every farEvery-th step, kicks with farEvery times its
+            // weight there and not at all in between, which keeps velocity Verlet time-reversible.
+            if (this.phase === 0) {
+                this.lffx.fill(0, 0, n); this.lffy.fill(0, 0, n);
+                this._coulomb(this.fStart, this.fj, this.fs, this.lffx, this.lffy, true);
+                const { lffx, lffy } = this, w = this.farEvery;
+                for (let a = 0; a < n; a++) { lfx[a] += w * lffx[a]; lfy[a] += w * lffy[a]; }
+            }
+            this.phase = (this.phase + 1) % this.farEvery;
+        } else if (this.nFar) {
             if (this.needFar || this.phase === 0) {
-                this.lffx.fill(0); this.lffy.fill(0);
-                this._coulomb(this.fStart, this.fj, this.fs, this.lffx, this.lffy);
+                this.lffx.fill(0, 0, n); this.lffy.fill(0, 0, n);
+                this._coulomb(this.fStart, this.fj, this.fs, this.lffx, this.lffy, true);
                 this.needFar = false;
                 this.phase = 0;
             }
@@ -232,18 +247,18 @@ export class PackedPairForce {
             const { lffx, lffy } = this;
             for (let a = 0; a < n; a++) { lfx[a] += lffx[a]; lfy[a] += lffy[a]; }
         }
-        const { lx, ly, lStart, lj, la12, la6, lfc, ls, rcL2 } = this;
+        const { lx, ly, lStart, lj, ltp, a12, a6, fc, ls, rcL2 } = this;
         for (let a = 0; a < n; a++) {
             const xa = lx[a], ya = ly[a];
             let fxa = 0, fya = 0;
             for (let p = lStart[a], e = lStart[a + 1]; p < e; p++) {
-                const b = lj[p];
+                const b = lj[p], tp = ltp[p];
                 const dx = xa - lx[b], dy = ya - ly[b] + ls[p];
                 let d2 = dx * dx + dy * dy;
                 if (d2 >= rcL2) continue;
                 if (d2 < 3) d2 = 3;
                 const r2i = 1 / d2, r6i = r2i * r2i * r2i;
-                const f = r2i * (la12[p] * r6i * r6i - la6[p] * r6i) - lfc[p];
+                const f = r2i * (a12[tp] * r6i * r6i - a6[tp] * r6i) - fc[tp];
                 const gx = f * dx, gy = f * dy;
                 fxa += gx; fya += gy; lfx[b] -= gx; lfy[b] -= gy;
             }
@@ -268,18 +283,18 @@ export class PackedPairForce {
             return e;
         };
         const coul = sum(this.cStart, this.cj, this.cs) + sum(this.fStart, this.fj, this.fs);
-        const { lStart, lj: lji, la12, la6, lfc, ls } = this;
+        const { lStart, lj: lji, ltp, a12, a6, fc, ls } = this;
         const rc4 = rcL2 * rcL2;
         for (let a = 0; a < n; a++) {
             for (let p = lStart[a]; p < lStart[a + 1]; p++) {
-                const b = lji[p], dx = lx[a] - lx[b], dy = ly[a] - ly[b] + ls[p];
+                const b = lji[p], tp = ltp[p], dx = lx[a] - lx[b], dy = ly[a] - ly[b] + ls[p];
                 let d2 = dx * dx + dy * dy;
                 if (d2 >= rcL2) continue;
                 if (d2 < 3) d2 = 3;
                 const i6 = 1 / (d2 * d2 * d2), c6 = 1 / (rc4 * rcL2);
-                const u = la12[p] / 12 * i6 * i6 - la6[p] / 6 * i6;
-                const uc = la12[p] / 12 * c6 * c6 - la6[p] / 6 * c6;
-                lj += u - uc + lfc[p] * (d2 - rcL2) / 2;
+                const u = a12[tp] / 12 * i6 * i6 - a6[tp] / 6 * i6;
+                const uc = a12[tp] / 12 * c6 * c6 - a6[tp] / 6 * c6;
+                lj += u - uc + fc[tp] * (d2 - rcL2) / 2;
             }
         }
         return { coulomb: coul, lj };

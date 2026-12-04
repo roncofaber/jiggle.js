@@ -37,11 +37,18 @@ export class RollingProfile {
         this._filled = Math.min(this._filled + 1, this.window);
     }
 
-    sample(store) {
-        const hists = {};
-        for (const group of this.groups) hists[group] = new Float64Array(this.bins);
+    // indices, if given, limits the scan to those store slots; the histograms are reused between calls.
+    sample(store, indices = null) {
+        if (!this._hists) {
+            this._hists = {};
+            for (const group of this.groups) this._hists[group] = new Float64Array(this.bins);
+        }
+        const hists = this._hists;
+        for (const group of this.groups) hists[group].fill(0);
         const positions = store[this.axis];
-        for (let i = 0; i < store.count; i++) {
+        const n = indices ? indices.length : store.count;
+        for (let k = 0; k < n; k++) {
+            const i = indices ? indices[k] : k;
             const group = this.classify(store, i);
             if (group === null) continue;
             const position = positions[i];

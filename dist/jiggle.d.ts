@@ -128,7 +128,7 @@ export class RollingProfile {
     constructor(options: RollingProfileOptions);
     setWindow(n: number): void;
     push(hists: Record<string, Float64Array>): void;
-    sample(store: ParticleStore): void;
+    sample(store: ParticleStore, indices?: ArrayLike<number> | null): void;
     mean(group: string): Float64Array;
 }
 
@@ -214,6 +214,7 @@ export interface WaterSlabOptions {
     skin?: number;
     nearRadius?: number;
     farEvery?: number;
+    farScheme?: 'respa' | 'hold';
     thermostatEvery?: number;
     auLayers?: number;
     latticeA?: number;
@@ -355,6 +356,7 @@ export interface PackedPairForceOptions {
     skin?: number;
     nearRadius?: number;
     farEvery?: number;
+    farScheme?: 'hold' | 'respa';
     ljType: Int32Array;
     ljTypes: { epsilon: number; sigma: number }[];
     molId: Int32Array;

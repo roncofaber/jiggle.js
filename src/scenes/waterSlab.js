@@ -213,7 +213,7 @@ export function createWaterSlab({
     dt = 2.0, temperature = 300, thermostat: thermostatKind = 'csvr', tau = 100, gamma = 0.005, ionGamma = 0.01, maxSpeed = 0.05,
     waterDensity = 0.08, pairsPerWater = 1 / 22,
     waterScale = 0.6, ionScale = 0.6, ionMassScale = 1,
-    coulombCutoff = 6, ljCutoff = 6, skin = 2.0, nearRadius = 3.5, farEvery = 2, thermostatEvery = 6,
+    coulombCutoff = 6, ljCutoff = 6, skin = 2.5, nearRadius = 3.5, farEvery = 2, farScheme = 'respa', thermostatEvery = 6,
     auLayers = 3, latticeA = null,
     electrodeMode = 'anchored', charge = 0.5,
     chargeMode = 'potential', potential = 0, cpmEvery = 4, cpmSites = 'surface', cpmInvertEvery = 0,
@@ -378,7 +378,7 @@ export function createWaterSlab({
     const cursorKernel = new DSFKernel({ cutoff: cursorCutoff });
     coulomb.probeKernel = cursorKernel;
     const pairs = new PackedPairForce({
-        kernel: coulomb, ljCutoff, skin, nearRadius, farEvery, ljType, ljTypes: LJ_TYPES, ljPairs, molId, alwaysCharged, anchored,
+        kernel: coulomb, ljCutoff, skin, nearRadius, farEvery, farScheme, ljType, ljTypes: LJ_TYPES, ljPairs, molId, alwaysCharged, anchored,
     });
     const thermostat = new ThermalForce({ temperature, gamma: ionGamma });
     const meanX = list => list.reduce((t, i) => t + store.x[i], 0) / list.length;
@@ -401,6 +401,7 @@ export function createWaterSlab({
         }),
     };
 
+    const ionSlots = Int32Array.from({ length: nIon }, (_, k) => nAu + k);
     const stats = { bodyResets: 0, speedCaps: 0, omegaCaps: 0 };
     const state = { gamma, maxOmega: 0.3, thermostat: thermostatKind };
     let thermoCount = 0, timeFs = 0;
@@ -502,6 +503,7 @@ export function createWaterSlab({
             if (!Number.isFinite(bvx[b] + bvy[b] + om[b] + bx[b] + by[b] + th[b])) {
                 stats.bodyResets++;
                 bvx[b] = bvy[b] = om[b] = 0;
+                bfx[b] = bfy[b] = btau[b] = 0;
                 if (!Number.isFinite(bx[b] + by[b] + th[b])) { bx[b] = width / 2; by[b] = height / 2; th[b] = 0; }
             }
             const s2 = bvx[b] * bvx[b] + bvy[b] * bvy[b];
@@ -510,7 +512,7 @@ export function createWaterSlab({
         }
         for (let i = 0; i < nPoint; i++) {
             if (fixed[i]) continue;
-            if (!Number.isFinite(vx[i] + vy[i])) { vx[i] = vy[i] = 0; stats.speedCaps++; continue; }
+            if (!Number.isFinite(vx[i] + vy[i])) { vx[i] = vy[i] = fx[i] = fy[i] = 0; stats.speedCaps++; continue; }
             const s2 = vx[i] * vx[i] + vy[i] * vy[i];
             if (s2 > mv2) { const f = sim.maxSpeed / Math.sqrt(s2); vx[i] *= f; vy[i] *= f; stats.speedCaps++; }
         }
@@ -637,6 +639,7 @@ export function createWaterSlab({
         if (!Number.isFinite(q)) throw new RangeError('cursor charge must be finite');
         cursorState.q = q;
         probe.q = q * cursorState.scale;
+        if (cpm) cpm.invalidate();
         pairs.invalidateFar();
     };
 
@@ -671,7 +674,7 @@ export function createWaterSlab({
         if (c.left > 0) {
             c.left--;
             x[cur] = c.left === 0 ? c.tx : x[cur] + c.dx;
-            y[cur] = c.left === 0 ? c.ty : y[cur] + c.dy;
+            y[cur] = c.left === 0 ? c.ty : wrapY(y[cur] + c.dy);
         }
         if (c.grow < cursorGrowSteps) setCursorScale(++c.grow / cursorGrowSteps);
         probe.x = x[cur]; probe.y = y[cur];
@@ -784,10 +787,11 @@ export function createWaterSlab({
     const round = v => Math.round(v * 1000) / 1000;
     const exportState = () => {
         const water = [], ions = [], ionSpecies = [];
+        const roundY = v => { const r = round(v); return r < height ? r : r - height; };
         for (let b = 0; b < nW; b++) {
-            water.push(round(bx[b]), round(by[b]), round(((th[b] % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI)));
+            water.push(round(bx[b]), roundY(by[b]), round(((th[b] % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI)));
         }
-        for (let i = nAu; i < nAu + nIon; i++) { ionSpecies.push(store.species[i]); ions.push(round(x[i]), round(y[i])); }
+        for (let i = nAu; i < nAu + nIon; i++) { ionSpecies.push(store.species[i]); ions.push(round(x[i]), roundY(y[i])); }
         return { version: STATE_VERSION, width, height, latticeA, auLayers, waterScale, ionScale, electrodeMode, water, ions, ionSpecies };
     };
 
@@ -806,8 +810,8 @@ export function createWaterSlab({
             bias = fn;
         },
         sample() {
-            profiles.ions.sample(store);
-            profiles.water.sample(store);
+            profiles.ions.sample(store, ionSlots);
+            profiles.water.sample(store, oIndex);
         },
         kinetic,
         temperatures() {

@@ -108,6 +108,9 @@ export class ConstantPotential {
         if (direct) {
             this._cholSolve(_b, cx);
             cy.set(this._cholOnes.subarray(0, m));
+            let s = 0;
+            for (let c = 0; c < m; c++) s += cx[c];
+            if (!Number.isFinite(s)) { this.failures++; return; }
         } else {
             const ix = this._solve(cx, _b), iy = this._solve(cy, _ones);
             if (ix < 0 || iy < 0) {
@@ -262,8 +265,16 @@ export class ConstantPotential {
         const head = this._head.fill(-1), next = this._next;
         const cx = v => Math.min(nx - 1, Math.max(0, (v / cellW) | 0));
         const cy = v => Math.min(ny - 1, Math.max(0, (v / cellH) | 0));
+        // Only sites within rc of an active gold atom contribute: skip the band between the electrodes.
+        const mid = 0.5 * sim.width;
+        let reachL = -Infinity, reachR = Infinity;
+        for (let a = 0; a < nActive; a++) {
+            const xa = x[active[a]];
+            if (xa < mid) reachL = Math.max(reachL, xa + rc); else reachR = Math.min(reachR, xa - rc);
+        }
         for (let j = 0; j < count; j++) {
             if (isGold[j] || charge[j] === 0) continue;
+            if (x[j] > reachL && x[j] < reachR) continue;
             const c = cx(x[j]) * ny + cy(y[j]);
             next[j] = head[c];
             head[c] = j;

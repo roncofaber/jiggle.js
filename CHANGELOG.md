@@ -3,6 +3,8 @@
 ## [0.6.0]
 
 ### Changed
+- About 12% faster water slab steps: far Coulomb pairs beyond the cutoff and uncharged sites are skipped, Lennard-Jones pairs store a type index, profiles reuse their histograms, and the constant-potential solve skips the liquid out of reach of the gold.
+- `createWaterSlab` integrates the far Coulomb pairs with impulse r-RESPA by default (`farScheme: 'respa'`; `'hold'` keeps the previous reuse of the last far force), so without a thermostat the energy no longer drifts, and its default `skin` is 2.5 Å.
 - Gold Lennard-Jones `sigma` in `ELECTRODE_FF` is 2.629 Å (Heinz et al. 2008, was 2.951 Å), and the default `latticeA` of the electrode scene is 2.94 Å to match.
 
 ### Added
@@ -14,7 +16,13 @@
 - `ConstantPotential` option `invertEvery` (and `createWaterSlab` option `cpmInvertEvery`): factorize the matrix every N steps and reuse it in between instead of iterating; `createWaterSlab` `setTemperature(T)`.
 - `createWaterSlab` option `auIon`, `AU_ION_3D` and `AU_ION_2D`: explicit gold-ion Lennard-Jones terms from Roncoroni et al. (J. Chem. Phys. 2026), refitted to the 2D scene by umbrella sampling; and `scene.setBias(fn)` for external forces.
 - `relaxGoldSlab`: cell and layer relaxation of the bare gold slab. `createWaterSlab` builds both electrodes as one relaxed slab stacked ABAB through the x boundary, and `latticeA` defaults to its relaxed row spacing.
+- `RollingProfile.sample(store, indices)` limits the scan to the given store slots.
 - `createWaterSlab` options `thermostat` (`'csvr'`, the default, for stochastic velocity rescaling per group, or `'langevin'`) and `tau`.
+
+### Fixed
+- A non-finite force no longer spreads from a reset molecule to its neighbours, and the factorized constant-potential solve keeps the previous charges instead of writing NaN.
+- `exportState` no longer rounds a y coordinate up to the box height, which dropped that molecule on loading.
+- The cursor stays inside the periodic box while it moves across the y boundary, and `setCursorCharge` updates the electrode charges at the next step.
 
 ## [0.5.0]
 
