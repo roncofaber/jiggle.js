@@ -86,3 +86,38 @@ test('a build replays the remembered calls on the new scene', async () => {
     await h.build({ replay: { calls: { setPotential: [5] }, set: {} } });
     assert.deepEqual(h.calls, [['setPotential', 5]]);
 });
+
+test('calls and speed changes sent while a build is loading reach the new scene', async () => {
+    const h = harness();
+    h.engine.handle({ type: 'build', scene: 'fake', options: {}, view: { cssWidth: 200, cssHeight: 0, dpr: 1 }, speed: 600, budgetMs: 20 });
+    h.engine.handle({ type: 'call', method: 'setPotential', args: [7] });
+    h.engine.handle({ type: 'set', key: 'speed', value: 1200 });
+    for (let k = 0; k < 5; k++) await Promise.resolve();
+    await new Promise(r => setTimeout(r));
+    assert.deepEqual(h.calls, [['setPotential', 7]]);
+    h.engine.handle({ type: 'run', active: true });
+    h.frames(1, 0);
+    h.frames(60, 1000 / 60);
+    assert.ok(Math.abs(h.scene.timeFs - 1200) <= 2, `${h.scene.timeFs} fs in a second`);
+});
+
+test('reduced motion: a call during a rebuild does not cancel it, and a failing step is reported', async () => {
+    const h = harness();
+    const engine = createEngine({
+        canvas: { width: 0, height: 0, getContext: () => ({}) }, reduced: true,
+        post: msg => h.posts.push(msg),
+        loadScene: async () => ({ createScene: async () => h.scene }),
+    });
+    const build = () => engine.handle({ type: 'build', scene: 'fake', options: {}, view: { cssWidth: 200, cssHeight: 0, dpr: 1 } });
+    build();
+    await new Promise(r => setTimeout(r, 50));
+    h.posts.length = 0;
+    build();
+    engine.handle({ type: 'call', method: 'setPotential', args: [3] });
+    await new Promise(r => setTimeout(r, 50));
+    assert.ok(h.posts.some(p => p.type === 'ready'), 'the build never finished');
+    h.scene.step = () => { throw new Error('blew up'); };
+    engine.handle({ type: 'call', method: 'setPotential', args: [4] });
+    await new Promise(r => setTimeout(r, 50));
+    assert.ok(h.posts.some(p => p.type === 'error' && p.message.includes('blew up')), 'no error posted');
+});

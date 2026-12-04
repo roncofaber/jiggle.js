@@ -23,7 +23,10 @@ export function createEngine({
     const ctx = canvas.getContext('2d', { alpha: false });
     const extraCtx = Object.fromEntries(Object.entries(extras).map(([k, c]) => [k, c.getContext('2d')]));
     const clock = new SimulationClock({ stepsPerSecond: 300, maxFrameSeconds: STALL_S });
-    let scene = null, renderer = null, buildId = 0, loopId = 0, active = true, failed = false;
+    let scene = null, renderer = null, buildId = 0, staticId = 0, loopId = 0, active = true, failed = false;
+    // The latest call per method and setting; while a build is pending, calls are only recorded here and the new scene gets them.
+    let memory = { calls: {}, set: {} }, pending = false;
+    const lateCalls = new Set();
     let speed = 600, budgetMs = 20, probe = null, dirty = true, profilesReady = true;
     let everyFs = 0, nextObs = Infinity;
     let lastFrame = 0, lastProfiles = -Infinity;
@@ -108,23 +111,26 @@ export function createEngine({
     }
 
     // Long work for reduced motion runs in short slices on timers, so the page stays responsive meanwhile.
-    async function slices(id, work) {
+    async function slices(alive, work) {
         for (let more = true; more;) {
             await new Promise(r => setTimer(r, 0));
-            if (id !== buildId) return false;
+            if (!alive()) return false;
             const t0 = now();
             while (more && now() - t0 < STATIC_SLICE_MS) more = work();
         }
         return true;
     }
 
-    async function renderStatic(id) {
+    const redrawStatic = () => renderStatic().catch(fail);
+
+    async function renderStatic() {
+        const bid = buildId, sid = ++staticId;
         profilesReady = false;
         renderer.drawProfiles({ ready: false });
         renderer.draw({ elapsedMs: 0 });
         let left = Math.round(STATIC_FS / scene.dt);
         const samples = [];
-        const ok = await slices(id, () => {
+        const ok = await slices(() => bid === buildId && sid === staticId, () => {
             for (let k = 0; k < STATIC_STEPS && left > 0; k++, left--) stepOnce(samples);
             return left > 0;
         });
@@ -150,31 +156,42 @@ export function createEngine({
         stop();
         const id = ++buildId;
         failed = false;
+        pending = true;
+        lateCalls.clear();
+        const given = Object.fromEntries(Object.entries({ speed: msg.speed, budgetMs: msg.budgetMs }).filter(([, v]) => v !== undefined));
+        memory = { calls: { ...msg.replay?.calls }, set: { ...given, ...msg.replay?.set } };
         try {
             const module = await loadScene(msg.scene);
             const next = await module.createScene(msg.options ?? {}, msg.view);
             if (id !== buildId) return;
             scene = next;
             if (scene.warning) post({ type: 'warning', message: scene.warning });
-            for (const [method, args] of Object.entries(msg.replay?.calls ?? {})) scene.calls[method]?.(...args);
-            budgetMs = msg.replay?.set?.budgetMs ?? msg.budgetMs ?? budgetMs;
-            setSpeed(msg.replay?.set?.speed ?? msg.speed ?? speed);
+            replay(Object.keys(memory.calls));
+            lateCalls.clear();
+            budgetMs = memory.set.budgetMs ?? budgetMs;
+            setSpeed(memory.set.speed ?? speed);
             size(msg.view, scene.layout);
             renderer = scene.renderer(ctx, extraCtx, msg.renderer ?? {});
             post({ type: 'layout', ...scene.layout });
             if (scene.fresh) {
                 if (reduced) {
                     let relaxed = 0;
-                    if (!await slices(id, () => { scene.relax(RELAX_SLICE); relaxed += RELAX_SLICE; return relaxed < RELAX_STEPS; })) return;
+                    if (!await slices(() => id === buildId, () => { scene.relax(RELAX_SLICE); relaxed += RELAX_SLICE; return relaxed < RELAX_STEPS; })) return;
                 } else scene.relax(RELAX_STEPS);
             }
+            replay([...lateCalls]);
+            pending = false;
             if (everyFs) restartObserve();
             post({ type: 'ready' });
-            if (reduced) renderStatic(id);
+            if (reduced) redrawStatic();
             else { renderer.draw({ elapsedMs: 0 }); renderer.drawProfiles({ ready: true }); start(); }
         } catch (err) {
             if (id === buildId) fail(err);
         }
+    }
+
+    function replay(methods) {
+        for (const method of methods) scene.calls[method]?.(...memory.calls[method]);
     }
 
     function restartObserve() {
@@ -188,13 +205,16 @@ export function createEngine({
             build(msg);
             break;
         case 'set':
+            memory.set[msg.key] = msg.value;
             if (msg.key === 'speed') setSpeed(msg.value);
             else if (msg.key === 'budgetMs') budgetMs = msg.value;
             break;
         case 'call':
+            memory.calls[msg.method] = msg.args ?? [];
+            if (pending) { lateCalls.add(msg.method); break; }
             if (!scene) break;
-            try { scene.calls[msg.method](...(msg.args ?? [])); } catch (err) { post({ type: 'error', message: String(err && err.message || err) }); }
-            if (reduced) { stop(); renderStatic(++buildId); }
+            try { scene.calls[msg.method](...memory.calls[msg.method]); } catch (err) { post({ type: 'error', message: String(err && err.message || err) }); }
+            if (reduced) redrawStatic();
             break;
         case 'probe':
             probe = msg.x == null || !scene ? null : { x: msg.x / scene.layout.scale, y: msg.y / scene.layout.scale };
