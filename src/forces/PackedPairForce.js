@@ -6,22 +6,20 @@ const CELLS = 2;
 // Per step the sites are gathered into local arrays in cell order, each site's y is kept unwrapped,
 // and every listed pair carries the periodic y shift found at build time, so the pair loops have no
 // minimum-image branch. Lists are CSR (i-major) Verlet lists, rebuilt when any site has moved more
-// than skin/2. Coulomb pairs closer than nearRadius + skin at build are evaluated every step; the
-// rest ("far") every farEvery-th step with the force reused in between.
+// than skin/2. Coulomb pairs inside the cutoff at build are evaluated every step without a distance
+// test. The rest, the skin shell, can only enter the cutoff during the list's life; they are evaluated
+// every shellEvery-th step as an impulse of shellEvery times their force, which keeps the integrator
+// time-reversible (shellEvery = 1 is exact).
 // The LJ force is shifted in force/r, so it is the exact derivative of
 // U(r) - U(rc) + fc (r^2 - rc^2) / 2 with fc = f(rc) the force/r at the cutoff.
 export class PackedPairForce {
-    constructor({ kernel, ljCutoff, skin = 2.0, nearRadius = 3.5, farEvery = 2, farScheme = 'hold',
-                  ljType, ljTypes, ljPairs = [], molId, alwaysCharged, anchored }) {
+    constructor({ kernel, ljCutoff, skin = 2.0, shellEvery = 1, ljType, ljTypes, ljPairs = [], molId, alwaysCharged, anchored }) {
         this.k = kernel;
         this.rcC = kernel.rc;
         this.rcL = ljCutoff;
         this.rcL2 = ljCutoff * ljCutoff;
         this.skin = skin;
-        this.nearRadius = nearRadius;
-        if (!['hold', 'respa'].includes(farScheme)) throw new RangeError(`Unknown farScheme: ${farScheme}`);
-        this.farEvery = farEvery;
-        this.farScheme = farScheme;
+        this.shellEvery = shellEvery;
         this.ljType = ljType;
         this.molId = molId;
         this.alwaysCharged = alwaysCharged;
@@ -45,7 +43,6 @@ export class PackedPairForce {
             this.fc[i * nt + j] = a12 / this.rcL2 ** 7 - a6 / this.rcL2 ** 4;
         }
         this.stale = true;
-        this.needFar = true;
         this.phase = 0;
         this.rebuilds = 0;
         this.buildMs = 0;
@@ -59,8 +56,6 @@ export class PackedPairForce {
     }
 
     invalidate() { this.stale = true; }
-
-    invalidateFar() { this.needFar = true; }
 
     _grow(...names) {
         for (const name of names) {
@@ -104,7 +99,7 @@ export class PackedPairForce {
         for (let i = 0; i < count; i++) if (cellOf[i] >= 0) map[fill[cellOf[i]]++] = i;
         this.n = n;
         this.map = map;
-        for (const name of ['lx', 'ly', 'yp', 'lx0', 'ly0', 'lq', 'lfx', 'lfy', 'lffx', 'lffy']) this._buf(name, Float64Array, n);
+        for (const name of ['lx', 'ly', 'yp', 'lx0', 'ly0', 'lq', 'lfx', 'lfy']) this._buf(name, Float64Array, n);
         this.lfx.fill(0, 0, n); this.lfy.fill(0, 0, n);
         const lx = this.lx, ly = this.ly;
         const lc = this._buf('_lc', Uint8Array, n), lt = this._buf('_lt', Int32Array, n), lm = this._buf('_lm', Int32Array, n);
@@ -118,7 +113,7 @@ export class PackedPairForce {
         }
         this._buf('cStart', Int32Array, n + 1); this._buf('fStart', Int32Array, n + 1); this._buf('lStart', Int32Array, n + 1);
         let nC = 0, nF = 0, nL = 0;
-        const nearLim = this.nearRadius > 0 ? (this.nearRadius + this.skin) ** 2 : Infinity;
+        const nearLim = this.rcC * this.rcC;
         for (let a = 0; a < n; a++) {
             const c = lcell[a], ci = (c / ny) | 0, cj = c - ci * ny;
             const xa = lx[a], ya = ly[a], ca = lc[a], ta = lt[a], ma = lm[a], fa = lfix[a];
@@ -162,7 +157,6 @@ export class PackedPairForce {
             this.cStart[a + 1] = nC; this.fStart[a + 1] = nF; this.lStart[a + 1] = nL;
         }
         this.nNear = nC; this.nFar = nF; this.nLJ = nL;
-        this.needFar = true;
         this.stale = false;
         this.rebuilds++;
         this.buildMs += performance.now() - t0;
@@ -198,13 +192,13 @@ export class PackedPairForce {
         }
     }
 
-    // Near pairs are almost all inside the cutoff, so their loop stays branch-free; most far pairs lie
-    // in the skin beyond it, where the force is zero, so the far loop skips them.
-    _coulomb(start, jj, ss, outX, outY, skipBeyond) {
+    // Near pairs are almost all inside the cutoff and the table is zero beyond it, so their loop stays
+    // branch-free; most far pairs are still beyond the cutoff, so the far loop skips them.
+    _coulomb(start, jj, ss, outX, outY, skipBeyond, weight = 1) {
         const { lx, ly, lq, n } = this;
         const tab = this.k.table, tn = this.k.n, scale = tn / this.k.rc2;
         for (let a = 0; a < n; a++) {
-            const qa = lq[a];
+            const qa = weight * lq[a];
             if (qa === 0) continue;
             const xa = lx[a], ya = ly[a];
             let fxa = 0, fya = 0;
@@ -224,30 +218,11 @@ export class PackedPairForce {
 
     apply(store, sim) {
         this._prepare(store, sim);
-        const { lfx, lfy, n } = this;
+        const { lfx, lfy } = this;
         this._coulomb(this.cStart, this.cj, this.cs, lfx, lfy);
-        if (this.nFar && this.farScheme === 'respa') {
-            // Impulse r-RESPA: the far force, evaluated every farEvery-th step, kicks with farEvery times its
-            // weight there and not at all in between, which keeps velocity Verlet time-reversible.
-            if (this.phase === 0) {
-                this.lffx.fill(0, 0, n); this.lffy.fill(0, 0, n);
-                this._coulomb(this.fStart, this.fj, this.fs, this.lffx, this.lffy, true);
-                const { lffx, lffy } = this, w = this.farEvery;
-                for (let a = 0; a < n; a++) { lfx[a] += w * lffx[a]; lfy[a] += w * lffy[a]; }
-            }
-            this.phase = (this.phase + 1) % this.farEvery;
-        } else if (this.nFar) {
-            if (this.needFar || this.phase === 0) {
-                this.lffx.fill(0, 0, n); this.lffy.fill(0, 0, n);
-                this._coulomb(this.fStart, this.fj, this.fs, this.lffx, this.lffy, true);
-                this.needFar = false;
-                this.phase = 0;
-            }
-            this.phase = (this.phase + 1) % this.farEvery;
-            const { lffx, lffy } = this;
-            for (let a = 0; a < n; a++) { lfx[a] += lffx[a]; lfy[a] += lffy[a]; }
-        }
-        const { lx, ly, lStart, lj, ltp, a12, a6, fc, ls, rcL2 } = this;
+        if (this.phase === 0) this._coulomb(this.fStart, this.fj, this.fs, lfx, lfy, true, this.shellEvery);
+        this.phase = (this.phase + 1) % this.shellEvery;
+        const { lx, ly, lStart, lj, ltp, a12, a6, fc, ls, rcL2, n } = this;
         for (let a = 0; a < n; a++) {
             const xa = lx[a], ya = ly[a];
             let fxa = 0, fya = 0;

@@ -208,7 +208,7 @@ export function createWaterSlab({
     dt = 2.0, temperature = 300, thermostat: thermostatKind = 'csvr', tau = 100, gamma = 0.005, ionGamma = 0.01, maxSpeed = 0.05,
     waterDensity = 0.08, pairsPerWater = 1 / 22,
     waterScale = 0.6, ionScale = 0.6, ionMassScale = 1,
-    coulombCutoff = 6, coulombAlpha = 0.2, ljCutoff = 6, skin = 2.5, nearRadius = 3.5, farEvery = 2, farScheme = 'respa', thermostatEvery = 6,
+    coulombCutoff = 6, coulombAlpha = 0.2, ljCutoff = 6, skin = 2.5, shellEvery = 2, thermostatEvery = 6,
     auLayers = 3, latticeA = null,
     electrodeMode = 'anchored', charge = 0.5,
     chargeMode = 'potential', potential = 0, electrodeCharge = 0, thermoTau = 100, cpmEvery = 1, cpmSites = 'surface', cpmInvertEvery = 0,
@@ -223,8 +223,8 @@ export function createWaterSlab({
     positiveInt('auLayers', auLayers);
     if (latticeA === null) latticeA = relaxGoldSlab({ auLayers: 2 * auLayers, ljCutoff }).spacing;
     positive('latticeA', latticeA);
-    for (const [name, v] of Object.entries({ coulombAlpha, temperature, cursorEpsilon, gamma, ionGamma, waterDensity, pairsPerWater, waterScale, ionScale, skin, nearRadius })) nonNegative(name, v);
-    for (const [name, v] of Object.entries({ auLayers, cpmEvery, farEvery, thermostatEvery })) positiveInt(name, v);
+    for (const [name, v] of Object.entries({ coulombAlpha, temperature, cursorEpsilon, gamma, ionGamma, waterDensity, pairsPerWater, waterScale, ionScale, skin })) nonNegative(name, v);
+    for (const [name, v] of Object.entries({ auLayers, cpmEvery, shellEvery, thermostatEvery })) positiveInt(name, v);
     if (!['csvr', 'langevin'].includes(thermostatKind)) throw new RangeError(`Unknown thermostat: ${thermostatKind}`);
     positive('tau', tau);
     if (!Number.isFinite(charge)) throw new RangeError('charge must be finite');
@@ -377,7 +377,7 @@ export function createWaterSlab({
     const cursorKernel = new DSFKernel({ cutoff: cursorCutoff });
     coulomb.probeKernel = cursorKernel;
     const pairs = new PackedPairForce({
-        kernel: coulomb, ljCutoff, skin, nearRadius, farEvery, farScheme, ljType, ljTypes: LJ_TYPES, ljPairs, molId, alwaysCharged, anchored,
+        kernel: coulomb, ljCutoff, skin, shellEvery, ljType, ljTypes: LJ_TYPES, ljPairs, molId, alwaysCharged, anchored,
     });
     const thermostat = new ThermalForce({ temperature, gamma: ionGamma, rng });
     const meanX = list => list.reduce((t, i) => t + store.x[i], 0) / list.length;
@@ -471,11 +471,7 @@ export function createWaterSlab({
     let bias = null;
     const computeForces = () => {
         store.resetForces();
-        if (cpm) {
-            const before = cpm.solves + cpm.failures;
-            cpm.apply(store, sim);
-            if (cpm.solves + cpm.failures !== before) pairs.invalidateFar();
-        }
+        if (cpm) cpm.apply(store, sim);
         pairs.apply(store, sim);
         if (cursorState.on) cursorForces();
         if (bias) bias(store, sim);
@@ -612,21 +608,18 @@ export function createWaterSlab({
         if (!Number.isFinite(q)) throw new RangeError('charge must be finite');
         for (const i of surfL) store.charge[i] = q;
         for (const i of surfR) store.charge[i] = -q;
-        pairs.invalidateFar();
     };
     const setPotential = dV => {
         bump();
         if (!cpm || cpm.mode === 'charge') throw new Error("setPotential needs chargeMode 'potential' or 'thermo'");
         cpm.setPotential(dV);
         cpm.update(store, sim);
-        pairs.invalidateFar();
     };
     const setElectrodeCharge = Q => {
         bump();
         if (!cpm || cpm.mode !== 'charge') throw new Error("setElectrodeCharge needs chargeMode 'charge'");
         cpm.setCharge(Q);
         cpm.update(store, sim);
-        pairs.invalidateFar();
     };
     const setTemperature = T => {
         if (!Number.isFinite(T) || T < 0) throw new RangeError('temperature must be finite and non-negative');
@@ -639,7 +632,6 @@ export function createWaterSlab({
         if (!cpm) throw new Error("setCpmSites needs a constant-potential charge mode");
         cpm.setSites(mode);
         cpm.update(store, sim);
-        pairs.invalidateFar();
     };
     const cursorRc2 = cursorCutoff * cursorCutoff;
     const cA12 = new Float64Array(4), cA6 = new Float64Array(4), cFc = new Float64Array(4);
@@ -664,7 +656,6 @@ export function createWaterSlab({
         cursorState.q = q;
         probe.q = q * cursorState.scale;
         if (cpm) cpm.invalidate();
-        pairs.invalidateFar();
     };
 
     const cursorForces = () => {
@@ -743,7 +734,6 @@ export function createWaterSlab({
             c.fx = c.fy = 0;
             bump();
         }
-        pairs.invalidateFar();
         if (cpm) cpm.invalidate();
     };
 

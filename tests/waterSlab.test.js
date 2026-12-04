@@ -75,7 +75,7 @@ test('total energy is conserved at the default dt without a thermostat', () => {
 });
 
 test('pair force is the finite-difference derivative of the energy', () => {
-    const scene = relaxed({ chargeMode: 'uniform', charge: 0.3, farEvery: 1 });
+    const scene = relaxed({ chargeMode: 'uniform', charge: 0.3, shellEvery: 1 });
     const { store, sim, pairs } = scene;
     const energy = () => { const e = pairs.potentialEnergy(store, sim); return e.coulomb + e.lj; };
     const sites = [scene.water.h[10], scene.water.o[10], scene.nAu];
@@ -226,7 +226,7 @@ test('a start is rejected for a larger box or a different model', () => {
 
 test('packed pair forces match an O(N^2) DSF and Lennard-Jones sum after list rebuilds', () => {
     const auIon = { Na: { epsilon: 0.05, sigma: 3.5 }, Cl: { epsilon: 2.0, sigma: 2.9 } };
-    const scene = relaxed({ chargeMode: 'uniform', charge: 0.3, farEvery: 1, electrodeMode: 'frozen', auIon });
+    const scene = relaxed({ chargeMode: 'uniform', charge: 0.3, shellEvery: 1, electrodeMode: 'frozen', auIon });
     const rebuilds = scene.pairs.rebuilds;
     for (let k = 0; k < 150; k++) scene.step();
     assert.ok(scene.pairs.rebuilds > rebuilds + 1);
@@ -266,7 +266,7 @@ test('packed pair forces match an O(N^2) DSF and Lennard-Jones sum after list re
 });
 
 test('a forced list rebuild gives the same forces as a continuing one', () => {
-    const scene = relaxed({ chargeMode: 'uniform', charge: 0.3, farEvery: 1 });
+    const scene = relaxed({ chargeMode: 'uniform', charge: 0.3, shellEvery: 1 });
     for (let k = 0; k < 20; k++) scene.step();
     const { store, sim, pairs } = scene;
     store.resetForces();
@@ -351,7 +351,7 @@ test('deactivating the cursor leaves no trace in the dynamics', () => {
 });
 
 test('the cursor force on a gold atom is minus the derivative of its pair energy, also beyond the liquid cutoff', () => {
-    const scene = relaxed({ chargeMode: 'uniform', charge: 0.3, cursorEpsilon: 0, cursorGrowSteps: 0, thermostat: 'langevin', gamma: 0, ionGamma: 0, farEvery: 1 });
+    const scene = relaxed({ chargeMode: 'uniform', charge: 0.3, cursorEpsilon: 0, cursorGrowSteps: 0, thermostat: 'langevin', gamma: 0, ionGamma: 0, shellEvery: 1 });
     const { store, coulomb } = scene;
     const g = scene.electrodes.left.at(-1);
     scene.sim.dt = 1e-9;
