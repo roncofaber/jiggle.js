@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+- `ParticleStore` holds positions, velocities, forces, masses and charges in double precision.
+- `LJForce` and `MorseForce` cross terms apply whichever order their key names the species; a key naming an unknown species, or a pair given twice, throws, as does a water slab `forceField.pairs` entry given in both orders.
+- `BerendsenForce` targets the degrees of freedom `Simulation.temperature()` divides by.
+- `ConstantPotential` requires `selfRadius > 0` and a `kspace` solver that uses its `coulomb` kernel.
+- The package's `require` entry is gone (Node loads the ESM build with `require`), and `exports` names the types.
+
+### Fixed
+- `Simulation.step` kicks with the forces at the starting positions on the first step, and after particles or forces are added or removed (it used zero).
+- Inside the close-contact clamp (r² < 3 Å²) the pair and cursor Lennard-Jones energies continue linearly, so they stay consistent with the clamped force.
+- `waterSlabLayout` and mounted water slabs size the box from the scene's gold (`forceField.Au`, `latticeA`), not the default gold.
+- `RollingProfile.density` divides a partial last bin by its own width.
+
 ## [0.11.0]
 
 ### Added

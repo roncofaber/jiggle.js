@@ -5,15 +5,15 @@ class ParticleStore {
     constructor(capacity = 256) {
         this._cap    = capacity;
         this.count   = 0;
-        this.x       = new Float32Array(capacity);
-        this.y       = new Float32Array(capacity);
-        this.vx      = new Float32Array(capacity);
-        this.vy      = new Float32Array(capacity);
-        this.fx      = new Float32Array(capacity);
-        this.fy      = new Float32Array(capacity);
-        this.radius  = new Float32Array(capacity);
-        this.mass    = new Float32Array(capacity);
-        this.charge  = new Float32Array(capacity);
+        this.x       = new Float64Array(capacity);
+        this.y       = new Float64Array(capacity);
+        this.vx      = new Float64Array(capacity);
+        this.vy      = new Float64Array(capacity);
+        this.fx      = new Float64Array(capacity);
+        this.fy      = new Float64Array(capacity);
+        this.radius  = new Float64Array(capacity);
+        this.mass    = new Float64Array(capacity);
+        this.charge  = new Float64Array(capacity);
         this.fixed   = new Uint8Array(capacity);
         this.species = new Array(capacity).fill('');
     }
@@ -133,6 +133,7 @@ class Simulation {
         this.forces          = [];
         this.constraints     = [];
         this.zeroCOMVelocity = false; // subtract COM drift every step (only meaningful without periodic boundaries)
+        this._forcesStale    = true;
         this.store           = new ParticleStore(Math.max(count, 32));
         for (let i = 0; i < count; i++) this.store.add(this._mkDesc());
     }
@@ -236,6 +237,7 @@ class Simulation {
 
     addParticle(descriptor) {
         this.store.add(descriptor);
+        this._forcesStale = true;
         return this;
     }
 
@@ -245,6 +247,7 @@ class Simulation {
         for (const c of this.constraints) c.onRemove?.(index, last, this.store);
         for (const f of this.forces) f.onRemove?.(index, last, this.store);
         this.store.remove(index);
+        this._forcesStale = true;
         return this;
     }
 
@@ -252,11 +255,13 @@ class Simulation {
 
     addForce(force) {
         this.forces.push(force);
+        this._forcesStale = true;
         return this;
     }
 
     removeForce(force) {
         this.forces = this.forces.filter(f => f !== force);
+        this._forcesStale = true;
         return this;
     }
 
@@ -352,8 +357,16 @@ class Simulation {
     // [recompute conservative forces at new positions]
     // B  v += ½ F/m            (half-kick)
     //
-    // Forces p.fx/fy are initialised to 0 by ParticleStore and reset before
-    // each force evaluation, so the first step correctly uses F=0 for the first B.
+    // The first step, and the first after particles or forces change, evaluates the forces before the first B.
+
+    _computeForces(context) {
+        this.store.resetForces();
+        for (const force of this.forces) {
+            if (force.enabled === false || force.isLangevin) continue;
+            force.apply(this.store, this, context);
+        }
+        this._forcesStale = false;
+    }
 
     step(context = {}) {
         const store = this.store;
@@ -361,6 +374,8 @@ class Simulation {
         const n     = store.count;
         const dt    = this.dt;
         const fconv = this._fconv;
+
+        if (this._forcesStale) this._computeForces(context);
 
         // ── B: first half-kick ───────────────────────────────────────
         for (let i = 0; i < n; i++) {
@@ -395,11 +410,7 @@ class Simulation {
         }
 
         // ── Recompute conservative forces at new positions ────────────
-        store.resetForces();
-        for (const force of this.forces) {
-            if (force.enabled === false || force.isLangevin) continue;
-            force.apply(store, this, context);
-        }
+        this._computeForces(context);
 
         // ── B: second half-kick + guards ─────────────────────────────
         const maxSpeed2 = this.maxSpeed * this.maxSpeed;
@@ -553,14 +564,14 @@ class BerendsenForce {
     apply(store, sim) {
         const { vx, vy, mass, fixed, count } = store;
         const dt = sim?.dt ?? 1;
-        let KE = 0, nFree = 0;
+        let KE = 0;
         for (let i = 0; i < count; i++) {
             if (fixed[i]) continue;
-            nFree++;
             KE += 0.5 * mass[i] * (vx[i] * vx[i] + vy[i] * vy[i]);
         }
         if (KE < 1e-30) return;
-        const KE_target = nFree * KB * this.temperature * FORCE_CONV; // [amu·(Å/fs)²]
+        // The same degrees of freedom Simulation.temperature() divides by, so the thermostat holds the reported temperature.
+        const KE_target = 0.5 * sim.degreesOfFreedom() * KB * this.temperature * FORCE_CONV; // [amu·(Å/fs)²]
         // Exact solution of dT/dt = (T_target − T)/τ - always real and positive,
         // unlike the Euler form (1 + dt/τ·(KE_target/KE − 1)) which can go negative.
         const decay = Math.exp(-dt / this.tau);
@@ -978,6 +989,21 @@ function pairKey(a, b) {
     return a <= b ? `${a}-${b}` : `${b}-${a}`;
 }
 
+// Cross terms keyed 'A-B' in either order, re-keyed by pairKey; a key naming an unknown species, or a pair given twice, throws.
+function normalizePairs(overrides, names) {
+    const known = new Set(names), out = {};
+    for (const [key, value] of Object.entries(overrides)) {
+        const parts = key.split('-');
+        if (parts.length !== 2 || !known.has(parts[0]) || !known.has(parts[1])) {
+            throw new RangeError(`cross term '${key}' must be 'A-B' with A and B among ${[...known].join(', ')}`);
+        }
+        const k = pairKey(parts[0], parts[1]);
+        if (k in out) throw new RangeError(`cross term ${k} is given twice`);
+        out[k] = value;
+    }
+    return out;
+}
+
 // Lorentz-Berthelot: sigma arithmetic, epsilon geometric
 function ljMix(pA, pB) {
     return {
@@ -1002,6 +1028,7 @@ class LJForce {
         if (!Number.isFinite(skin) || skin < 0) throw new RangeError('skin must be finite and non-negative');
         const names = Object.keys(species);
         const n     = names.length;
+        overrides   = normalizePairs(overrides, names);
 
         this._si = Object.fromEntries(names.map((s, i) => [s, i]));
         this._n  = n;
@@ -2485,13 +2512,14 @@ class PackedPairForce {
         for (let a = 0; a < n; a++) {
             for (let p = lStart[a]; p < lStart[a + 1]; p++) {
                 const b = lji[p], tp = ltp[p], dx = lx[a] - lx[b] + (px ? lxs[p] : 0), dy = ly[a] - ly[b] + ls[p];
-                let d2 = dx * dx + dy * dy;
+                const d2 = dx * dx + dy * dy;
                 if (d2 >= rcL2) continue;
-                if (d2 < 3) d2 = 3;
-                const i6 = 1 / (d2 * d2 * d2), c6 = 1 / (rc4 * rcL2);
+                // Below the clamp the force is held at its r² = 3 value, so the energy continues linearly in r².
+                const r2 = d2 < 3 ? 3 : d2, i6 = 1 / (r2 * r2 * r2), c6 = 1 / (rc4 * rcL2);
                 const u = a12[tp] / 12 * i6 * i6 - a6[tp] / 6 * i6;
                 const uc = a12[tp] / 12 * c6 * c6 - a6[tp] / 6 * c6;
-                lj += u - uc + fc[tp] * (d2 - rcL2) / 2;
+                lj += u - uc + fc[tp] * (r2 - rcL2) / 2;
+                if (d2 < 3) lj += (i6 / r2 * (a12[tp] * i6 - a6[tp]) - fc[tp]) * (3 - d2) / 2;
             }
         }
         return { coulomb: coul, lj };
@@ -2500,7 +2528,7 @@ class PackedPairForce {
 
 const MODES = ['potential', 'charge', 'thermo'];
 
-// A_ii = e(selfRadius = 1 A) keeps A positive definite (lambda_min 1.1 on the initial lattice) and sets the capacitance.
+// A_ii = e(selfRadius = 1 A) keeps A positive definite and sets the capacitance.
 // Add before the Coulomb force: the charges it solves make that force the exact derivative of E = U_coul - sum q V.
 // Each solve finds the charges the electrolyte induces at zero potential (s = -A^-1 phi) and each electrode's response to
 // a unit potential (A^-1 1_L, A^-1 1_R); their sums form the 2 x 2 macro capacitance (as LAMMPS fix electrode), from which
@@ -2524,10 +2552,11 @@ class ConstantPotential {
         if (!Number.isInteger(invertEvery) || invertEvery < 0) throw new RangeError('invertEvery must be a non-negative integer');
         if (!Number.isFinite(tolerance) || tolerance <= 0) throw new RangeError('tolerance must be finite and positive');
         if (!Number.isInteger(maxIterations) || maxIterations <= 0) throw new RangeError('maxIterations must be a positive integer');
-        if (!Number.isFinite(selfRadius) || selfRadius < 0) throw new RangeError('selfRadius must be finite and non-negative');
+        if (!Number.isFinite(selfRadius) || selfRadius <= 0) throw new RangeError('selfRadius must be finite and positive');
         if (!['surface', 'all'].includes(sites)) throw new RangeError(`Unknown cpmSites: ${sites}`);
         if (!Number.isFinite(planeLeft) || !Number.isFinite(planeRight)) throw new RangeError('planeLeft and planeRight must be finite');
         if (field && !kspace) throw new RangeError('a finite field needs a k-space solver');
+        if (kspace && kspace.kernel !== coulomb) throw new RangeError('kspace must use the same kernel as coulomb, or the solved charges do not match the forces');
         if (field && mode === 'charge') throw new RangeError("mode 'charge' is not available under a finite field; use 'potential' or 'thermo'");
         this.coulomb       = coulomb;
         this.kspace        = kspace;
@@ -3188,6 +3217,7 @@ class GroupRecenter {
 class MorseForce {
     constructor({ species = {}, cutoffMult = 4.0, minDistMult = 0.3, overrides = {} } = {}) {
         const names = Object.keys(species);
+        overrides = normalizePairs(overrides, names);
         const n     = names.length;
 
         this._si = Object.fromEntries(names.map((s, i) => [s, i]));
@@ -4129,8 +4159,9 @@ class RollingProfile {
 
     // The mean per unit area: span is the box length across the binned axis (the height for an x profile).
     density(group, span) {
-        const out = this.mean(group), area = this.bin * span;
-        for (let b = 0; b < this.bins; b++) out[b] /= area;
+        const out = this.mean(group), last = this.bins - 1;
+        for (let b = 0; b < last; b++) out[b] /= this.bin * span;
+        out[last] /= (this.width - last * this.bin) * span;
         return out;
     }
 }
@@ -4569,6 +4600,7 @@ function resolveForceField(given = {}) {
             throw new RangeError(`forceField.pairs ${key} needs a finite positive sigma and a non-negative epsilon`);
         }
     }
+    normalizePairs(pairs, Object.keys(LJ_INDEX));
     return ff;
 }
 
@@ -4901,12 +4933,6 @@ function createWaterSlab({
         }
     }
     const total = store.count;
-    for (const k of ['x', 'y', 'vx', 'vy', 'fx', 'fy', 'mass', 'charge', 'radius']) {
-        const wide = new Float64Array(store._cap);
-        wide.set(store[k]);
-        store[k] = wide;
-    }
-
     const molId = new Int32Array(total).fill(-1);
     for (let b = 0; b < nW; b++) molId[oIndex[b]] = molId[hIndex[2 * b]] = molId[hIndex[2 * b + 1]] = b;
     const ljType = new Int32Array(total).fill(-1);
@@ -5356,6 +5382,7 @@ function createWaterSlab({
             if (t >= 0) {
                 const r2 = d2 < 3 ? 3 : d2, i6 = 1 / (r2 * r2 * r2);
                 e += cA12[t] / 12 * (i6 * i6 - 1 / (rc6 * rc6)) - cA6[t] / 6 * (i6 - 1 / rc6) + cFc[t] * (r2 - cursorRc2) / 2;
+                if (d2 < 3) e += (i6 / r2 * (cA12[t] * i6 - cA6[t]) - cFc[t]) * (3 - d2) / 2;
             }
             if (store.charge[i] !== 0) e += q * store.charge[i] * cursorKernel.energyR2(d2);
         }
@@ -5623,7 +5650,7 @@ function createEngine({
             const t1 = now();
             sinceDraw += elapsedMs;
             if (ran || dirty) { renderer.draw({ elapsedMs: sinceDraw }); sinceDraw = 0; dirty = false; }
-            if (extraCtx && t - lastProfiles >= PROFILES_MS) { renderer.drawProfiles({ ready: true }); lastProfiles = t; }
+            if (t - lastProfiles >= PROFILES_MS) { renderer.drawProfiles?.({ ready: true }); lastProfiles = t; }
             const t2 = now();
             if (samples.length) post({ type: 'samples', list: samples });
             stats.frames++;
@@ -5678,7 +5705,7 @@ function createEngine({
     async function renderStatic() {
         const bid = buildId, sid = ++staticId;
         profilesReady = false;
-        renderer.drawProfiles({ ready: false });
+        renderer.drawProfiles?.({ ready: false });
         renderer.draw({ elapsedMs: 0 });
         let left = Math.round(STATIC_FS / scene.dt);
         const samples = [];
@@ -5690,7 +5717,7 @@ function createEngine({
         if (samples.length) post({ type: 'samples', list: samples });
         profilesReady = true;
         renderer.draw({ elapsedMs: 0 });
-        renderer.drawProfiles({ ready: profilesReady });
+        renderer.drawProfiles?.({ ready: profilesReady });
         post({ type: 'stats', readout: scene.readout(), speed: 0, simSpeed: 0 });
     }
 
@@ -5739,7 +5766,7 @@ function createEngine({
             if (everyFs) restartObserve();
             post({ type: 'ready' });
             if (reduced) redrawStatic();
-            else { renderer.draw({ elapsedMs: 0 }); renderer.drawProfiles({ ready: true }); start(); }
+            else { renderer.draw({ elapsedMs: 0 }); renderer.drawProfiles?.({ ready: true }); start(); }
         } catch (err) {
             if (id === buildId) fail(err);
         }
@@ -5750,7 +5777,7 @@ function createEngine({
         size(view, scene.layout);
         renderer.resize?.({ dpr: view.dpr });
         renderer.draw({ elapsedMs: 0 });
-        renderer.drawProfiles({ ready: profilesReady });
+        renderer.drawProfiles?.({ ready: profilesReady });
     }
 
     function replay(methods) {
@@ -5790,7 +5817,7 @@ function createEngine({
         case 'theme':
             look = { ...look, theme: msg.theme, sizes: msg.sizes };
             renderer?.setTheme?.(look);
-            if (!pending && scene) { renderer.draw({ elapsedMs: 0 }); renderer.drawProfiles({ ready: profilesReady }); }
+            if (!pending && scene) { renderer.draw({ elapsedMs: 0 }); renderer.drawProfiles?.({ ready: profilesReady }); }
             break;
         case 'observe':
             everyFs = msg.everyFs || 0;
@@ -5815,21 +5842,21 @@ const LAYOUT = { boxWidth: 205, boxHeight: 74, minScale: 4, minHeightPx: 440, ma
 const RELAX_STEPS = 500;
 
 const rowCache = new Map();
-function goldRow(auLayers, ljCutoff) {
-    const key = `${auLayers}/${ljCutoff}`;
-    if (!rowCache.has(key)) rowCache.set(key, relaxGoldSlab({ auLayers: 2 * auLayers, ljCutoff }).spacing);
+function goldRow(auLayers, ljCutoff, gold) {
+    const key = `${auLayers}/${ljCutoff}/${gold.epsilon}/${gold.sigma}`;
+    if (!rowCache.has(key)) rowCache.set(key, relaxGoldSlab({ auLayers: 2 * auLayers, ljCutoff, gold }).spacing);
     return rowCache.get(key);
 }
 
 // The box is at most boxWidth wide and drawn at no less than minScale px/Å; its height is a whole number of relaxed
 // gold rows, so the gold starts unstrained. Width and height are computed in Å directly: cssWidth / (cssWidth / boxWidth)
 // can round to just above boxWidth, larger than a stored start.
-function layout({ cssWidth }, limits = {}, { auLayers = 3, ljCutoff = 6 } = {}) {
+function layout({ cssWidth }, limits = {}, { auLayers = 3, ljCutoff = 6, latticeA = null, forceField = {} } = {}) {
     const { boxWidth, boxHeight, minScale, minHeightPx, maxHeightPx } = { ...LAYOUT, ...limits };
     const scale = Math.max(minScale, cssWidth / boxWidth);
     const width = cssWidth >= boxWidth * minScale ? boxWidth : cssWidth / minScale;
     const target = Math.min(maxHeightPx, Math.max(minHeightPx, boxHeight * scale));
-    const row = goldRow(auLayers, ljCutoff);
+    const row = latticeA ?? goldRow(auLayers, ljCutoff, forceField.Au ?? WATER_SLAB_FF.Au);
     const height = Math.round(target / scale / row) * row;
     return { width, height, scale, heightPx: height * scale };
 }
