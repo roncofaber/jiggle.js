@@ -2,32 +2,44 @@
 
 ## [Unreleased]
 
+### Removed
+- The package's `require` entry; Node loads the ESM build with `require`, and `exports` names the types.
+
+### Changed
+- Breaking: `new Simulation()` starts with no particles (`count` defaulted to 60).
+- Breaking: water slab `forceField.pairs` merge key by key with the default pairs, in either key order, instead of replacing them all; the string `'mix'` removes a default pair.
+- Breaking: unknown options throw a `RangeError` naming the key and the accepted ones in `Simulation`, `Simulation.fromMixture` and its groups, `LJForce`, `MorseForce`, `createWaterSlab` and `createElectrodeSlab`; `LJForce` species need a finite `epsilon >= 0` and `sigma > 0`.
+- Breaking: sources follow LAMMPS categories (`src/pair`, `src/bond`, `src/kspace`, `src/fix`, `src/compute`, `src/boundary`), so deep imports from `src/forces`, `src/analysis`, `src/constraints` and `src/boundaries` moved; the package exports are unchanged.
+- `LJForce` and `MorseForce` cross terms apply whichever order their key names the species; a key naming an unknown species, or a pair given twice, throws, as does a water slab `forceField.pairs` entry given in both orders.
+- `createElectrodeSlab` rejects a non-finite `charge`, as an option or in `setCharge`, as the water slab does.
+- `BerendsenForce` targets the degrees of freedom `Simulation.temperature()` divides by.
+- `ConstantPotential` requires `selfRadius > 0` and a `kspace` solver that uses its `coulomb` kernel.
+- `ParticleStore` holds positions, velocities, forces, masses and charges in double precision.
+- Water slab states are version 3 and store the resolved `forceField`; a start must equal the scene's, and the error names the first difference. Version 2 starts still load on the charge check.
+- The electrode modes, charge and potential setters, validators and fluid placement of both slab scenes live in one module.
+
 ### Added
 - `createSystem(input)` builds a `Simulation` from one LAMMPS-style input (`units`, `box`, `boundary`, `timestep`, `forceField`, `atoms`, `pair`, `neighbor`, `velocity`, `fixes`, `seed`); unknown keys throw.
 - `Simulation.energy()` returns `{ kinetic, potential, total }` in kcal/mol.
 - `KCAL_PER_VOLT` (23.0605 kcal/(mol e) per volt).
 - `createElectrodeSlab({ forceField })` takes the same shape as the water slab's, and `ELECTRODE_FF.pairs` (empty); the scene's masses, charges and Lennard-Jones terms come from the resolved `scene.forceField`.
-- Water slab states are version 3 and store the resolved `forceField`; a start must equal the scene's, and the error names the first difference. Version 2 starts still load on the charge check.
-
 - Water slab scenes expose `indices` (store indices per species) and `relativeProfiles()` (bulk-normalised mean profiles and the x range to plot); the renderer draws from them and no longer imports `WATER_SLAB_FF`.
-
-### Changed
-- Breaking: water slab `forceField.pairs` merge key by key with the default pairs, in either key order, instead of replacing them all; the string `'mix'` removes a default pair. Inputs that relied on dropping the default `Au-Na` and `Au-Cl` must set them to `'mix'`.
-- Breaking: `new Simulation()` starts with no particles (`count` defaulted to 60).
-- Unknown options throw a `RangeError` naming the key and the accepted ones in `Simulation`, `Simulation.fromMixture` and its groups, `LJForce`, `MorseForce`, `createWaterSlab` and `createElectrodeSlab`; `LJForce` species need a finite `epsilon >= 0` and `sigma > 0`.
-- `ParticleStore` holds positions, velocities, forces, masses and charges in double precision.
-- `createElectrodeSlab` rejects a non-finite `charge`, as an option or in `setCharge`, as the water slab does.
-- `LJForce` and `MorseForce` cross terms apply whichever order their key names the species; a key naming an unknown species, or a pair given twice, throws, as does a water slab `forceField.pairs` entry given in both orders.
-- `BerendsenForce` targets the degrees of freedom `Simulation.temperature()` divides by.
-- `ConstantPotential` requires `selfRadius > 0` and a `kspace` solver that uses its `coulomb` kernel.
-- The package's `require` entry is gone (Node loads the ESM build with `require`), and `exports` names the types.
-- Sources follow LAMMPS categories (`src/pair`, `src/bond`, `src/kspace`, `src/fix`, `src/compute`, `src/boundary`), so deep imports from `src/forces`, `src/analysis`, `src/constraints` and `src/boundaries` moved; the package exports are unchanged.
+- README with a table of contents, a `WATER_SLAB_FF` table and a reference grouped by LAMMPS category.
 
 ### Fixed
 - `Simulation.step` kicks with the forces at the starting positions on the first step, and after particles or forces are added or removed (it used zero).
 - Inside the close-contact clamp (r² < 3 Å²) the pair and cursor Lennard-Jones energies continue linearly, so they stay consistent with the clamped force.
 - `waterSlabLayout` and mounted water slabs size the box from the scene's gold (`forceField.Au`, `latticeA`), not the default gold.
 - `RollingProfile.density` divides a partial last bin by its own width.
+- Type declarations: `ParticleStore` is a class, `SpringForce` bonds are `[i, j, restLength?]`, and `MouseForce` (`drag`, `dragMax`, `dragThreshold`) and `PackedPairForce` (`ljPairs`) list all their options, with defaults in the doc comments.
+- README: `MouseForce` `dragMax` defaults to `0.1`, and the `LJForce` table lists `cutoff` and `minDistMult`.
+
+### Upgrade notes
+- Pass `count` to `new Simulation()`, or use `addParticle`, `fromMixture` or `createSystem`, where a Simulation relied on 60 default particles.
+- Set a default pair (`'Au-Na'`, `'Au-Cl'`) to `'mix'` in `forceField.pairs` where an input relied on its pairs replacing the defaults.
+- Fix any option that `Simulation`, `LJForce`, `MorseForce`, `createWaterSlab` or `createElectrodeSlab` now rejects; the error names the accepted ones.
+- Load the package with `import`; the `require` entry is gone.
+- Update deep imports from `src/forces`, `src/analysis`, `src/constraints` and `src/boundaries` to `src/pair`, `src/bond`, `src/kspace`, `src/fix`, `src/compute` and `src/boundary`.
 
 ## [0.11.0]
 

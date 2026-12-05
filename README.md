@@ -1,114 +1,233 @@
 # jiggle.js
 
-Composable 2D particle physics for canvas, in LAMMPS "real" units
-(distance Å, time fs, energy kcal/mol, mass amu). BAOAB Langevin
-integrator, cell-list neighbour search, pluggable forces, boundaries,
-and renderers.
+Composable 2D particle physics for the browser, in LAMMPS "real" units (distance Å, time fs, energy kcal/mol, mass amu, charge e). A BAOAB Langevin integrator, cell-list neighbour search, pluggable forces and boundaries, ready-made scenes (water between gold electrodes, with constant-potential control and long-range electrostatics) and canvas renderers. Inputs read like a LAMMPS data file: one explicit model per species, and unknown options throw.
 
-```js
-import { Simulation, SimulationClock, ThermalForce, LJForce, MouseForce, CanvasRenderer } from 'jiggle.js';
+## Install
 
-const sim = Simulation.fromMixture([
-    { species: 'A', count: 40, radiusMin: 1.2, radiusMax: 1.8 },
-    { species: 'B', count: 20, radius: 2.5 },
-], { width: 800, height: 600, dt: 1 });
-
-sim.addForce(new ThermalForce({ temperature: 300, gamma: 0.01 }))
-   .addForce(new LJForce({
-       species: {
-           A: { epsilon: 0.15, sigma: 12 },
-           B: { epsilon: 0.10, sigma:  8 },
-       },
-       cutoffMult: 2.5,
-   }))
-   .addForce(new MouseForce({ dist: 120, strength: 0.06 }));
-
-const clock = new SimulationClock({ stepsPerSecond: 60 });
-const renderer = new CanvasRenderer(canvas, {
-    colorMap: { A: 'rgba(0,212,176,', B: 'rgba(220,100,60,' },
-    linkDist: 28,
-    scale: 3,
-});
-
-function loop(now) {
-    const steps = clock.tick(now);
-    for (let i = 0; i < steps; i++) sim.step();
-    renderer.render(sim.store, mousePixels, sim);
-    requestAnimationFrame(loop);
-}
-requestAnimationFrame(loop);
-```
-
-## Mount a scene
-
-`mount` runs a scene on a canvas, with the frame loop, pausing, resizing and the mouse handled for you:
+Copy `dist/jiggle.esm.js` into your site and import it. That one ES module is the whole library and also starts its own worker, so nothing else is needed:
 
 ```js
 import { mount } from './jiggle.esm.js';
-const sim = mount(document.querySelector('canvas'), { scene: 'waterSlab', options: { potential: 9.2 } });
+mount(document.querySelector('canvas'), { scene: 'waterSlab', options: { potential: 9.2 } });
+```
+
+- npm: `npm install jiggle.js`, then `import { createSystem } from 'jiggle.js'`. The package is ESM only (there is no `require` entry).
+- Bundlers (Vite, webpack): a bundler that inlines jiggle into an app chunk cannot start the worker from jiggle's own file; see [Worker](#mount-a-scene) for the `jiggle.js/worker` entry.
+- Script tag: `dist/jiggle.umd.js` defines a global `Jiggle`; it runs scenes on the main thread.
+
+## Contents
+
+- [Mount a scene](#mount-a-scene)
+- [The water slab](#the-water-slab)
+- [The electrode slab](#the-electrode-slab)
+- [Building a system](#building-a-system)
+- [Reference](#reference)
+  - [Simulation and ParticleStore](#simulation-and-particlestore)
+  - [Forces by LAMMPS category](#forces-by-lammps-category)
+  - [Renderers](#renderers)
+  - [Analysis](#analysis)
+  - [Units and constants](#units-and-constants)
+- [Development](#development)
+
+## Mount a scene
+
+`mount` runs a scene on a canvas, with the frame loop, pausing, resizing and the mouse handled for you, and returns a handle:
+
+```js
+import { mount } from './jiggle.esm.js';
+const handle = mount(document.querySelector('canvas'), { scene: 'waterSlab', options: { potential: 9.2 } });
 ```
 
 - Time: `speed` is simulated fs per real second (default 600). Each display frame runs the fixed steps owed for the real time that passed, so the simulation advances at the same pace at 30, 60 or 144 Hz. Stepping is capped at `budgetMs` per frame (default 20): a device that cannot keep up runs in slow motion, and the `stats` event reports the achieved `simSpeed` in ps/s. After a stall or a hidden tab it carries on without catching up.
 - Worker: where the browser allows it (module workers and `transferControlToOffscreen`), the scene runs in a worker started from jiggle's own file, so a site still copies only `jiggle.esm.js`. A bundler that inlines jiggle into an app chunk breaks that: there, start the worker entry yourself with `worker: () => new Worker(new URL('jiggle.js/worker', import.meta.url), { type: 'module' })`, a form Vite and webpack both bundle, or point `workerUrl` at a copy of `dist/jiggle.worker.js`. A worker that fails to start, a canvas that already has a 2D context, and the UMD build run on the main thread instead. A worker that fails after taking the canvases leaves copies in their place (same attributes, new elements): read `handle.canvas` rather than keeping the old one.
 - Sizing: a canvas with no width (hidden) is built once it gets one; width changes rebuild the scene, device pixel ratio changes (zoom, another screen) only resize it.
-- Scenes: `'waterSlab'` is built in; `options` are `createWaterSlab` options plus `start` (a URL or an `exportState()` object), `layout` limits, `sampleEveryFs` and `profileWindowFs` (concentration profiles in simulated time) and `rampKPerPs` (temperature ramp). Any other value of `scene` is the URL of a module exporting `createScene(options, view)`; see `MountScene` in the type declarations.
-- Renderer: the water slab is drawn by `createWaterSlabRenderer` (also usable on its own), themed with `renderer: { theme, sizes }` over `WATER_SLAB_THEME` and `WATER_SLAB_SIZES`, and restyled while running with `sim.setTheme({ theme, sizes })`; the sizes `shadow` (hard offset shadow), `wobble` (hand-drawn outlines, four variants per species) and `hatch` (hatched gold) are off by default; `canvases: { profiles }` adds a concentration-profile strip.
+- Scenes: `'waterSlab'` is built in; `options` are [`createWaterSlab` options](#options) plus `start` (a URL or an `exportState()` object), `layout` limits, `sampleEveryFs` and `profileWindowFs` (concentration profiles in simulated time) and `rampKPerPs` (temperature ramp). Any other value of `scene` is the URL of a module exporting `createScene(options, view)`; see `MountScene` in the type declarations.
+- Renderer: the water slab is drawn by `createWaterSlabRenderer` (also usable on its own), themed with `renderer: { theme, sizes }` over `WATER_SLAB_THEME` and `WATER_SLAB_SIZES`, and restyled while running with `handle.setTheme({ theme, sizes })`; the sizes `shadow` (hard offset shadow), `wobble` (hand-drawn outlines, four variants per species) and `hatch` (hatched gold) are off by default; `canvases: { profiles }` adds a concentration-profile strip.
 - Handle: `call('setPotential', v)`, `call('setTemperature', T)` and `call('setCursorCharge', q)` reach the scene and are replayed after a rebuild; `set('speed', fsPerS)`; `observe(everyFs, fn)` for samples of temperature and energies; `on('ready' | 'layout' | 'stats' | 'warning' | 'error', fn)`; `probe(x, y)`, `pause()`, `resume()`, `setTheme({ theme, sizes })`, `rebuild()`, `destroy()`. `pointer: { filter }` turns the mouse probe off where the filter returns false; `prefers-reduced-motion` draws one frame after 8 ps instead of animating.
 
-## Simulation
+## The water slab
+
+`createWaterSlab` is the research scene behind the site's hero: explicit rigid two-dimensional water and NaCl between two gold electrodes, with the potential difference (or the charge) as the control variable. Use it through `mount`, or build the scene yourself:
 
 ```js
-const sim  = new Simulation({ count: 75, width: 800, height: 600 }); // count defaults to 0
-const mix  = Simulation.fromMixture([{ species: 'A', count: 40, radiusMin: 1, radiusMax: 4 }], { width: 800, height: 600, dt: 1 });
-const ring = Simulation.fromRing(24, { radius: 200, particleRadius: 2 });
-const grid = Simulation.fromGrid(6, 4, { spacing: 30, particleRadius: 2 });
+import { createWaterSlab } from 'jiggle.js';
+
+const scene = createWaterSlab({ width: 205, height: 86, potential: 9.2 });   // potential in kcal/(mol e)
+scene.relax();
+scene.step();
+scene.sample();
+scene.setProbe({ x: 100, y: 40 }, 5);
 ```
 
-| Member | Description |
-|--------|-------------|
-| `sim.step(context?)` | Advance one fixed-`dt` tick (BAOAB) |
-| `sim.resize(width, height)` | Rescale the box and particle positions |
-| `sim.addForce(force)` / `removeForce(force)` | Chainable |
-| `sim.addConstraint(constraint)` / `sim.removeConstraint(constraint)` | Chainable; constraints run after each step |
-| `sim.addParticle(desc)` / `removeParticle(index)` | O(1) removal |
-| `sim.temperature()` | Instantaneous temperature in K, `2 KE / (dof kB)` |
-| `sim.degreesOfFreedom()` | Two per free particle, less two when the box is periodic in x and y and nothing is fixed (the conserved total momentum) |
-| `sim.initVelocities(temperature)` | Chainable Maxwell-Boltzmann velocity initialization in K |
-| `sim.kineticEnergy()` | Total kinetic energy in amu Å²/fs² |
-| `sim.energy()` | `{ kinetic, potential, total }` in kcal/mol |
-| `sim.particleCount` | Live particle count |
-| `sim.store` | Structure-of-arrays backing store |
-| `sim.zeroCOMVelocity` | Subtract COM drift each step (off by default; meaningless with periodic boundaries) |
-| `sim.dt` | Timestep in fs (default `1`) |
-| `sim.maxSpeed` | Per-step speed guard (default `50` Å/fs) |
-| `sim.rng` | Random source of `initVelocities` and the `from*` initialisers; pass `rng: createRng(seed)` to the constructor for a reproducible run |
+### Model
 
-`createRng(seed)` returns a seeded generator (mulberry32) with `random()` in [0, 1) and `gaussian()`; `ThermalForce`, `AndersenForce` and the scenes take one as `rng` (scenes: `seed`), so a run that is given a seed never calls `Math.random`.
+Rigid two-dimensional water (TIP3P geometry, O-H 0.9572 Å and H-O-H 104.52°, charges and O Lennard-Jones from TIP3P-Ewald, Price and Brooks 2004, Lennard-Jones on O only) and NaCl (Joung-Cheatham) between two gold electrodes. The water O charge is -0.498 (0.6 of TIP3P, which keeps two-dimensional water mobile and uniform at `waterDensity = 0.08` Å^-2; H carries -qO / 2) and the ions are at ±0.48, 0.8 of the water's scale as scaled-charge ion models are in 3D. At that ratio the 2.5 mol/kg salt has 0.4-0.5 Na-Cl contacts per ion and few clusters; with ions at the water's own scale it has 1.1-1.2 and about 40% of the ions in clusters of four or more (hero box, 300 K, 150 ps). Waters are rigid bodies (centre of mass and one angle) with Langevin translation and rotation; after every step the O and H sites in `store` are current (H positions are wrapped in y like every site, so take H minus O with the minimum image).
 
-### Charge and fixed particles
+Coulomb is the damped shifted force of Fennell and Gezelter (`DSFKernel`, `coulombAlpha = 0.2` Å^-1 at the 6 Å cutoff, 332.0637 kcal Å/(mol e²), intramolecular pairs excluded); the damping keeps the force error per ion near 10% against an undamped sum, against 21-25% at `2 / coulombCutoff`. Lennard-Jones is shifted in force/r so it is the exact derivative of its energy. `PackedPairForce` evaluates both from cell-sorted Verlet lists (skin 2.5 Å, rebuilt when a site has moved half the skin); the thermostat acts every `thermostatEvery`-th step. The Coulomb pairs inside the cutoff when the list is built are evaluated every step; the rest, the skin shell, can only enter the cutoff during the list's life, and are evaluated every `shellEvery`-th step as an impulse of `shellEvery` times their force, which keeps the integrator time-reversible. `shellEvery: 2` (the default) saves about 5-10% per step; without a thermostat the energy then wanders by 0.1-0.3% of the kinetic energy over 3 ps, against 0.015% with `shellEvery: 1`. The scene needs `height >= 3 * (max(coulombCutoff, ljCutoff) + skin)`.
 
-Particle descriptors and the `ParticleStore.add` method accept `charge` in elementary charge units (e, default `0`) and `fixed` (boolean, default `false`). Fixed particles do not move and are excluded from temperature and kinetic energy. Charges and fixed flags can be changed directly in the store and take effect on the next step.
+Constant potential uses `ConstantPotential` with the DSF kernel: the matrix is `A_ij = DSFKernel.energy(r_ij)` over the charged gold sites, including gold-gold pairs, and the right-hand side includes every charged non-electrode site (water O and H, ions) and the probe, so the forces at the solved charges are exact derivatives of the constant-potential energy. The diagonal is the kernel at `selfRadius = 1` Å (about 234 kcal/(mol e²) at the default damping); it is a capacitance parameter, not the DSF self energy, which is negative and would make `A` indefinite. Charges are re-solved every `cpmEvery` steps (default 1). Each solve gives the charges the electrolyte induces at zero potential and each electrode's response to a unit potential; their sums form a 2 x 2 capacitance matrix, as in LAMMPS `fix electrode`, from which `chargeMode: 'potential'` fixes the potential difference, `'charge'` fixes the left electrode's charge `electrodeCharge` (the right one has the opposite), and `'thermo'` moves the charge as the thermo-potentiostat of Deissenbeck et al. (PRL 2021, LAMMPS `fix electrode/thermo`), which samples the constant-potential ensemble at `temperature` with time constant `thermoTau`. `cpm.charge`, `cpm.potentialDifference` and `cpm.vacuumCapacitance` report the left charge in e, the potential difference in kcal/(mol e) and the empty cell's capacitance in e²/(kcal/mol).
+
+### Options
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `width`, `height` | required | Box size in Å |
+| `dt` | `2` | Timestep in fs (12 fs is six steps; equipartition holds, 4 fs heats the gold) |
+| `temperature` | `300` | Thermostat temperature in K (`setTemperature(T)` changes it) |
+| `thermostat`, `tau` | `'csvr'`, `100` | `'csvr'`: stochastic velocity rescaling (Bussi, Donadio and Parrinello 2007) with time constant `tau` in fs, applied separately to water translation, water rotation, ions and mobile gold; it samples the canonical ensemble while barely perturbing the dynamics. `'langevin'`: per-particle friction and noise (`gamma`, `ionGamma`). `relax` always uses Langevin |
+| `gamma` | `0.005` | Langevin friction of the water (translation and rotation) in fs^-1, with `thermostat: 'langevin'` |
+| `ionGamma` | `0.01` | Langevin friction of ions and mobile gold in fs^-1 |
+| `maxSpeed` | `0.05` | Speed cap in Å/fs (a safeguard; `stats.speedCaps` counts hits) |
+| `waterDensity` | `0.08` | Water molecules per Å^2 of fluid |
+| `pairsPerWater` | `1 / 22` | NaCl ion pairs per water |
+| `forceField` | `WATER_SLAB_FF` | Charges, masses and Lennard-Jones terms per species, and explicit cross terms (see above); a stored start must have been made with the same force field (version 3) or charges (version 2) |
+| `coulombCutoff`, `ljCutoff` | `6` | Cutoffs in Å |
+| `coulombAlpha` | `0.2` | DSF damping in Å^-1 |
+| `coulomb` | `'dsf'` | `'dsf'`, `'ewald'` or `'pppm'` (see [Long-range electrostatics](#long-range-electrostatics)) |
+| `accuracy`, `pppmOrder`, `pppmMesh` | `1e-5`, `5`, `null` | Relative force accuracy of `'ewald'` and `'pppm'`; PPPM assignment order and mesh `[mx, my]` (`null`: the coarsest that meets `accuracy`) |
+| `skin`, `shellEvery`, `thermostatEvery` | `2.5`, `2`, `6` | List skin in Å, steps between skin-shell Coulomb evaluations (`1` is exact), steps between thermostat applications |
+| `auLayers`, `electrodeMode`, `charge` | as `createElectrodeSlab` | Gold layers per electrode, anchoring (`'anchored'`, `'frozen'`, `'recenter'`) and uniform surface charge |
+| `latticeA` | relaxed | Gold row spacing in Å; defaults to `relaxGoldSlab({ auLayers: 2 * auLayers, ljCutoff, gold: forceField.Au }).spacing` (2.9403 Å for 3 layers and a 6 Å cutoff) |
+| `chargeMode` | `'potential'` | `'uniform'`, `'potential'`, `'charge'` or `'thermo'` (see above) |
+| `potential`, `cpmEvery`, `cpmSites` | `0`, `1`, `'surface'` | As `createElectrodeSlab` |
+| `electrodeCharge`, `thermoTau` | `0`, `100` | Left electrode charge in e for `'charge'`; thermo-potentiostat time constant in fs |
+| `cpmInvertEvery` | `0` | Steps between Cholesky factorizations of the constant-potential matrix, which every charge update in between reuses (refactored at once when the charged sites change); the charges then lag the gold motion slightly, so the gold forces are no longer exact derivatives. `0` solves iteratively at every update |
+| `selfRadius` | `1.0` | Å; the constant-potential diagonal is the DSF kernel at this distance (about 234 kcal/(mol e²) at 1 Å with the default DSF damping). It sets the capacitance: a larger radius lowers the diagonal and raises the charge per volt, a smaller one the reverse |
+| `cursorSigma`, `cursorEpsilon` | `4.0`, `3.0` | Lennard-Jones size in Å and well depth in kcal/mol of the cursor, mixed with every species by Lorentz-Berthelot (gold included); `cursorSigma` also sets how big the cursor is drawn. The repulsive core `sigma_ij 2^(1/6)` must stay inside `cursorCutoff`, which must not exceed `height / 2` |
+| `cursorCharge`, `cursorCutoff` | `1`, `8` | Cursor charge in e, and the cutoff in Å of all its Coulomb (damped shifted force, `alpha = 2 / cursorCutoff`) and Lennard-Jones (shifted force) pairs; the same for every species |
+| `cursorGrowSteps` | `40` | Steps over which the cursor's sigma and charge grow from zero after `setProbe` activates it (epsilon stays full, so with Lorentz mixing each pair starts at half its partner's sigma), so that it does not blast the molecules it appears on; `0` switches it on at full size |
+| `ionBin`, `waterBin`, `window` | `1.0`, `0.5`, `900` | Profile bins and window |
+| `start`, `healSteps` | `null`, `500` if cropped, else `0` | A stored state from `exportState()` and the length of the soft heal (steps of 0.5 fs) |
+| `seed` | random | Seed of all the scene's randomness |
+
+### Force field
+
+The model is the `forceField` option, an object of explicit values like a LAMMPS data file. `WATER_SLAB_FF` holds the defaults (kcal/mol, Å, amu, e):
+
+| Species | `epsilon` | `sigma` | `mass` | `q` |
+|---------|-----------|---------|--------|-----|
+| `Au` | `5.29` | `2.629` | `196.97` | |
+| `Na` | `0.08744` | `2.4393` | `22.99` | `+0.48` |
+| `Cl` | `0.03559` | `4.4777` | `35.45` | `-0.48` |
+| `water` | `0.102` | `3.188` | TIP3P | `qO = -0.498` |
+
+| Pair | `epsilon` | `sigma` |
+|------|-----------|---------|
+| `Au-Na` | `0.010` | `3.735` |
+| `Au-Cl` | `5.50` | `2.612` |
+
+- Entries replace the default entry whole: `Au: { epsilon, sigma, mass }`, `Na` and `Cl`: `{ epsilon, sigma, mass, q }` (`Cl.q` must be `-Na.q`, since the liquid is kept neutral by ion counts), `water: { qO, epsilon, sigma }` (TIP3P geometry and masses).
+- `pairs` merge key by key with the default pairs: explicit Lennard-Jones cross terms keyed by two of the sites `Au`, `Na`, `Cl`, `O` in either order, so `{ 'Na-Au': { epsilon, sigma } }` replaces the default `Au-Na` and keeps `Au-Cl`. The string `'mix'` removes a default pair so it mixes by Lorentz-Berthelot, as every pair not listed does. A pair given in both key orders throws.
+- `scene.forceField` is the resolved model.
 
 ```js
-const i = sim.store.add({ x: 20, y: 30, charge: -1, fixed: true });
-sim.store.fixed[i] = 0;
+// Au-Cl mixes again; the ions are at +-0.6 e.
+createWaterSlab({ width: 205, height: 86, forceField: {
+    Na: { ...WATER_SLAB_FF.Na, q: 0.6 }, Cl: { ...WATER_SLAB_FF.Cl, q: -0.6 },
+    pairs: { 'Au-Cl': 'mix' },
+} });
 ```
 
-### Particle store fields
+Gold-ion Lennard-Jones terms are explicit, not mixed: Lorentz-Berthelot mixing gets ion adsorption on gold wrong (Roncoroni et al., J. Chem. Phys. 2026). `AU_ION_3D` holds that paper's terms for Joung-Cheatham ions, fitted in 3D to MLIP adsorption free energies (Au-Na epsilon 0.010 kcal/mol, sigma 3.735 Å; Au-Cl 3.152, 2.750). `AU_ION_2D`, the default `pairs` of `WATER_SLAB_FF`, refits them for this 2D scene: with water and ion charges both scaled by 0.6 and a 2D gold slab, Au-Cl binds about half as strongly as in 3D. The fit samples the free energy of one ion against its x distance from the surface layer by umbrella sampling (frozen, uncharged gold, 298 K, 0.25 Å windows, WHAM) and applies the paper's first-order correction (the change of the laterally Boltzmann-averaged ion-slab Lennard-Jones energy) to match the 3D profiles of `AU_ION_3D`. Na keeps its 3D terms (free energy within 0.8 kcal/mol rms of the 3D profile, no contact adsorption); Au-Cl becomes epsilon 5.50 kcal/mol, sigma 2.612 Å (contact minimum -8.0 kcal/mol at 2.58 Å against -8.4 at 2.64 Å in 3D). The fit used the earlier DSF damping `alpha = 1/3` Å^-1 and ions at ±0.6, and was not redone for the default 0.2 and ±0.48. `scene.setBias(fn)` adds external forces after the pair forces, as the umbrella restraint does.
 
-`sim.store` exposes typed arrays plus `count`. Positions are in Å, velocities
-in Å/fs.
+The two electrodes are the halves of one gold slab of `2 * auLayers` layers that continues through the x boundary: the layers alternate by half a row (ABAB stacking) across the whole slab, the back layers of the two electrodes included, and they sit at the layer gaps of the relaxed slab. `relaxGoldSlab({ auLayers, ljCutoff, spacing })` gives that geometry: the minimum of the bare slab's energy with the scene's shifted-force Lennard-Jones, rows periodic along y, as `{ spacing, gaps, energy }` (Å, Å between consecutive layers, kcal/mol per atom). With `spacing` null the row spacing is optimised too (a cell relaxation along the surface); otherwise only the layer gaps relax.
 
-| Field | Description |
-|-------|-------------|
-| `x`, `y` | Position (Å) |
-| `vx`, `vy` | Velocity (Å/fs) |
-| `fx`, `fy` | Accumulated force (zeroed each step) |
-| `radius` | Radius in Å |
-| `mass` | Mass in amu |
-| `charge` | Charge in e |
-| `fixed` | `1` for a fixed particle, otherwise `0` |
-| `species` | String label (default `'default'`) |
+### Stored states
+
+A scene starts from a stored, pre-equilibrated state when `start` is given, which skips the hundreds of picoseconds an electric double layer needs to form. `scene.exportState()` returns a JSON-serialisable object (format version 3, box, `latticeA`, `auLayers`, `charges` of Na, Cl and water O, the resolved `forceField`, `electrodeMode`, each water as centre of mass x, y and angle, each ion as species, x, y; rounded to 0.001 Å and 0.001 rad; no gold and no velocities). `createWaterSlab({ width, height, start })` accepts any `width <= start.width` and `height <= start.height` and throws a `RangeError` for a larger box or a start made with a different `latticeA`, `auLayers`, `forceField` (version 3; the error names the first differing path, such as `forceField.Na.mass`) or format version. Version 2 starts, which carry no force field, are still accepted and checked on charges only. The left half of the new box keeps `[0, width / 2)` of the start and the right half takes `[start.width - width / 2, start.width)`, so each electrode keeps its own interface and double layer and the seam falls in the liquid; in y the window `[0, height)` is taken. Molecules are kept by centre of mass; gold is regenerated for the new height; a water or ion is removed when it is closer than 0.7 of the Lorentz-mixed Lennard-Jones sigma to gold or to a heavier site of another molecule (O for water), taking the minimum image in y, removing waters before ions. Ions of the surplus species nearest the middle of the box are then removed until the liquid is neutral, a soft `relax(healSteps)` smooths the seams, and velocities are drawn at `temperature`. A start used at its own size is not healed. The gold row count is `round(height / latticeA)`, so the gold is unstrained only when `height` is a whole number of `latticeA` (25 rows are 73.508 Å); for other heights the rows are stretched or squeezed to fit, and a cropped start's interface registry with the gold shifts along y, which the heal absorbs.
+
+### Stepping and control
+
+The scene owns its stepping: `scene.step()` (also `scene.sim.step()`) runs its own rigid-body integrator, thermostat and pair forces, so `scene.sim.addForce` does not apply. To add forces use `scene.setBias(fn)`, called after the pair forces of every force evaluation as `fn(store, sim)`, as the umbrella restraint does (`harmonicRestraint` makes one).
+
+The scene exposes `sim`, `store`, `coulomb` (the `DSFKernel`, or the `EwaldKernel` with `'ewald'` and `'pppm'`; its `probe` and `probeKernel` carry the cursor into the constant-potential solve), `pairs`, `cpm`, `thermostat`, `profiles` (`water` counts O in group `'W'`, `ions` has `'Na'` and `'Cl'`), `water` (`o`, `h` with `h[2m]` and `h[2m + 1]` the H of molecule `m`, and the centre of mass, angle and velocities of each body), `stats`, `electrodes`, `surfXL`, `surfXR` and `timeFs`. Water sites have `fixed = 1` in `store` because they are integrated as bodies. `step()` advances one `dt` (also available as `sim.step()`); `setProbe({ x, y }, steps = 1)` activates the cursor and pins it to the point (at once when it is first activated, afterwards moving linearly there over `steps` steps, so a frame of n steps passes `n`), or removes it with `null`. The cursor is an extra site (`scene.cursor`: `index`, `sigma`, `active`, `x`, `y`; species `'P'`) that exerts and feels nothing when inactive; when active it acts on every site through the same Lennard-Jones and Coulomb as the rest of the system with its own `cursorCutoff`, but its position is kinematic: forces on it are discarded and it is not thermostatted or counted in any temperature, profile or `exportState`. Its charge is part of the constant-potential right-hand side, so the electrodes respond to it, and the solve happens at the next force pass, not in `setProbe`. A cursor driven faster than `maxSpeed` outruns the molecules it pushes and trips the speed cap, so raise `maxSpeed` (0.2 Å/fs) for fast mouse sweeps; `setCursorCharge(q)` changes the cursor charge in e (it also scales with the growth after activation); `setTemperature(T)` sets the thermostat target in K; `setCharge`, `setPotential`, `setCpmSites`, `setElectrodeMode` and `relax(steps = 3000)` behave as in `createElectrodeSlab`, and `setElectrodeCharge(Q)` sets the left charge in `'charge'` mode; `exportState()` returns the stored state described above; `kinetic()`, `temperatures()` and `potentialEnergy()` (pairs, constant-potential energy, cursor and, with `'ewald'` or `'pppm'`, the reciprocal, self, background and field terms, kcal/mol) report diagnostics. `energy()` returns `{ kinetic, potential, heat, work, conserved, epoch }`: `heat` is the energy the thermostats added, `work` the energy the moving cursor added, and `conserved = kinetic + potential - heat - work` stays constant up to integration error while `epoch`, which counts discrete changes (settings, the cursor appearing, growing or leaving, `relax`), stays the same; it leaves out `setBias` forces and holds for charges solved every step. `sample()` adds a sample to `profiles.ions`, `profiles.water` and `profiles.charge` (the charge of every site but the cursor, per `waterBin`) and records the left electrode charge; `potentialProfile()` returns the mean potential across x over the window in kcal/(mol e), the model's own DSF potential averaged over y, so exact up to the binning (with `'dsf'` it shows no macroscopic potential drop, since the DSF interaction ends at the cutoff; a Poisson potential does not exist for 1/r pairs in a 2D slice; with `'ewald'` or `'pppm'` it is the full periodic potential, field included, with the two gold halves at `+potential / 2` and `-potential / 2`, so it shows the drop); `capacitance()` returns `var(Q) / kT` of the left electrode over the window in e²/(kcal/mol) in `'potential'` and `'thermo'` modes, else `null`. `ConstantPotential` accepts any kernel with `rc`, `rc2`, `probe`, `energy(r)` and `energyR2(r2)`.
+
+### Units
+
+Everything is in the units of LAMMPS "real": Å, fs, amu, kcal/mol, e. The electrode `potential` is in kcal/(mol e); multiply volts by `KCAL_PER_VOLT` (23.0605), so a 0.4 V difference is `potential: 0.4 * KCAL_PER_VOLT`. `electrodeCharge` and `charge` are in e (the latter per surface atom). Concentration: molality = 55.51 x `pairsPerWater`, so the default `1 / 22` is 2.5 mol/kg. `scene.timeFs` is simulated time in fs.
+
+### Long-range electrostatics
+
+As LAMMPS's `kspace_style`, the water slab offers three Coulomb solvers, chosen per run with `coulomb`:
+
+- `'dsf'` (default): the damped shifted force in the walled slab. Short-ranged and cheapest; no macroscopic field, so the potential drop between the electrodes is not resolved. Use it for speed and qualitative structure.
+- `'ewald'`: the Ewald sum over the box periodic in x and y, by direct summation over k-vectors. The reference: exact to `accuracy`, but its cost grows with the number of k-vectors times the charges, so it suits small boxes and checks.
+- `'pppm'`: the same sum with the reciprocal part on a mesh (Hockney and Eastwood; B-spline assignment of order `pppmOrder`, optimal influence function, ik-differentiation, so total momentum is conserved). The production long-range solver.
+
+Charges sit in the plane and interact as 1/r, periodic in x and y (a quasi-2D Ewald sum, no dipole correction). `accuracy` is the RMS force error relative to two unit charges 1 Å apart, as in LAMMPS: it sets the splitting `alpha` from `coulombCutoff` (`erfc(alpha rc) = accuracy`), the k-vectors for Ewald, and for PPPM the coarsest power-of-two mesh whose Hockney-Eastwood error estimate meets it (`cpm.kspace.estimatedError`, `mx`, `my`); if none up to 2^18 points does, it throws a `RangeError`. Pairs within a water molecule get the Ewald exclusion correction. The building blocks are exported: `EwaldKernel` (real space), `EwaldForce`, `PPPMForce`, `CoulombPairForce` (real-space pairs for any `Simulation`) and `FiniteFieldForce`.
+
+With a long-range solver the box is periodic in x as well, and the two electrodes are one gold slab that straddles the x boundary, so the cell holds one metal and one liquid. The potential difference is applied by the finite-field method (Dufils, Jeanmairet, Rotenberg, Sprik and Salanne, PRL 2019; LAMMPS `fix electrode` with `ffield`): a uniform field `E` along x (`cpm.field.field`, kcal/(mol Å e)) acts on every charge, so the drop across the cell is `E width`, and the gold charges solve the constant-potential condition with that field. The constant-potential matrix becomes the full periodic pair potential (real space plus a tabulated reciprocal part), solved densely; set `cpmInvertEvery` to reuse its factorization. `chargeMode: 'potential'` fixes `E = potential / width`; `'thermo'` runs the thermo-potentiostat on the electrode charge as with DSF. `electrodeMode: 'recenter'` throws, since the halves are one slab. `'charge'` and `'uniform'` throw: with the field as the control variable, fixing the charge makes the dynamics non-Hamiltonian in this geometry (the cell dipole is not the electrode charge times the width), so the energy is not conserved.
+
+Cost in the hero box (205 x 73.5 Å, 3410 charges, `cpmInvertEvery: 48`, `chargeMode: 'potential'`, Node 24, one core):
+
+| Solver | `coulombCutoff` | `accuracy` | k-vectors or mesh | ms/step |
+|--------|-----------------|------------|-------------------|---------|
+| `'dsf'` | 6 | | | 0.55 |
+| `'dsf'` | 10 | | | 0.92 |
+| `'ewald'` | 6 | 1e-5 | 7490 | 257 |
+| `'ewald'` | 12 | 1e-4 | 1165 | 39 |
+| `'pppm'` | 6 | 1e-5 | 256 x 128 | 9.1 |
+| `'pppm'` | 6 | 1e-4 | 256 x 64 | 4.9 |
+| `'pppm'` | 10 | 1e-5 | 128 x 64 | 4.1 |
+| `'pppm'` | 10 | 1e-4 | 128 x 32 | 3.5 |
+
+As in LAMMPS, a longer real-space cutoff moves work off the mesh: for PPPM a cutoff near 10 Å is the better trade here, and direct Ewald needs one even longer.
+
+### Constant-potential electrodes (DSF and screened Coulomb)
+
+
+`ConstantPotential` gives its charged sites a variable charge (by default the atoms beyond a plane halfway between the outermost gold layer and the next, measured from each electrode's centre of mass and recomputed at every update, so adatoms in the liquid count; all other gold has charge exactly 0; `sites: 'all'` charges every gold atom) so that each electrode is an equipotential at `+dV/2` (left) or `-dV/2` (right) with the electrodes neutral overall. Every `every` steps it rebuilds the matrix over those atoms `A_ij = coulomb.energy(r_ij)` (diagonal: the kernel at `selfRadius`, default 1 Å), adds the electrolyte and probe potential from a cell list, and solves by warm-started conjugate gradients, so the Coulomb forces are exact derivatives of the constant-potential energy. The constructor takes `coulomb`, `left` and `right` (all gold indices of each electrode), `potential`, `every`, `tolerance`, `maxIterations`, `selfRadius`, `sites` (`'surface'` or `'all'`) and, for `'surface'`, `planeLeft` and `planeRight`: the plane offsets from each electrode's mean x (left: halfway between the outer two layers, minus mean x; right: the mirror image). `createElectrodeSlab({ chargeMode: 'potential', potential })` adds it before the Coulomb force. A solve that fails to converge is retried from zero, and if it fails again the previous charges are kept and `failures` is incremented. The scene's gold atoms must not be removed: the force and the probe-repulsion skip cache their indices.
+
+## The electrode slab
+
+`createElectrodeSlab` is the simpler, faster sibling of the water slab: two gold electrodes with a water and NaCl electrolyte of single-site particles, using `SlabBoundary`, Lennard-Jones and screened Coulomb forces, and a Langevin thermostat. The defaults are `dt = 0.75` fs, `gamma = 0.01` fs^-1, opposite charges of `0.5` e per surface atom, and `electrodeMode = 'anchored'`, which fixes the outer gold layers.
+
+It shares its electrode control with the water slab: the same `electrodeMode`, `charge`, `chargeMode` (`'uniform'` and `'potential'` here), `potential`, `cpmEvery` and `cpmSites` options, setters and `ConstantPotential` solve, the same `forceField` shape and the same units (`potential` in kcal/(mol e), `KCAL_PER_VOLT` per volt).
+
+```js
+const electrode = createElectrodeSlab({ width: 160, height: 100 });
+electrode.relax();
+electrode.setCharge(0.5);
+electrode.sim.step();
+electrode.sample();
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `width`, `height` | required | Box size in Å |
+| `dt` | `0.75` | Timestep in fs |
+| `temperature` | `300` | Thermostat temperature in K |
+| `gamma` | `0.01` | Langevin friction in fs^-1 |
+| `waterDensity` | `0.060` | Water number density in Å^-2 |
+| `pairsPerWater` | `1 / 22` | NaCl ion pairs per water particle |
+| `coupling` | `2.0` | Coulomb coupling in kcal/mol |
+| `lambda` | `6.0` | Screening length in Å |
+| `ljCutoff` | `10` | Lennard-Jones cutoff in Å |
+| `ljSkin` | `1.5` | Lennard-Jones Verlet list skin in Å (`0` disables the list) |
+| `auLayers` | `3` | Gold layers per electrode |
+| `forceField` | `ELECTRODE_FF` | Masses, charges and Lennard-Jones terms per species, and cross terms (see below) |
+| `latticeA` | `2.94` | Gold lattice spacing in Å |
+| `electrodeMode` | `'anchored'` | `'anchored'`, `'frozen'`, or `'recenter'` |
+| `charge` | `0.5` | Positive left and negative right surface charge per atom in e |
+| `chargeMode` | `'uniform'` | `'uniform'` fixes the surface charge; `'potential'` solves the charges of the charged gold sites at a set electrode potential |
+| `potential` | `0` | Left minus right electrode potential in kcal/(mol e) when `chargeMode` is `'potential'` (1 V = `KCAL_PER_VOLT` = 23.0605) |
+| `cpmEvery` | `1` | Steps between constant-potential charge updates; charges held between updates make the forces impulses and the energy drift |
+| `cpmSites` | `'surface'` | `'surface'` charges the gold atoms in the liquid-facing layer (recomputed at each update); `'all'` charges every gold atom |
+| `ionBin` | `1.0` | Ion profile bin width in Å |
+| `waterBin` | `0.5` | Water profile bin width in Å |
+| `window` | `900` | Profile window length in samples |
+| `seed` | random | Seed of all the scene's randomness |
+
+The scene exposes `sim`, `store`, `forceField`, `coulomb`, `cpm` (the `ConstantPotential` force in potential mode, else `null`), `thermostat`, `profiles`, `electrodes`, `surfXL`, `surfXR` and `timeFs`; it is stepped with `sim.step()`. `setProbe(p)` sets the `coulomb` probe, `setCharge(q)` updates both electrode surfaces (uniform mode only), `setPotential(dV)` sets the potential difference and re-solves the charges (potential mode only), `setCpmSites(mode)` switches `cpmSites` and re-solves (potential mode only), `setElectrodeMode(mode)` switches anchoring, `relax(steps = 500)` equilibrates with stronger damping, and `sample()` updates the ion and water profiles.
+
+`ELECTRODE_FF` supplies the scene's Lennard-Jones, mass, and charge parameters; the `forceField` option takes the same shape (entries replace whole, `pairs` merge key by key over `ELECTRODE_FF.pairs`, which is empty, and `'mix'` removes a pair), and `scene.forceField` is the resolved model:
+
+| Species | `epsilon` (kcal/mol) | `sigma` (Å) | `mass` (amu) | `q` (e) |
+|---------|----------------------|-------------|--------------|---------|
+| `Na` | `0.08744` | `2.4393` | `22.99` | `+1` |
+| `Cl` | `0.03559` | `4.4777` | `35.45` | `-1` |
+| `W` | `0.102` | `3.188` | `18.015` | `0` |
+| `Au` | `5.29` | `2.629` | `196.97` | `0` |
 
 ## Building a system
 
@@ -157,10 +276,77 @@ const mix = createSystem({
 - `velocity` draws Maxwell-Boltzmann velocities, zeroes the total momentum and rescales so `sim.temperature()` equals the target.
 - `sim.energy()` returns `{ kinetic, potential, total }` in kcal/mol, the potential summed over the enabled forces that have one; `sim.kineticEnergy()` stays in the internal amu Å²/fs².
 
-## SimulationClock
+## Reference
 
-Decouples simulation speed from the display refresh rate: the simulation
-advances `stepsPerSecond × dt` per real second on a 60, 120, or 144 Hz screen.
+### Simulation and ParticleStore
+
+```js
+const sim  = new Simulation({ count: 75, width: 800, height: 600 }); // count defaults to 0
+const mix  = Simulation.fromMixture([{ species: 'A', count: 40, radiusMin: 1, radiusMax: 4 }], { width: 800, height: 600, dt: 1 });
+const ring = Simulation.fromRing(24, { radius: 200, particleRadius: 2 });
+const grid = Simulation.fromGrid(6, 4, { spacing: 30, particleRadius: 2 });
+```
+
+Unknown options throw a `RangeError` naming the accepted ones, in the constructor, `fromMixture` (options and groups), `LJForce` and `MorseForce`.
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `count` | `0` | Particles placed at random |
+| `width`, `height` | `800`, `600` | Box size in Å |
+| `boundary` | `PeriodicBoundary` | See [Boundaries](#boundary-srcboundary) |
+| `dt` | `1` | Timestep in fs |
+| `maxSpeed` | `50` | Per-step speed guard in Å/fs |
+| `rng` | `createRng()` | Random source; pass `createRng(seed)` for a reproducible run |
+
+A `fromMixture` group takes `species`, `count`, `radius` (or `radiusMin` and `radiusMax`, or `radiusSampler`) and `mass`.
+
+| Member | Description |
+|--------|-------------|
+| `sim.step(context?)` | Advance one fixed-`dt` tick (BAOAB) |
+| `sim.resize(width, height)` | Rescale the box and particle positions |
+| `sim.addForce(force)` / `removeForce(force)` | Chainable |
+| `sim.addConstraint(constraint)` / `sim.removeConstraint(constraint)` | Chainable; constraints run after each step |
+| `sim.addParticle(desc)` / `removeParticle(index)` | O(1) removal |
+| `sim.temperature()` | Instantaneous temperature in K, `2 KE / (dof kB)` |
+| `sim.degreesOfFreedom()` | Two per free particle, less two when the box is periodic in x and y and nothing is fixed (the conserved total momentum) |
+| `sim.initVelocities(temperature)` | Chainable Maxwell-Boltzmann velocity initialization in K |
+| `sim.kineticEnergy()` | Total kinetic energy in amu Å²/fs², the integrator's internal units |
+| `sim.energy()` | `{ kinetic, potential, total }` in kcal/mol: the potential sums `potentialEnergy(store, sim)` of every enabled force that has one (a thermostat reservoir is not included) |
+| `sim.particleCount` | Live particle count |
+| `sim.store` | Structure-of-arrays backing store |
+| `sim.zeroCOMVelocity` | Subtract COM drift each step (off by default; meaningless with periodic boundaries) |
+| `sim.dt`, `sim.maxSpeed`, `sim.width`, `sim.height`, `sim.boundary` | The constructor options, as properties |
+| `sim.rng` | Random source of `initVelocities` and the `from*` initialisers |
+
+`createRng(seed)` returns a seeded generator (mulberry32) with `random()` in [0, 1) and `gaussian()`; `ThermalForce`, `AndersenForce` and the scenes take one as `rng` (scenes: `seed`), so a run that is given a seed never calls `Math.random`.
+
+#### Charge and fixed particles
+
+Particle descriptors and the `ParticleStore.add` method accept `charge` in elementary charge units (e, default `0`) and `fixed` (boolean, default `false`). Fixed particles do not move and are excluded from temperature and kinetic energy. Charges and fixed flags can be changed directly in the store and take effect on the next step.
+
+```js
+const i = sim.store.add({ x: 20, y: 30, charge: -1, fixed: true });
+sim.store.fixed[i] = 0;
+```
+
+#### Particle store fields
+
+`sim.store` exposes typed arrays plus `count`. Positions are in Å, velocities in Å/fs.
+
+| Field | Description |
+|-------|-------------|
+| `x`, `y` | Position (Å) |
+| `vx`, `vy` | Velocity (Å/fs) |
+| `fx`, `fy` | Accumulated force (zeroed each step) |
+| `radius` | Radius in Å |
+| `mass` | Mass in amu |
+| `charge` | Charge in e |
+| `fixed` | `1` for a fixed particle, otherwise `0` |
+| `species` | String label (default `'default'`) |
+
+#### SimulationClock
+
+Decouples simulation speed from the display refresh rate: the simulation advances `stepsPerSecond × dt` per real second on a 60, 120, or 144 Hz screen.
 
 ```js
 const clock = new SimulationClock({ stepsPerSecond: 60, maxStepsPerFrame: 5 });
@@ -178,77 +364,17 @@ function loop(now) {
 | `maxStepsPerFrame` | `5` | Catch-up cap after a stall or hidden tab |
 | `maxFrameSeconds` | `0.25` | Clamp for a single frame's elapsed time |
 
-## Constraints
+### Forces by LAMMPS category
 
-Register post-step constraints with `sim.addConstraint(constraint)` and unregister them with `sim.removeConstraint(constraint)`.
+The sources follow LAMMPS's categories: `src/pair`, `src/bond`, `src/kspace`, `src/fix`, `src/compute` and `src/boundary`. Everything is exported from the package root; the folders matter only for deep imports.
 
-### GroupRecenter
+#### pair (`src/pair`)
 
-`GroupRecenter` keeps the mass-weighted center of mass of a group of particle indices at its initial position and removes the group's center-of-mass velocity. It tracks periodic y crossings without introducing a box-sized jump. Particle removal updates group membership and resizing scales the stored references. `offset(store, sim)` returns the current center-of-mass displacement in Å.
+Pair interactions, with the kernels `DSFKernel` and `EwaldKernel`, the real-space parts of the Coulomb solvers (see [Long-range electrostatics](#long-range-electrostatics)).
 
-```js
-const recenter = new GroupRecenter({ indices: [0, 1, 2, 3] });
-sim.addConstraint(recenter);
-```
+##### LJForce
 
-| Option | Description |
-|--------|-------------|
-| `indices` | Particle indices belonging to the group |
-
-## Boundaries
-
-Pass a boundary to the constructor or the `from*` initialisers. Default is
-`PeriodicBoundary`.
-
-| Class | Behavior |
-|-------|----------|
-| `PeriodicBoundary` | Wrap-around with minimum image convention in forces |
-| `ReflectiveBoundary` | Elastic bounce off walls |
-| `AbsorbingBoundary` | Particles that leave the box are removed |
-
-Each boundary declares `periodicX` and `periodicY`; forces and `degreesOfFreedom()` read those rather than the class.
-
-### SlabBoundary
-
-`SlabBoundary` reflects particles at the x walls and wraps them periodically in y. Pair interactions use the minimum-image convention only along y. Its public `resets` counter records each recovery of a non-finite x or y coordinate.
-
-```js
-const sim = new Simulation({ width: 160, height: 100, boundary: new SlabBoundary() });
-```
-
-## Forces
-
-### ThermalForce (Langevin, in the O slot of BAOAB)
-
-Exact Ornstein-Uhlenbeck integrator; fluctuation-dissipation is automatic.
-
-```js
-new ThermalForce({ temperature: 300, gamma: 0.01 })
-```
-
-| Option | Default | Description |
-|--------|---------|-------------|
-| `temperature` | `300` | Target temperature in K |
-| `gamma` | `0.01` | Friction in 1/fs |
-
-### BerendsenForce / AndersenForce / NoseHooverForce
-
-Alternative thermostats (all disabled by default: set `force.enabled = true`).
-
-```js
-const ber = new BerendsenForce({ temperature: 300, tau: 100 }); ber.enabled = true;
-const and = new AndersenForce({ temperature: 300, nu: 0.01 });  and.enabled = true;
-const nh  = new NoseHooverForce({ temperature: 300, tau: 100 }); nh.enabled = true;
-```
-
-Berendsen rescales velocities exponentially (no true canonical ensemble);
-Andersen redraws velocities from Maxwell-Boltzmann at collision rate `nu`;
-Nosé-Hoover is a deterministic chain of `chain` thermostat variables (default `3`; Martyna, Tuckerman and Klein 1996) with time constant `tau`, propagated in `nRespa` sub-steps per O slot (default `4`), each with third-order Suzuki-Yoshida weights. `nh.energy()` is the chain's energy in kcal/mol, so `kinetic + potential + nh.energy()` is conserved.
-
-### LJForce
-
-Lennard-Jones 12-6 with shifted potential (V → 0 at cutoff). Multiple species
-with Lorentz-Berthelot mixing; cell-list neighbour search.
+Lennard-Jones 12-6 with shifted potential (V → 0 at cutoff). Multiple species with Lorentz-Berthelot mixing; cell-list neighbour search.
 
 ```js
 new LJForce({
@@ -263,14 +389,16 @@ new LJForce({
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `species` | `{}` | Per-species `{ epsilon, sigma }` |
+| `species` | `{}` | Per-species `{ epsilon, sigma }` with `epsilon >= 0` and `sigma > 0` |
 | `cutoffMult` | `2.5` | Cutoff as a multiple of σ |
+| `cutoff` | `null` | One cutoff in Å for every pair; overrides `cutoffMult` |
+| `minDistMult` | `0.5` | Closest distance, as a multiple of σ, the force is clamped at |
 | `overrides` | `{}` | Manual cross-pair params, keyed `'A-B'` in either order; a key naming an unknown species, or a pair given twice, throws |
 | `skin` | `0` | Verlet list skin in Å; `0` rebuilds the cell list every step, `> 0` reuses a pair list until a particle moves more than `skin / 2` |
 
 Mixing: `σ_AB = (σ_A + σ_B) / 2`, `ε_AB = √(ε_A × ε_B)`.
 
-### ScreenedCoulomb2DForce
+##### ScreenedCoulomb2DForce
 
 Two-dimensional screened Coulomb interactions between particles with nonzero `charge`: `U = coupling * qi * qj * K0(r / lambda)`. Charges are in e, energies in kcal/mol, and distances in Å. The force uses a shifted-force cutoff at `rcMult * lambda`, where both force and energy go smoothly to zero. Runtime charge changes are used on the next `apply()`.
 
@@ -287,20 +415,57 @@ sim.addForce(coulomb);
 | `rMin` | `1.5` | Minimum distance used by the force table (Å) |
 | `tableSize` | `4096` | Number of intervals in the force table |
 
-### MorseForce
+##### MorseForce
 
-Morse pair potential, same species/mixing API: `{ De, re, a }` per species.
+Morse pair potential, same species/mixing API: `{ De, re, a }` per species, `overrides` for cross terms, `cutoffMult` (default `4`, as a multiple of `re`) and `minDistMult` (default `0.3`, of `re`).
 
-### MouseForce / MouseLJForce
+##### Others
 
-Cursor interaction; both support periodic minimum-image distances. MouseForce
-repels particles from the cursor and can additionally **stir** them: an
-optional drag relaxes nearby particle velocities toward the cursor's velocity
-(exact exponential relaxation, stable at any strength - a stationary cursor
-damps local motion the way a finger in water does).
+`CoulombPairForce({ kernel })` (real-space Coulomb pairs for any `Simulation`, with a `DSFKernel` or `EwaldKernel`), `PackedPairForce` (the water slab's cell-sorted Verlet-list Coulomb and Lennard-Jones evaluation) and `RepulsionForce({ dist, strength, minDistFrac })`.
+
+#### bond (`src/bond`)
+
+`SpringForce({ bonds: [[i, j, restLength?]], stiffness, damping })`: harmonic bonds; a missing rest length is taken from the current positions by `calibrate(store)`.
+
+#### kspace (`src/kspace`)
+
+`EwaldForce` and `PPPMForce`, the reciprocal-space solvers of the water slab's `'ewald'` and `'pppm'` modes; see [Long-range electrostatics](#long-range-electrostatics).
+
+#### fix (`src/fix`)
+
+Fixes act on the particles every step: thermostats, external and cursor forces, constraints and the constant-potential solve.
+
+##### ThermalForce (Langevin, in the O slot of BAOAB)
+
+Exact Ornstein-Uhlenbeck integrator; fluctuation-dissipation is automatic.
 
 ```js
-const mouse = new MouseForce({ dist: 27, strength: 3.0, drag: 2, dragMax: 10 });
+new ThermalForce({ temperature: 300, gamma: 0.01 })
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `temperature` | `300` | Target temperature in K |
+| `gamma` | `0.01` | Friction in 1/fs |
+
+##### BerendsenForce / AndersenForce / NoseHooverForce
+
+Alternative thermostats (all disabled by default: set `force.enabled = true`).
+
+```js
+const ber = new BerendsenForce({ temperature: 300, tau: 100 }); ber.enabled = true;
+const and = new AndersenForce({ temperature: 300, nu: 0.01 });  and.enabled = true;
+const nh  = new NoseHooverForce({ temperature: 300, tau: 100 }); nh.enabled = true;
+```
+
+Berendsen rescales velocities exponentially (no true canonical ensemble); Andersen redraws velocities from Maxwell-Boltzmann at collision rate `nu`; Nosé-Hoover is a deterministic chain of `chain` thermostat variables (default `3`; Martyna, Tuckerman and Klein 1996) with time constant `tau`, propagated in `nRespa` sub-steps per O slot (default `4`), each with third-order Suzuki-Yoshida weights. `nh.energy()` is the chain's energy in kcal/mol, so `kinetic + potential + nh.energy()` is conserved.
+
+##### MouseForce / MouseLJForce
+
+Cursor interaction; both support periodic minimum-image distances. MouseForce repels particles from the cursor and can additionally **stir** them: an optional drag relaxes nearby particle velocities toward the cursor's velocity (exact exponential relaxation, stable at any strength - a stationary cursor damps local motion the way a finger in water does).
+
+```js
+const mouse = new MouseForce({ dist: 27, strength: 3.0, drag: 2, dragMax: 1 });
 canvas.addEventListener('mousemove', e => mouse.setPosition(px, py));   // sim units
 ```
 
@@ -309,14 +474,59 @@ canvas.addEventListener('mousemove', e => mouse.setPosition(px, py));   // sim u
 | `dist` | `120` | Interaction radius (Å) |
 | `strength` | `0.06` | Repulsion strength at the cursor |
 | `drag` | `0` | Stirring relaxation rate (1/fs); `0` disables it |
-| `dragMax` | `10` | Cap on the cursor speed used for the drag (Å/fs) |
+| `dragMax` | `0.1` | Cap on the cursor speed used for the drag (Å/fs) |
+| `dragThreshold` | `0.05` | The drag acts only above this cursor speed (Å/fs) |
 
-### Others
+`MouseLJForce({ epsilon, sigma, cutoffMult })` gives the cursor a Lennard-Jones core instead.
 
-`GravityForce({ gx, gy })`, `AttractorForce`, `VortexForce`, `SpringForce`,
-`RepulsionForce`, `BoundaryForce`, `FlockForce`.
+##### Others
 
-## CanvasRenderer
+`GravityForce({ gx, gy })`, `AttractorForce`, `VortexForce`, `BoundaryForce` and `FlockForce` (simple demo forces), `FiniteFieldForce` (a uniform field along x, as LAMMPS `fix efield`, which the long-range water slab uses for the potential difference), and `ConstantPotential` and `GroupRecenter`, described below.
+
+##### ConstantPotential
+
+`ConstantPotential` is the constant-potential electrode solve; see [Constant-potential electrodes](#constant-potential-electrodes-dsf-and-screened-coulomb).
+
+##### GroupRecenter
+
+A constraint (`sim.addConstraint(constraint)`, `sim.removeConstraint(constraint)`, run after each step): `GroupRecenter` keeps the mass-weighted center of mass of a group of particle indices at its initial position and removes the group's center-of-mass velocity. It tracks periodic y crossings without introducing a box-sized jump. Particle removal updates group membership and resizing scales the stored references. `offset(store, sim)` returns the current center-of-mass displacement in Å.
+
+```js
+const recenter = new GroupRecenter({ indices: [0, 1, 2, 3] });
+sim.addConstraint(recenter);
+```
+
+| Option | Description |
+|--------|-------------|
+| `indices` | Particle indices belonging to the group |
+
+#### compute (`src/compute`)
+
+Measurements: `RollingProfile`, `RadialDistribution`, `MeanSquaredDisplacement`, `wham`, `harmonicRestraint` and the potential helpers `yAveragedKernel` and `potentialProfile`; see [Analysis](#analysis).
+
+#### boundary (`src/boundary`)
+
+Pass a boundary to the constructor or the `from*` initialisers. Default is `PeriodicBoundary`.
+
+| Class | Behavior |
+|-------|----------|
+| `PeriodicBoundary` | Wrap-around with minimum image convention in forces |
+| `ReflectiveBoundary` | Elastic bounce off walls |
+| `AbsorbingBoundary` | Particles that leave the box are removed |
+
+Each boundary declares `periodicX` and `periodicY`; forces and `degreesOfFreedom()` read those rather than the class.
+
+##### SlabBoundary
+
+`SlabBoundary` reflects particles at the x walls and wraps them periodically in y. Pair interactions use the minimum-image convention only along y. Its public `resets` counter records each recovery of a non-finite x or y coordinate.
+
+```js
+const sim = new Simulation({ width: 160, height: 100, boundary: new SlabBoundary() });
+```
+
+### Renderers
+
+#### CanvasRenderer
 
 ```js
 const renderer = new CanvasRenderer(canvas, options);
@@ -340,11 +550,13 @@ renderer.render(sim.store, mousePixels, sim);   // mousePixels: { x, y } in canv
 | `drawLink` | `null` | `(ctx, pi, pj, alpha) => void` - PBC-aware stubs |
 | `drawMouseLink` / `drawMouseNode` | `null` | Custom cursor drawing |
 
-`alpha` is normalized `[0, 1]` (1 at contact, 0 at cutoff). With `dpr > 1`, set
-the canvas backing store to `cssWidth × dpr` - the renderer applies the
-transform internally, so all callbacks keep working in CSS pixels.
+`alpha` is normalized `[0, 1]` (1 at contact, 0 at cutoff). With `dpr > 1`, set the canvas backing store to `cssWidth × dpr` - the renderer applies the transform internally, so all callbacks keep working in CSS pixels.
 
-## RollingProfile
+`createWaterSlabRenderer(ctx, scene, { scale, dpr, theme, sizes, profiles })` draws a water slab scene; the scene supplies `scene.indices` (store indices per species) and `scene.relativeProfiles()` (bulk-normalised profiles), so a renderer needs nothing else of the model. See [Mount a scene](#mount-a-scene) for the themes.
+
+### Analysis
+
+#### RollingProfile
 
 `RollingProfile` accumulates per-group position histograms and returns exact means over the most recent samples. `sample(store, indices)` bins the current particles (only the given store slots, if `indices` is passed), `push(hists)` adds precomputed histograms, `mean(group)` returns a `Float64Array` of counts (or summed weights) per bin and sample, and `density(group, span)` divides it by the bin area `bin * span`, with `span` the box length across the binned axis. `setWindow(window)` changes the window length and resets the buffer.
 
@@ -368,7 +580,7 @@ const sodium = ions.mean('Na');
 | `classify` | required | `(store, i) => group`, or `null` to skip a particle |
 | `weight` | `null` | `(store, i) => value` to bin instead of 1, such as the charge |
 
-## Analysis
+#### Other analysis
 
 | Export | Description |
 |--------|-------------|
@@ -378,144 +590,9 @@ const sodium = ions.mean('Na');
 | `harmonicRestraint({ index, center, k, axis = 'x' })` | A `setBias` function for one particle's coordinate; `center` and `k` can change between steps (to steer it) and `energy(store)` returns the spring energy |
 | `yAveragedKernel(kernel, { bin, height })`, `potentialProfile(charge, table)` | The y-averaged potential of a charge profile, in the kernel's units: `table[m]` is the potential of a unit charge spread over one bin, averaged over y and over a bin `m` bins away |
 
-## Constant-potential electrodes
+### Units and constants
 
-`ConstantPotential` gives its charged sites a variable charge (by default the atoms beyond a plane halfway between the outermost gold layer and the next, measured from each electrode's centre of mass and recomputed at every update, so adatoms in the liquid count; all other gold has charge exactly 0; `sites: 'all'` charges every gold atom) so that each electrode is an equipotential at `+dV/2` (left) or `-dV/2` (right) with the electrodes neutral overall. Every `every` steps it rebuilds the matrix over those atoms `A_ij = coulomb.energy(r_ij)` (diagonal: the kernel at `selfRadius`, default 1 Å), adds the electrolyte and probe potential from a cell list, and solves by warm-started conjugate gradients, so the Coulomb forces are exact derivatives of the constant-potential energy. The constructor takes `coulomb`, `left` and `right` (all gold indices of each electrode), `potential`, `every`, `tolerance`, `maxIterations`, `selfRadius`, `sites` (`'surface'` or `'all'`) and, for `'surface'`, `planeLeft` and `planeRight`: the plane offsets from each electrode's mean x (left: halfway between the outer two layers, minus mean x; right: the mirror image). `createElectrodeSlab({ chargeMode: 'potential', potential })` adds it before the Coulomb force. A solve that fails to converge is retried from zero, and if it fails again the previous charges are kept and `failures` is incremented. The scene's gold atoms must not be removed: the force and the probe-repulsion skip cache their indices.
-
-## Electrode slab scene
-
-`createElectrodeSlab` builds two gold electrodes with a water and NaCl electrolyte, using `SlabBoundary`, Lennard-Jones and screened Coulomb forces, and a Langevin thermostat. The defaults are `dt = 0.75` fs, `gamma = 0.01` fs^-1, opposite charges of `0.5` e per surface atom, and `electrodeMode = 'anchored'`, which fixes the outer gold layers.
-
-```js
-const electrode = createElectrodeSlab({ width: 160, height: 100 });
-electrode.relax();
-electrode.setCharge(0.5);
-electrode.sim.step();
-electrode.sample();
-```
-
-| Option | Default | Description |
-|--------|---------|-------------|
-| `width`, `height` | required | Box size in Å |
-| `dt` | `0.75` | Timestep in fs |
-| `temperature` | `300` | Thermostat temperature in K |
-| `gamma` | `0.01` | Langevin friction in fs^-1 |
-| `waterDensity` | `0.060` | Water number density in Å^-2 |
-| `pairsPerWater` | `1 / 22` | NaCl ion pairs per water particle |
-| `coupling` | `2.0` | Coulomb coupling in kcal/mol |
-| `lambda` | `6.0` | Screening length in Å |
-| `ljCutoff` | `10` | Lennard-Jones cutoff in Å |
-| `ljSkin` | `1.5` | Lennard-Jones Verlet list skin in Å (`0` disables the list) |
-| `auLayers` | `3` | Gold layers per electrode |
-| `latticeA` | `2.94` | Gold lattice spacing in Å |
-| `electrodeMode` | `'anchored'` | `'anchored'`, `'frozen'`, or `'recenter'` |
-| `charge` | `0.5` | Positive left and negative right surface charge per atom in e |
-| `chargeMode` | `'uniform'` | `'uniform'` fixes the surface charge; `'potential'` solves the charges of the charged gold sites at a set electrode potential |
-| `potential` | `0` | Left minus right electrode potential in kcal/(mol e) when `chargeMode` is `'potential'` (1 V = `KCAL_PER_VOLT` = 23.0605) |
-| `cpmEvery` | `1` | Steps between constant-potential charge updates; charges held between updates make the forces impulses and the energy drift |
-| `cpmSites` | `'surface'` | `'surface'` charges the gold atoms in the liquid-facing layer (recomputed at each update); `'all'` charges every gold atom |
-| `ionBin` | `1.0` | Ion profile bin width in Å |
-| `waterBin` | `0.5` | Water profile bin width in Å |
-| `window` | `900` | Profile window length in samples |
-| `seed` | random | Seed of all the scene's randomness |
-
-The scene exposes `sim`, `store`, `coulomb`, `cpm` (the `ConstantPotential` force in potential mode, else `null`), `thermostat`, `profiles`, and `timeFs`. `setCharge(q)` updates both electrode surfaces (uniform mode only), `setPotential(dV)` sets the potential difference and re-solves the charges (potential mode only), `setCpmSites(mode)` switches `cpmSites` and re-solves (potential mode only), `setElectrodeMode(mode)` switches anchoring, `relax(steps = 500)` equilibrates with stronger damping, and `sample()` updates the ion and water profiles.
-
-`ELECTRODE_FF` supplies the scene's Lennard-Jones, mass, and charge parameters; the `forceField` option takes the same shape (entries replace whole, `pairs` merge key by key over `ELECTRODE_FF.pairs`, which is empty, and `'mix'` removes a pair), and `scene.forceField` is the resolved model:
-
-| Species | `epsilon` (kcal/mol) | `sigma` (Å) | `mass` (amu) | `q` (e) |
-|---------|----------------------|-------------|--------------|---------|
-| `Na` | `0.08744` | `2.4393` | `22.99` | `+1` |
-| `Cl` | `0.03559` | `4.4777` | `35.45` | `-1` |
-| `W` | `0.102` | `3.188` | `18.015` | `0` |
-| `Au` | `5.29` | `2.629` | `196.97` | `0` |
-
-## Water slab scene
-
-`createWaterSlab` builds the same two gold electrodes with explicit rigid two-dimensional water (TIP3P geometry, O-H 0.9572 Å and H-O-H 104.52°, charges and O Lennard-Jones from TIP3P-Ewald, Price and Brooks 2004, Lennard-Jones on O only) and NaCl (Joung-Cheatham). The model is the `forceField` option, an object of explicit values like a LAMMPS data file, by default `WATER_SLAB_FF`: water O charge -0.498 (0.6 of TIP3P, which keeps two-dimensional water mobile and uniform at `waterDensity = 0.08` Å^-2; H carries -qO / 2) and ions at ±0.48, 0.8 of the water's scale as scaled-charge ion models are in 3D. At that ratio the 2.5 mol/kg salt has 0.4-0.5 Na-Cl contacts per ion and few clusters; with ions at the water's own scale it has 1.1-1.2 and about 40% of the ions in clusters of four or more (hero box, 300 K, 150 ps). Entries given in `forceField` replace those of `WATER_SLAB_FF` whole, except `pairs`, which merge key by key: `Au: { epsilon, sigma, mass }`, `Na` and `Cl`: `{ epsilon, sigma, mass, q }` (`Cl.q` must be `-Na.q`, since the liquid is kept neutral by ion counts), `water: { qO, epsilon, sigma }` (TIP3P geometry and masses), and `pairs`, explicit Lennard-Jones cross terms keyed by two of the sites `Au`, `Na`, `Cl`, `O` in either order (`{ 'Au-Cl': { epsilon, sigma } }` replaces the default `Au-Cl` and keeps the others; the string `'mix'` removes a default pair so it mixes by Lorentz-Berthelot; pairs not listed mix). `scene.forceField` is the resolved model. Waters are rigid bodies (centre of mass and one angle) with Langevin translation and rotation; after every step the O and H sites in `store` are current (H positions are wrapped in y like every site, so take H minus O with the minimum image).
-
-Coulomb is the damped shifted force of Fennell and Gezelter (`DSFKernel`, `coulombAlpha = 0.2` Å^-1 at the 6 Å cutoff, 332.0637 kcal Å/(mol e²), intramolecular pairs excluded); the damping keeps the force error per ion near 10% against an undamped sum, against 21-25% at `2 / coulombCutoff`. Lennard-Jones is shifted in force/r so it is the exact derivative of its energy. `PackedPairForce` evaluates both from cell-sorted Verlet lists (skin 2.5 Å, rebuilt when a site has moved half the skin); the thermostat acts every `thermostatEvery`-th step. The Coulomb pairs inside the cutoff when the list is built are evaluated every step; the rest, the skin shell, can only enter the cutoff during the list's life, and are evaluated every `shellEvery`-th step as an impulse of `shellEvery` times their force, which keeps the integrator time-reversible. `shellEvery: 2` (the default) saves about 5-10% per step; without a thermostat the energy then wanders by 0.1-0.3% of the kinetic energy over 3 ps, against 0.015% with `shellEvery: 1`. The scene needs `height >= 3 * (max(coulombCutoff, ljCutoff) + skin)`.
-
-Constant potential uses `ConstantPotential` with the DSF kernel: the matrix is `A_ij = DSFKernel.energy(r_ij)` over the charged gold sites, including gold-gold pairs, and the right-hand side includes every charged non-electrode site (water O and H, ions) and the probe, so the forces at the solved charges are exact derivatives of the constant-potential energy. The diagonal is the kernel at `selfRadius = 1` Å (about 234 kcal/(mol e²) at the default damping); it is a capacitance parameter, not the DSF self energy, which is negative and would make `A` indefinite. Charges are re-solved every `cpmEvery` steps (default 1). Each solve gives the charges the electrolyte induces at zero potential and each electrode's response to a unit potential; their sums form a 2 x 2 capacitance matrix, as in LAMMPS `fix electrode`, from which `chargeMode: 'potential'` fixes the potential difference, `'charge'` fixes the left electrode's charge `electrodeCharge` (the right one has the opposite), and `'thermo'` moves the charge as the thermo-potentiostat of Deissenbeck et al. (PRL 2021, LAMMPS `fix electrode/thermo`), which samples the constant-potential ensemble at `temperature` with time constant `thermoTau`. `cpm.charge`, `cpm.potentialDifference` and `cpm.vacuumCapacitance` report the left charge in e, the potential difference in kcal/(mol e) and the empty cell's capacitance in e²/(kcal/mol).
-
-```js
-const scene = createWaterSlab({ width: 205, height: 86, potential: 9.2 });
-scene.relax();
-scene.step();
-scene.sample();
-scene.setProbe({ x: 100, y: 40 }, 5);
-```
-
-| Option | Default | Description |
-|--------|---------|-------------|
-| `width`, `height` | required | Box size in Å |
-| `dt` | `2` | Timestep in fs (12 fs is six steps; equipartition holds, 4 fs heats the gold) |
-| `temperature` | `300` | Thermostat temperature in K (`setTemperature(T)` changes it) |
-| `thermostat`, `tau` | `'csvr'`, `100` | `'csvr'`: stochastic velocity rescaling (Bussi, Donadio and Parrinello 2007) with time constant `tau` in fs, applied separately to water translation, water rotation, ions and mobile gold; it samples the canonical ensemble while barely perturbing the dynamics. `'langevin'`: per-particle friction and noise (`gamma`, `ionGamma`). `relax` always uses Langevin |
-| `gamma` | `0.005` | Langevin friction of the water (translation and rotation) in fs^-1, with `thermostat: 'langevin'` |
-| `ionGamma` | `0.01` | Langevin friction of ions and mobile gold in fs^-1 |
-| `maxSpeed` | `0.05` | Speed cap in Å/fs (a safeguard; `stats.speedCaps` counts hits) |
-| `waterDensity` | `0.08` | Water molecules per Å^2 of fluid |
-| `pairsPerWater` | `1 / 22` | NaCl ion pairs per water |
-| `forceField` | `WATER_SLAB_FF` | Charges, masses and Lennard-Jones terms per species, and explicit cross terms (see above); a stored start must have been made with the same force field (version 3) or charges (version 2) |
-| `coulombCutoff`, `ljCutoff` | `6` | Cutoffs in Å |
-| `coulombAlpha` | `0.2` | DSF damping in Å^-1 |
-| `coulomb` | `'dsf'` | `'dsf'`, `'ewald'` or `'pppm'` (see [Long-range electrostatics](#long-range-electrostatics)) |
-| `accuracy`, `pppmOrder`, `pppmMesh` | `1e-5`, `5`, `null` | Relative force accuracy of `'ewald'` and `'pppm'`; PPPM assignment order and mesh `[mx, my]` (`null`: the coarsest that meets `accuracy`) |
-| `skin`, `shellEvery`, `thermostatEvery` | `2.5`, `2`, `6` | List skin in Å, steps between skin-shell Coulomb evaluations (`1` is exact), steps between thermostat applications |
-| `auLayers`, `electrodeMode`, `charge` | as `createElectrodeSlab` | Gold layers per electrode, anchoring (`'anchored'`, `'frozen'`, `'recenter'`) and uniform surface charge |
-| `latticeA` | relaxed | Gold row spacing in Å; defaults to `relaxGoldSlab({ auLayers: 2 * auLayers, ljCutoff, gold: forceField.Au }).spacing` (2.9403 Å for 3 layers and a 6 Å cutoff) |
-| `chargeMode` | `'potential'` | `'uniform'`, `'potential'`, `'charge'` or `'thermo'` (see above) |
-| `potential`, `cpmEvery`, `cpmSites` | `0`, `1`, `'surface'` | As `createElectrodeSlab` |
-| `electrodeCharge`, `thermoTau` | `0`, `100` | Left electrode charge in e for `'charge'`; thermo-potentiostat time constant in fs |
-| `cpmInvertEvery` | `0` | Steps between Cholesky factorizations of the constant-potential matrix, which every charge update in between reuses (refactored at once when the charged sites change); the charges then lag the gold motion slightly, so the gold forces are no longer exact derivatives. `0` solves iteratively at every update |
-| `selfRadius` | `1.0` | Å; the constant-potential diagonal is the DSF kernel at this distance (about 234 kcal/(mol e²) at 1 Å with the default DSF damping). It sets the capacitance: a larger radius lowers the diagonal and raises the charge per volt, a smaller one the reverse |
-| `cursorSigma`, `cursorEpsilon` | `4.0`, `3.0` | Lennard-Jones size in Å and well depth in kcal/mol of the cursor, mixed with every species by Lorentz-Berthelot (gold included); `cursorSigma` also sets how big the cursor is drawn. The repulsive core `sigma_ij 2^(1/6)` must stay inside `cursorCutoff`, which must not exceed `height / 2` |
-| `cursorCharge`, `cursorCutoff` | `1`, `8` | Cursor charge in e, and the cutoff in Å of all its Coulomb (damped shifted force, `alpha = 2 / cursorCutoff`) and Lennard-Jones (shifted force) pairs; the same for every species |
-| `cursorGrowSteps` | `40` | Steps over which the cursor's sigma and charge grow from zero after `setProbe` activates it (epsilon stays full, so with Lorentz mixing each pair starts at half its partner's sigma), so that it does not blast the molecules it appears on; `0` switches it on at full size |
-| `ionBin`, `waterBin`, `window` | `1.0`, `0.5`, `900` | Profile bins and window |
-| `start`, `healSteps` | `null`, `500` if cropped, else `0` | A stored state from `exportState()` and the length of the soft heal (steps of 0.5 fs) |
-| `seed` | random | Seed of all the scene's randomness |
-
-A scene starts from a stored, pre-equilibrated state when `start` is given, which skips the hundreds of picoseconds an electric double layer needs to form. `scene.exportState()` returns a JSON-serialisable object (format version 3, box, `latticeA`, `auLayers`, `charges` of Na, Cl and water O, the resolved `forceField`, `electrodeMode`, each water as centre of mass x, y and angle, each ion as species, x, y; rounded to 0.001 Å and 0.001 rad; no gold and no velocities). `createWaterSlab({ width, height, start })` accepts any `width <= start.width` and `height <= start.height` and throws a `RangeError` for a larger box or a start made with a different `latticeA`, `auLayers`, `forceField` (version 3; the error names the first differing path, such as `forceField.Na.mass`) or format version. Version 2 starts, which carry no force field, are still accepted and checked on charges only. The left half of the new box keeps `[0, width / 2)` of the start and the right half takes `[start.width - width / 2, start.width)`, so each electrode keeps its own interface and double layer and the seam falls in the liquid; in y the window `[0, height)` is taken. Molecules are kept by centre of mass; gold is regenerated for the new height; a water or ion is removed when it is closer than 0.7 of the Lorentz-mixed Lennard-Jones sigma to gold or to a heavier site of another molecule (O for water), taking the minimum image in y, removing waters before ions. Ions of the surplus species nearest the middle of the box are then removed until the liquid is neutral, a soft `relax(healSteps)` smooths the seams, and velocities are drawn at `temperature`. A start used at its own size is not healed. The gold row count is `round(height / latticeA)`, so the gold is unstrained only when `height` is a whole number of `latticeA` (25 rows are 73.508 Å); for other heights the rows are stretched or squeezed to fit, and a cropped start's interface registry with the gold shifts along y, which the heal absorbs.
-
-Gold-ion Lennard-Jones terms are explicit, not mixed: Lorentz-Berthelot mixing gets ion adsorption on gold wrong (Roncoroni et al., J. Chem. Phys. 2026). `AU_ION_3D` holds that paper's terms for Joung-Cheatham ions, fitted in 3D to MLIP adsorption free energies (Au-Na epsilon 0.010 kcal/mol, sigma 3.735 Å; Au-Cl 3.152, 2.750). `AU_ION_2D`, the default `pairs` of `WATER_SLAB_FF`, refits them for this 2D scene: with water and ion charges both scaled by 0.6 and a 2D gold slab, Au-Cl binds about half as strongly as in 3D. The fit samples the free energy of one ion against its x distance from the surface layer by umbrella sampling (frozen, uncharged gold, 298 K, 0.25 Å windows, WHAM) and applies the paper's first-order correction (the change of the laterally Boltzmann-averaged ion-slab Lennard-Jones energy) to match the 3D profiles of `AU_ION_3D`. Na keeps its 3D terms (free energy within 0.8 kcal/mol rms of the 3D profile, no contact adsorption); Au-Cl becomes epsilon 5.50 kcal/mol, sigma 2.612 Å (contact minimum -8.0 kcal/mol at 2.58 Å against -8.4 at 2.64 Å in 3D). The fit used the earlier DSF damping `alpha = 1/3` Å^-1 and ions at ±0.6, and was not redone for the default 0.2 and ±0.48. `scene.setBias(fn)` adds external forces after the pair forces, as the umbrella restraint does.
-
-The two electrodes are the halves of one gold slab of `2 * auLayers` layers that continues through the x boundary: the layers alternate by half a row (ABAB stacking) across the whole slab, the back layers of the two electrodes included, and they sit at the layer gaps of the relaxed slab. `relaxGoldSlab({ auLayers, ljCutoff, spacing })` gives that geometry: the minimum of the bare slab's energy with the scene's shifted-force Lennard-Jones, rows periodic along y, as `{ spacing, gaps, energy }` (Å, Å between consecutive layers, kcal/mol per atom). With `spacing` null the row spacing is optimised too (a cell relaxation along the surface); otherwise only the layer gaps relax.
-
-The scene exposes `sim`, `store`, `coulomb` (the `DSFKernel`, or the `EwaldKernel` with `'ewald'` and `'pppm'`; its `probe` and `probeKernel` carry the cursor into the constant-potential solve), `pairs`, `cpm`, `thermostat`, `profiles` (`water` counts O in group `'W'`, `ions` has `'Na'` and `'Cl'`), `water` (`o`, `h` with `h[2m]` and `h[2m + 1]` the H of molecule `m`, and the centre of mass, angle and velocities of each body), `stats`, `electrodes`, `surfXL`, `surfXR` and `timeFs`. Water sites have `fixed = 1` in `store` because they are integrated as bodies. `step()` advances one `dt` (also available as `sim.step()`); `setProbe({ x, y }, steps = 1)` activates the cursor and pins it to the point (at once when it is first activated, afterwards moving linearly there over `steps` steps, so a frame of n steps passes `n`), or removes it with `null`. The cursor is an extra site (`scene.cursor`: `index`, `sigma`, `active`, `x`, `y`; species `'P'`) that exerts and feels nothing when inactive; when active it acts on every site through the same Lennard-Jones and Coulomb as the rest of the system with its own `cursorCutoff`, but its position is kinematic: forces on it are discarded and it is not thermostatted or counted in any temperature, profile or `exportState`. Its charge is part of the constant-potential right-hand side, so the electrodes respond to it, and the solve happens at the next force pass, not in `setProbe`. A cursor driven faster than `maxSpeed` outruns the molecules it pushes and trips the speed cap, so raise `maxSpeed` (0.2 Å/fs) for fast mouse sweeps; `setCursorCharge(q)` changes the cursor charge in e (it also scales with the growth after activation); `setTemperature(T)` sets the thermostat target in K; `setCharge`, `setPotential`, `setCpmSites`, `setElectrodeMode` and `relax(steps = 3000)` behave as in `createElectrodeSlab`, and `setElectrodeCharge(Q)` sets the left charge in `'charge'` mode; `exportState()` returns the stored state described above; `kinetic()`, `temperatures()` and `potentialEnergy()` (pairs, constant-potential energy, cursor and, with `'ewald'` or `'pppm'`, the reciprocal, self, background and field terms, kcal/mol) report diagnostics. `energy()` returns `{ kinetic, potential, heat, work, conserved, epoch }`: `heat` is the energy the thermostats added, `work` the energy the moving cursor added, and `conserved = kinetic + potential - heat - work` stays constant up to integration error while `epoch`, which counts discrete changes (settings, the cursor appearing, growing or leaving, `relax`), stays the same; it leaves out `setBias` forces and holds for charges solved every step. `sample()` adds a sample to `profiles.ions`, `profiles.water` and `profiles.charge` (the charge of every site but the cursor, per `waterBin`) and records the left electrode charge; `potentialProfile()` returns the mean potential across x over the window in kcal/(mol e), the model's own DSF potential averaged over y, so exact up to the binning (with `'dsf'` it shows no macroscopic potential drop, since the DSF interaction ends at the cutoff; a Poisson potential does not exist for 1/r pairs in a 2D slice; with `'ewald'` or `'pppm'` it is the full periodic potential, field included, with the two gold halves at `+potential / 2` and `-potential / 2`, so it shows the drop); `capacitance()` returns `var(Q) / kT` of the left electrode over the window in e²/(kcal/mol) in `'potential'` and `'thermo'` modes, else `null`. `ConstantPotential` accepts any kernel with `rc`, `rc2`, `probe`, `energy(r)` and `energyR2(r2)`.
-
-## Long-range electrostatics
-
-As LAMMPS's `kspace_style`, the water slab offers three Coulomb solvers, chosen per run with `coulomb`:
-
-- `'dsf'` (default): the damped shifted force in the walled slab. Short-ranged and cheapest; no macroscopic field, so the potential drop between the electrodes is not resolved. Use it for speed and qualitative structure.
-- `'ewald'`: the Ewald sum over the box periodic in x and y, by direct summation over k-vectors. The reference: exact to `accuracy`, but its cost grows with the number of k-vectors times the charges, so it suits small boxes and checks.
-- `'pppm'`: the same sum with the reciprocal part on a mesh (Hockney and Eastwood; B-spline assignment of order `pppmOrder`, optimal influence function, ik-differentiation, so total momentum is conserved). The production long-range solver.
-
-Charges sit in the plane and interact as 1/r, periodic in x and y (a quasi-2D Ewald sum, no dipole correction). `accuracy` is the RMS force error relative to two unit charges 1 Å apart, as in LAMMPS: it sets the splitting `alpha` from `coulombCutoff` (`erfc(alpha rc) = accuracy`), the k-vectors for Ewald, and for PPPM the coarsest power-of-two mesh whose Hockney-Eastwood error estimate meets it (`cpm.kspace.estimatedError`, `mx`, `my`); if none up to 2^18 points does, it throws a `RangeError`. Pairs within a water molecule get the Ewald exclusion correction. The building blocks are exported: `EwaldKernel` (real space), `EwaldForce`, `PPPMForce`, `CoulombPairForce` (real-space pairs for any `Simulation`) and `FiniteFieldForce`.
-
-With a long-range solver the box is periodic in x as well, and the two electrodes are one gold slab that straddles the x boundary, so the cell holds one metal and one liquid. The potential difference is applied by the finite-field method (Dufils, Jeanmairet, Rotenberg, Sprik and Salanne, PRL 2019; LAMMPS `fix electrode` with `ffield`): a uniform field `E` along x (`cpm.field.field`, kcal/(mol Å e)) acts on every charge, so the drop across the cell is `E width`, and the gold charges solve the constant-potential condition with that field. The constant-potential matrix becomes the full periodic pair potential (real space plus a tabulated reciprocal part), solved densely; set `cpmInvertEvery` to reuse its factorization. `chargeMode: 'potential'` fixes `E = potential / width`; `'thermo'` runs the thermo-potentiostat on the electrode charge as with DSF. `electrodeMode: 'recenter'` throws, since the halves are one slab. `'charge'` and `'uniform'` throw: with the field as the control variable, fixing the charge makes the dynamics non-Hamiltonian in this geometry (the cell dipole is not the electrode charge times the width), so the energy is not conserved.
-
-Cost in the hero box (205 x 73.5 Å, 3410 charges, `cpmInvertEvery: 48`, `chargeMode: 'potential'`, Node 24, one core):
-
-| Solver | `coulombCutoff` | `accuracy` | k-vectors or mesh | ms/step |
-|--------|-----------------|------------|-------------------|---------|
-| `'dsf'` | 6 | | | 0.55 |
-| `'dsf'` | 10 | | | 0.92 |
-| `'ewald'` | 6 | 1e-5 | 7490 | 257 |
-| `'ewald'` | 12 | 1e-4 | 1165 | 39 |
-| `'pppm'` | 6 | 1e-5 | 256 x 128 | 9.1 |
-| `'pppm'` | 6 | 1e-4 | 256 x 64 | 4.9 |
-| `'pppm'` | 10 | 1e-5 | 128 x 64 | 4.1 |
-| `'pppm'` | 10 | 1e-4 | 128 x 32 | 3.5 |
-
-As in LAMMPS, a longer real-space cutoff moves work off the mesh: for PPPM a cutoff near 10 Å is the better trade here, and direct Ewald needs one even longer.
-
-## Units
-
-LAMMPS "real": distance Å, time fs, energy kcal/mol, mass amu, force
-kcal/(mol·Å).
+LAMMPS "real": distance Å, time fs, energy kcal/mol, mass amu, charge e, force kcal/(mol·Å), temperature K. `sim.energy()` is in kcal/mol; `sim.kineticEnergy()` is in the internal amu Å²/fs² (divide by `FORCE_CONV` for kcal/mol).
 
 | Constant | Value | Description |
 |----------|-------|-------------|
@@ -523,18 +600,17 @@ kcal/(mol·Å).
 | `FORCE_CONV` | `4.184e-4` | (Å/fs)² per (kcal/mol)/amu |
 | `KCAL_PER_VOLT` | `23.0605` | kcal/(mol e) per volt, the unit of `potential` in the constant-potential scenes |
 
-## Demo
-
-Open `demo/index.html` (served) for the binary mixture, crystal, flocking, and ideal gas demos, plus the full playground with live energy graphs, force and thermostat sliders, and the Electrode preset. The Electrode preset includes surface charge, screening length, coupling, and electrode-mode controls.
-
 ## Development
 
 ```bash
 npm install
-npm test          # node:test - physics invariants (cell list, energy drift, thermostats, units)
-npm run build     # rollup → dist/jiggle.esm.js, dist/jiggle.umd.js (script tag) and dist/jiggle.worker.js
+npm test          # node:test: physics invariants (cell list, energy drift, thermostats, units)
+npm run build     # rollup -> dist/
 npm run dev       # watch mode
 npm run demo      # serve the demos on :3000
 ```
 
-CI (GitHub Actions) runs the test suite and the build on every push and PR.
+The build writes three files to `dist/`: `jiggle.esm.js` (the whole library; also starts its own worker), `jiggle.umd.js` (script tag, main thread only) and `jiggle.worker.js` (the `jiggle.js/worker` entry for bundlers). `dist/jiggle.d.ts` is written by hand. CI (GitHub Actions) runs the test suite and the build on every push and PR and fails if `dist/` is not the fresh build, so run `npm run build` and commit `dist/` with any source change.
+
+Open `demo/index.html` (served) for the binary mixture, crystal, flocking, and ideal gas demos, plus the full playground with live energy graphs, force and thermostat sliders, and the Electrode preset (surface charge, screening length, coupling and electrode-mode controls).
+

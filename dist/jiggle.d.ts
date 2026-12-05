@@ -30,7 +30,9 @@ export interface MorseParams {
     radius?: number;
 }
 
-export interface ParticleStore {
+/** Structure-of-arrays particle container: positions in Å, velocities in Å/fs, masses in amu, charges in e. Removal swaps with the last particle. */
+export class ParticleStore {
+    constructor(capacity?: number);
     count: number;
     x: Float64Array;
     y: Float64Array;
@@ -43,6 +45,7 @@ export interface ParticleStore {
     charge: Float64Array;
     fixed: Uint8Array;
     species: string[];
+    /** Defaults: velocities 0, radius 2 Å, mass 1 amu, charge 0, fixed false, species 'default'. Returns the index. */
     add(descriptor: ParticleDescriptor): number;
     remove(index: number): void;
     resetForces(): void;
@@ -51,10 +54,15 @@ export interface ParticleStore {
 export interface SimulationOptions {
     /** Particles placed at random; default 0. */
     count?: number;
+    /** Box width in Å (default 800). */
     width?: number;
+    /** Box height in Å (default 600). */
     height?: number;
+    /** Default PeriodicBoundary. */
     boundary?: PeriodicBoundary | SlabBoundary | ReflectiveBoundary | AbsorbingBoundary;
+    /** Per-step speed guard in Å/fs (default 50). */
     maxSpeed?: number;
+    /** Timestep in fs (default 1). */
     dt?: number;
     /** Random source for initial velocities and mixtures (default: a fresh unseeded createRng()). */
     rng?: Rng;
@@ -473,6 +481,7 @@ export interface SystemInput {
     pair: { style: 'lj/cut'; cutoff: number }
         | { style: 'lj/cut/coul/dsf'; cutoff: number; coulCutoff?: number; alpha?: number }
         | null;
+    /** Verlet list skin in Å; default 0. */
     neighbor?: { skin?: number };
     velocity?: { temperature: number; seed?: number };
     fixes?: SystemFix[];
@@ -503,10 +512,15 @@ export const WATER_SLAB_FF: WaterSlabForceField;
 export function relaxGoldSlab(options?: { auLayers?: number; ljCutoff?: number; spacing?: number | null; gold?: LJParams }): { spacing: number; gaps: number[]; energy: number };
 
 export interface DSFKernelOptions {
+    /** Å (default 6). */
     cutoff?: number;
+    /** Damping in 1/Å (default 2 / cutoff). */
     alpha?: number;
+    /** kcal Å/(mol e²) (default 332.0637). */
     coupling?: number;
+    /** Default 16384. */
     tableSize?: number;
+    /** Å, the table's inner end (default 0.3). */
     rMin?: number;
 }
 
@@ -523,12 +537,17 @@ export class DSFKernel implements ConstantPotentialKernel {
 }
 
 export interface EwaldKernelOptions {
+    /** Å (default 6). */
     cutoff?: number;
     /** Relative accuracy erfc(alpha * cutoff) that sets alpha when alpha is not given (default 1e-5). */
     accuracy?: number;
+    /** Splitting parameter in 1/Å (default from cutoff and accuracy). */
     alpha?: number;
+    /** kcal Å/(mol e²) (default 332.0637). */
     coupling?: number;
+    /** Default 16384. */
     tableSize?: number;
+    /** Å (default 0.3). */
     rMin?: number;
 }
 
@@ -617,11 +636,14 @@ export interface PackedPairForceOptions {
     /** An EwaldKernel adds the exclusion correction for pairs within a molecule; a box periodic in x needs at least 5 cells across. */
     kernel: DSFKernel | EwaldKernel;
     ljCutoff: number;
+    /** Verlet list skin in Å (default 2). */
     skin?: number;
     /** Steps between evaluations of the skin-shell Coulomb pairs, as an impulse (default 1, exact). */
     shellEvery?: number;
     ljType: Int32Array;
     ljTypes: { epsilon: number; sigma: number }[];
+    /** Explicit Lennard-Jones cross terms between entries of ljTypes (indices in types); other pairs mix by Lorentz-Berthelot. */
+    ljPairs?: { types: [number, number]; epsilon: number; sigma: number }[];
     molId: Int32Array;
     alwaysCharged: Uint8Array;
     anchored: Uint8Array;
@@ -697,10 +719,15 @@ export class NoseHooverForce {
 
 export interface LJForceOptions {
     species?: Record<string, SpeciesParams>;
+    /** Cutoff as a multiple of each pair's sigma (default 2.5); ignored when cutoff is given. */
     cutoffMult?: number;
+    /** One cutoff in Å for every pair (default null). */
     cutoff?: number | null;
+    /** Closest distance, as a multiple of sigma, that the force is clamped at (default 0.5). */
     minDistMult?: number;
+    /** Explicit cross terms keyed 'A-B' in either order; a key naming an unknown species, or a pair given twice, throws. */
     overrides?: Record<string, SpeciesParams>;
+    /** Verlet list skin in Å; 0 (default) rebuilds the cell list every step. */
     skin?: number;
 }
 
@@ -813,7 +840,9 @@ export class ConstantPotential {
 
 export interface MorseForceOptions {
     species?: Record<string, MorseParams>;
+    /** Cutoff as a multiple of re (default 4). */
     cutoffMult?: number;
+    /** Clamp distance as a multiple of re (default 0.3). */
     minDistMult?: number;
     overrides?: Record<string, MorseParams>;
 }
@@ -826,9 +855,17 @@ export class MorseForce {
 export class MouseForce {
     x: number | null;
     y: number | null;
+    /** Interaction radius in Å (default 120). */
     dist: number;
+    /** Repulsion strength at the cursor (default 0.06). */
     strength: number;
-    constructor(options?: { dist?: number; strength?: number });
+    /** Stirring relaxation rate in 1/fs; 0 (default) disables it. */
+    drag: number;
+    /** Cap on the cursor speed used for the drag, Å/fs (default 0.1). */
+    dragMax: number;
+    /** The drag acts only above this cursor speed, Å/fs (default 0.05). */
+    dragThreshold: number;
+    constructor(options?: { dist?: number; strength?: number; drag?: number; dragMax?: number; dragThreshold?: number });
     setPosition(x: number, y: number): void;
     clear(): void;
     apply(store: ParticleStore, sim?: Simulation, context?: object): void;
@@ -873,17 +910,17 @@ export class VortexForce {
     apply(store: ParticleStore, sim?: Simulation, context?: object): void;
 }
 
-export interface SpringBond {
-    a: number;
-    b: number;
-    restLength?: number;
-}
+/** [i, j] or [i, j, restLength]; without a rest length, calibrate() takes it from the current positions. */
+export type SpringBond = [number, number, number?];
 
 export class SpringForce {
-    bonds: SpringBond[];
+    /** Normalised to [i, j, restLength | null]. */
+    bonds: [number, number, number | null][];
     stiffness: number;
     damping: number;
     constructor(options?: { bonds?: SpringBond[]; stiffness?: number; damping?: number });
+    /** Sets each missing rest length from the current distance of its pair. */
+    calibrate(store: ParticleStore): void;
     apply(store: ParticleStore, sim?: Simulation, context?: object): void;
 }
 
@@ -1081,9 +1118,11 @@ export interface MountOptions {
     /** 'auto' starts a worker from jiggle's own file; a function returns a Worker running 'jiggle.js/worker' (for bundled apps); false stays on the main thread. */
     worker?: 'auto' | false | (() => Worker);
     workerUrl?: string | null;
+    /** 'auto' (default) follows prefers-reduced-motion: one frame after 8 ps instead of animating. */
     reducedMotion?: 'auto' | boolean;
+    /** Cap on the device pixel ratio (default 2). */
     maxDpr?: number;
-    /** Mouse over the canvas moves the probe; filter returning false turns it off for that event. */
+    /** Mouse over the canvas moves the probe (default true); a filter returning false turns it off for that event. */
     pointer?: boolean | { filter(event: PointerEvent): boolean };
     /** Extra canvases the renderer draws into, for the water slab { profiles }. */
     canvases?: Record<string, HTMLCanvasElement>;
