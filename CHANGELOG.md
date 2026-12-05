@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.12.0]
 
 ### Removed
 - The package's `require` entry; Node loads the ESM build with `require`, and `exports` names the types.

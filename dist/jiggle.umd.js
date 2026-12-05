@@ -111,6 +111,7 @@
     // Distance: Å  |  Time: fs  |  Energy: kcal/mol  |  Mass: amu  |  Force: kcal/(mol·Å)
     const KB         = 0.0019872067; // kcal / (mol·K) - Boltzmann constant, as LAMMPS real units
     const FORCE_CONV = 4.184e-4;   // (Å/fs)² per (kcal/mol) per amu  (= 1/mvv2e, LAMMPS real)
+    const KCAL_PER_VOLT = 23.0605; // kcal/(mol e) per volt, as the constant-potential scenes' potential
 
     // Seedable uniform and Gaussian deviates (mulberry32). Without a seed, the seed comes from Math.random.
     function createRng(seed = Math.floor(Math.random() * 0x100000000)) {
@@ -130,8 +131,64 @@
         return { random, gaussian, get seed() { return seed >>> 0; } };
     }
 
+    function rejectUnknown(where, given, allowed) {
+        for (const key of Object.keys(given)) {
+            if (!allowed.includes(key)) throw new RangeError(`${where}: unknown option '${key}'; accepted: ${allowed.join(', ')}`);
+        }
+    }
+
+    const positive$1 = (name, v) => {
+        if (!Number.isFinite(v) || v <= 0) throw new RangeError(`${name} must be finite and positive`);
+    };
+    const nonNegative = (name, v) => {
+        if (!Number.isFinite(v) || v < 0) throw new RangeError(`${name} must be finite and non-negative`);
+    };
+    const positiveInt0 = (name, v) => {
+        if (!Number.isInteger(v) || v < 0) throw new RangeError(`${name} must be a non-negative integer`);
+    };
+    const positiveInt = (name, v) => {
+        if (!Number.isInteger(v) || v <= 0) throw new RangeError(`${name} must be a positive integer`);
+    };
+    const finite = (name, v) => {
+        if (!Number.isFinite(v)) throw new RangeError(`${name} must be finite`);
+    };
+    const oneOf = (what, v, allowed) => {
+        if (!allowed.includes(v)) throw new RangeError(`Unknown ${what}: ${v}`);
+    };
+
+    // Jittered grid: one cell per particle, centres offset by up to 30% of a cell, then shuffled. Avoids the
+    // overlaps that make a random start blow up a Lennard-Jones system.
+    function jitteredGrid(total, width, height, random) {
+        const cols  = Math.ceil(Math.sqrt(total * width / height));
+        const rows  = Math.ceil(total / cols);
+        const cellW = width  / cols;
+        const cellH = height / rows;
+        const positions = [];
+        for (let r = 0; r < rows; r++) {
+            for (let c = 0; c < cols; c++) {
+                if (positions.length >= total) break;
+                positions.push([
+                    (c + 0.5 + (random() - 0.5) * 0.6) * cellW,
+                    (r + 0.5 + (random() - 0.5) * 0.6) * cellH,
+                ]);
+            }
+        }
+        for (let i = positions.length - 1; i > 0; i--) {
+            const j = Math.floor(random() * (i + 1));
+            [positions[i], positions[j]] = [positions[j], positions[i]];
+        }
+        return positions;
+    }
+
+    const SIM_OPTIONS = ['count', 'width', 'height', 'boundary', 'maxSpeed', 'dt', 'rng'];
+    const MIXTURE_OPTIONS = ['width', 'height', 'boundary', 'dt', 'maxSpeed', 'rng'];
+    const MIXTURE_GROUP = ['species', 'count', 'radius', 'radiusMin', 'radiusMax', 'radiusSampler', 'mass'];
+
+
     class Simulation {
-        constructor({ count = 60, width = 800, height = 600, boundary = new PeriodicBoundary(), maxSpeed = 50, dt = 1, rng = createRng() } = {}) {
+        constructor(options = {}) {
+            rejectUnknown('Simulation', options, SIM_OPTIONS);
+            const { count = 0, width = 800, height = 600, boundary = new PeriodicBoundary(), maxSpeed = 50, dt = 1, rng = createRng() } = options;
             this.rng             = rng;
             this.width           = width;
             this.height          = height;
@@ -160,30 +217,15 @@
 
         // ── Structured initialisers ───────────────────────────────────────
 
-        static fromMixture(groups, { width = 800, height = 600, boundary, dt, maxSpeed, rng } = {}) {
+        static fromMixture(groups, options = {}) {
+            rejectUnknown('Simulation.fromMixture', options, MIXTURE_OPTIONS);
+            groups.forEach(g => rejectUnknown(`Simulation.fromMixture group '${g.species}'`, g, MIXTURE_GROUP));
+            const { width = 800, height = 600, boundary, dt, maxSpeed, rng } = options;
             const sim   = new Simulation({ count: 0, width, height, ...(boundary && { boundary }), ...(dt !== undefined && { dt }), ...(maxSpeed !== undefined && { maxSpeed }), ...(rng && { rng }) });
             const random = sim.rng.random;
             const total = groups.reduce((s, g) => s + g.count, 0);
 
-            // Jittered grid - prevents LJ blowup from overlapping random starts
-            const cols  = Math.ceil(Math.sqrt(total * width / height));
-            const rows  = Math.ceil(total / cols);
-            const cellW = width  / cols;
-            const cellH = height / rows;
-            const positions = [];
-            for (let r = 0; r < rows; r++) {
-                for (let c = 0; c < cols; c++) {
-                    if (positions.length >= total) break;
-                    positions.push([
-                        (c + 0.5 + (random() - 0.5) * 0.6) * cellW,
-                        (r + 0.5 + (random() - 0.5) * 0.6) * cellH,
-                    ]);
-                }
-            }
-            for (let i = positions.length - 1; i > 0; i--) {
-                const j = Math.floor(random() * (i + 1));
-                [positions[i], positions[j]] = [positions[j], positions[i]];
-            }
+            const positions = jitteredGrid(total, width, height, random);
 
             let idx = 0;
             for (const { species, count, radius, radiusMin, radiusMax, radiusSampler, mass = 1.0 } of groups) {
@@ -290,6 +332,7 @@
 
         get particleCount() { return this.store.count; }
 
+        // In amu Å²/fs², the integrator's internal units; energy() gives kcal/mol.
         kineticEnergy() {
             const { vx, vy, mass, fixed, count } = this.store;
             let ke = 0;
@@ -298,6 +341,20 @@
                 ke += 0.5 * mass[i] * (vx[i] * vx[i] + vy[i] * vy[i]);
             }
             return ke;
+        }
+
+        // Kinetic, potential and total energy in kcal/mol. The potential sums every enabled force that has a
+        // potentialEnergy(store, sim); thermostat reservoirs are not included.
+        energy() {
+            const kinetic = this.kineticEnergy() / FORCE_CONV;
+            let potential = 0;
+            for (const force of this.forces) {
+                if (force.enabled === false || typeof force.potentialEnergy !== 'function') continue;
+                const u = force.potentialEnergy(this.store, this);
+                if (typeof u === 'number') potential += u;
+                else for (const v of Object.values(u)) if (typeof v === 'number') potential += v;
+            }
+            return { kinetic, potential, total: kinetic + potential };
         }
 
         // Two per free particle, less the two of the total momentum, which is conserved only in a fully periodic
@@ -320,14 +377,14 @@
         // Assign velocities from the Maxwell-Boltzmann distribution at `temperature` K.
         // Each component drawn from N(0, √(kBT/m)).  COM velocity is zeroed afterward
         // so the system starts with no bulk drift.
-        initVelocities(temperature) {
+        initVelocities(temperature, rng = this.rng) {
             const { vx, vy, mass, fixed, count } = this.store;
             const kBT = KB * temperature * FORCE_CONV; // amu·(Å/fs)²
             for (let i = 0; i < count; i++) {
                 if (fixed[i]) { vx[i] = 0; vy[i] = 0; continue; }
                 const sig = Math.sqrt(kBT / mass[i]);
-                vx[i] = sig * this.rng.gaussian();
-                vy[i] = sig * this.rng.gaussian();
+                vx[i] = sig * rng.gaussian();
+                vy[i] = sig * rng.gaussian();
             }
             // subtract COM velocity
             let px = 0, py = 0, M = 0;
@@ -1013,6 +1070,22 @@
         return out;
     }
 
+    // Cross terms of a model: the given ones merged key by key over the defaults, either key order; 'mix' removes a
+    // default so the pair mixes. Returns explicit pairs only, keyed by pairKey.
+    function resolvePairs(defaults, given, sites) {
+        if (!given || typeof given !== 'object') throw new RangeError('forceField.pairs must be an object');
+        const out = normalizePairs(defaults ?? {}, sites);
+        for (const [key, p] of Object.entries(normalizePairs(given, sites))) {
+            if (p === 'mix') { delete out[key]; continue; }
+            if (p && typeof p === 'object') rejectUnknown(`forceField.pairs ${key}`, p, ['epsilon', 'sigma']);
+            if (!p || typeof p !== 'object' || !(Number.isFinite(p.sigma) && p.sigma > 0) || !(Number.isFinite(p.epsilon) && p.epsilon >= 0)) {
+                throw new RangeError(`forceField.pairs ${key} needs a finite positive sigma and a non-negative epsilon, or 'mix'`);
+            }
+            out[key] = p;
+        }
+        return out;
+    }
+
     // Lorentz-Berthelot: sigma arithmetic, epsilon geometric
     function ljMix(pA, pB) {
         return {
@@ -1033,7 +1106,14 @@
     // Lennard-Jones 12-6 pair potential with shifted potential (V(rc) = 0).
     // f = 24ε/r² [2(σ/r)¹² − (σ/r)⁶], folding 1/r into the unit vector
     class LJForce {
-        constructor({ species = {}, cutoffMult = 2.5, cutoff = null, minDistMult = 0.5, overrides = {}, skin = 0 } = {}) {
+        constructor(options = {}) {
+            rejectUnknown('LJForce', options, ['species', 'cutoffMult', 'cutoff', 'minDistMult', 'overrides', 'skin']);
+            let { species = {}, cutoffMult = 2.5, cutoff = null, minDistMult = 0.5, overrides = {}, skin = 0 } = options;
+            for (const [name, sp] of Object.entries(species)) {
+                rejectUnknown(`LJForce species '${name}'`, sp, ['epsilon', 'sigma', 'mass', 'q', 'radius']);
+                if (!Number.isFinite(sp.epsilon) || sp.epsilon < 0) throw new RangeError(`LJForce species '${name}': epsilon must be finite and non-negative`);
+                if (!Number.isFinite(sp.sigma) || sp.sigma <= 0) throw new RangeError(`LJForce species '${name}': sigma must be finite and positive`);
+            }
             if (!Number.isFinite(skin) || skin < 0) throw new RangeError('skin must be finite and non-negative');
             const names = Object.keys(species);
             const n     = names.length;
@@ -3224,7 +3304,10 @@
     // Morse pair potential: softer repulsion than LJ, asymmetric well
     // V(r) = De[(1 - e^{-a(r-re)})² - 1],  F = -dV/dr projected along pair vector
     class MorseForce {
-        constructor({ species = {}, cutoffMult = 4.0, minDistMult = 0.3, overrides = {} } = {}) {
+        constructor(options = {}) {
+            rejectUnknown('MorseForce', options, ['species', 'cutoffMult', 'minDistMult', 'overrides']);
+            let { species = {}, cutoffMult = 4.0, minDistMult = 0.3, overrides = {} } = options;
+            for (const [name, sp] of Object.entries(species)) rejectUnknown(`MorseForce species '${name}'`, sp, ['De', 're', 'a', 'mass', 'q', 'radius']);
             const names = Object.keys(species);
             overrides = normalizePairs(overrides, names);
             const n     = names.length;
@@ -3749,42 +3832,6 @@
         }
     }
 
-    // Force-field parameters shared by the scenes and their renderer: Lennard-Jones epsilon in kcal/mol,
-    // sigma in Å, masses in amu, charges in e.
-
-    const ELECTRODE_FF = {
-        Na: { epsilon: 0.08744, sigma: 2.4393, mass: 22.99,  q: 1 },
-        Cl: { epsilon: 0.03559, sigma: 4.4777, mass: 35.45,  q: -1 },
-        W:  { epsilon: 0.102,   sigma: 3.188,  mass: 18.015, q: 0 },
-        Au: { epsilon: 5.29,    sigma: 2.629,  mass: 196.97, q: 0 },
-    };
-
-    const TIP3P = {
-        rOH: 0.9572, angle: 104.52 * Math.PI / 180, qO: -0.83, qH: 0.415, mO: 15.9994, mH: 1.008,
-        O: { epsilon: 0.102, sigma: 3.188 },
-    };
-
-    // Explicit gold-ion Lennard-Jones terms of Roncoroni et al. (J. Chem. Phys. 2026) for Joung-Cheatham ions,
-    // fitted in 3D to MLIP adsorption free energies.
-    const AU_ION_3D = { Na: { epsilon: 0.010, sigma: 3.735 }, Cl: { epsilon: 3.152, sigma: 2.750 } };
-    // The same terms refitted for the 2D water slab (charge scale 0.6, relaxed 2D slab, no constant potential) so
-    // that umbrella-sampled ion-gold free energies match the 3D profiles of AU_ION_3D, by the paper's first-order
-    // Lennard-Jones correction; Na already matches with the 3D terms.
-    const AU_ION_2D = { Na: { epsilon: 0.010, sigma: 3.735 }, Cl: { epsilon: 5.50, sigma: 2.612 } };
-
-    // The water slab's default model (createWaterSlab forceField): Joung-Cheatham ions and TIP3P water in 2D. The water
-    // charges are 0.6 of TIP3P, which keeps the 2D liquid mobile; the ions carry 0.8 of the water's scale, as scaled-charge
-    // models do in 3D (ions scaled, water kept), which holds ion pairing at 2.5 mol/kg near that of real NaCl solutions.
-    // qH is -qO / 2; the water geometry and masses are TIP3P's. pairs are explicit cross terms between sites Au, Na, Cl
-    // and O; the others mix by Lorentz-Berthelot.
-    const WATER_SLAB_FF = {
-        Au: { epsilon: ELECTRODE_FF.Au.epsilon, sigma: ELECTRODE_FF.Au.sigma, mass: ELECTRODE_FF.Au.mass },
-        Na: { epsilon: ELECTRODE_FF.Na.epsilon, sigma: ELECTRODE_FF.Na.sigma, mass: ELECTRODE_FF.Na.mass, q: 0.48 },
-        Cl: { epsilon: ELECTRODE_FF.Cl.epsilon, sigma: ELECTRODE_FF.Cl.sigma, mass: ELECTRODE_FF.Cl.mass, q: -0.48 },
-        water: { qO: -0.498, epsilon: TIP3P.O.epsilon, sigma: TIP3P.O.sigma },
-        pairs: { 'Au-Na': AU_ION_2D.Na, 'Au-Cl': AU_ION_2D.Cl },
-    };
-
     const WATER_SLAB_THEME = {
         bg: '#1E2A44', line: '#111111', water: '#EE5D50', h: '#FFFFFF', Na: '#9B5DE0', Cl: '#3DBE5A', Au: '#F2C230',
         probe: '#FF7A45', chargePos: '#E5303C', chargeNeg: '#2F80ED', guide: '#7A808E', waterLine: '#D9483D',
@@ -3801,7 +3848,6 @@
     const HALO_MIN_ALPHA = 0.02;
     const HALO_RES = 0.5; // halo sprites are rasterized at this fraction of the canvas resolution: a radial fade loses nothing
     const PROFILE_YMAX = 4; // relative to the bulk
-    const PROFILE_INSET = 1.5; // Å from each electrode surface
     const WOBBLE_POINTS = 24;
     const WOBBLE_VARIANTS = 4;
 
@@ -3831,11 +3877,8 @@
         let COL, N;
         const setLook = look => { COL = { ...WATER_SLAB_THEME, ...look.theme }; N = { ...WATER_SLAB_SIZES, ...look.sizes }; };
         setLook({ theme, sizes });
-        const H = scene.sim.height, W = scene.sim.width;
+        const H = scene.sim.height;
         let sprites = null, haloMax = 0;
-
-        const ions = sp => Int32Array.from({ length: scene.nIon }, (_, k) => scene.nAu + k).filter(i => scene.store.species[i] === sp);
-        const slots = { Au: Int32Array.from({ length: scene.nAu }, (_, k) => k), Na: ions('Na'), Cl: ions('Cl'), O: scene.water.o, H: scene.water.h };
 
         function makeSprite(fill, rPx, { glyph = null, alpha = 1, hatch = false, seed = 0 } = {}) {
             const sh = N.shadow, size = Math.ceil((2 * (rPx + N.wobble + sh) + 4) * dpr);
@@ -3904,7 +3947,7 @@
         }
 
         function makeSprites() {
-            const ff = scene.forceField ?? WATER_SLAB_FF, r = sp => ff[sp].sigma / 2 * scale;
+            const ff = scene.forceField, r = sp => ff[sp].sigma / 2 * scale;
             const probeR = scene.cursor.sigma / 2 * scale * N.cursorScale;
             sprites = {
                 Na: variants(1, COL.Na, r('Na'), { glyph: '+' }),
@@ -3922,7 +3965,7 @@
         const blitHalo = (s, xA, yA) => ctx.drawImage(s.c, (xA * scale - s.half) * dpr, (yA * scale - s.half) * dpr, s.px, s.px);
 
         function drawSpecies(sp) {
-            const s = scene.store, set = sprites[sp], n = set.length, idx = slots[sp], rr = set[0].half / scale;
+            const s = scene.store, set = sprites[sp], n = set.length, idx = scene.indices[sp], rr = set[0].half / scale;
             for (let k = 0; k < idx.length; k++) {
                 const i = idx[k], spr = set[i % n];
                 blit(spr, s.x[i], s.y[i]);
@@ -3932,12 +3975,12 @@
         }
 
         function drawHalos(elapsedMs) {
-            const s = scene.store, q = s.charge;
+            const s = scene.store, q = s.charge, gold = scene.indices.Au;
             let frameMax = 0;
-            for (let i = 0; i < scene.nAu; i++) frameMax = Math.max(frameMax, Math.abs(q[i]));
+            for (const i of gold) frameMax = Math.max(frameMax, Math.abs(q[i]));
             haloMax = haloMax ? haloMax + (1 - Math.exp(-elapsedMs / HALO_TAU_MS)) * (frameMax - haloMax) : frameMax;
             const full = Math.max(HALO_MIN_Q, HALO_FRACTION * haloMax);
-            for (let i = 0; i < scene.nAu; i++) {
+            for (const i of gold) {
                 const alpha = Math.min(1, Math.abs(q[i]) / full);
                 if (alpha < HALO_MIN_ALPHA) continue;
                 const spr = q[i] > 0 ? sprites.haloP : sprites.haloM, rr = spr.half / scale;
@@ -3962,13 +4005,6 @@
             }
         }
 
-        function bulkMean(arr, bin) {
-            const lo = Math.floor(W * 0.35 / bin), hi = Math.floor(W * 0.65 / bin);
-            let a = 0;
-            for (let b = lo; b < hi; b++) a += arr[b];
-            return a / (hi - lo) || 1;
-        }
-
         function drawProfiles({ ready = true } = {}) {
             if (!profiles) return;
             const h = profiles.canvas.height, xPx = xA => xA * scale * dpr;
@@ -3978,24 +4014,19 @@
             profiles.globalAlpha = N.profileAlpha;
             const pad = N.pad * dpr, base = h - pad, span = h - 2 * pad;
             const yOf = v => base - Math.min(v, PROFILE_YMAX) / PROFILE_YMAX * span;
-            const xl = scene.surfXL + PROFILE_INSET, xr = scene.surfXR - PROFILE_INSET;
+            const rel = scene.relativeProfiles(), xl = rel.from, xr = rel.to;
             profiles.setLineDash([N.dash * dpr, N.dash * dpr]); profiles.strokeStyle = COL.guide; profiles.lineWidth = N.guideLine * dpr;
             profiles.beginPath(); profiles.moveTo(xPx(xl), yOf(1)); profiles.lineTo(xPx(xr), yOf(1)); profiles.stroke();
             profiles.setLineDash([]);
             const series = [
-                [scene.profiles.water, 'W', COL.waterLine, N.profWater],
-                [scene.profiles.ions, 'Na', COL.NaLine ?? COL.Na, N.profIon],
-                [scene.profiles.ions, 'Cl', COL.ClLine ?? COL.Cl, N.profIon],
+                [rel.water, COL.waterLine, N.profWater],
+                [rel.Na, COL.NaLine ?? COL.Na, N.profIon],
+                [rel.Cl, COL.ClLine ?? COL.Cl, N.profIon],
             ];
-            for (const [prof, group, col, lw] of series) {
-                const raw = prof.mean(group), bin = prof.bin, bulk = bulkMean(raw, bin);
-                const lo = Math.ceil(xl / bin), hi = Math.floor(xr / bin) - 1;
+            for (const [{ x, value }, col, lw] of series) {
                 profiles.strokeStyle = col; profiles.lineWidth = lw * dpr; profiles.lineJoin = 'round';
                 profiles.beginPath();
-                for (let b = lo; b <= hi; b++) {
-                    const px = xPx((b + 0.5) * bin), py = yOf(raw[b] / bulk);
-                    b === lo ? profiles.moveTo(px, py) : profiles.lineTo(px, py);
-                }
+                value.forEach((v, k) => { k ? profiles.lineTo(xPx(x[k]), yOf(v)) : profiles.moveTo(xPx(x[k]), yOf(v)); });
                 profiles.stroke();
             }
             profiles.globalAlpha = 1;
@@ -4379,45 +4410,220 @@
         return bias;
     }
 
-    function createElectrodeSlab({
-        width, height,
-        dt = 0.75,
-        temperature = 300, gamma = 0.01,
-        waterDensity = 0.060,
-        pairsPerWater = 1 / 22,
-        coupling = 2.0, lambda = 6.0, ljCutoff = 10, ljSkin = 1.5,
-        auLayers = 3, latticeA = 2.94,
-        electrodeMode = 'anchored', charge = 0.5,
-        chargeMode = 'uniform', potential = 0, cpmEvery = 1, cpmSites = 'surface',
-        ionBin = 1.0, waterBin = 0.5, window = 900, seed,
-    } = {}) {
-        const rng = createRng(seed);
-        for (const [name, value] of Object.entries({ width, height, latticeA, lambda, ljCutoff })) {
-            if (!Number.isFinite(value) || value <= 0) {
-                throw new RangeError(`${name} must be finite and positive`);
+    // Force-field parameters shared by the scenes and their renderer: Lennard-Jones epsilon in kcal/mol,
+    // sigma in Å, masses in amu, charges in e.
+
+    const ELECTRODE_FF = {
+        Na: { epsilon: 0.08744, sigma: 2.4393, mass: 22.99,  q: 1 },
+        Cl: { epsilon: 0.03559, sigma: 4.4777, mass: 35.45,  q: -1 },
+        W:  { epsilon: 0.102,   sigma: 3.188,  mass: 18.015, q: 0 },
+        Au: { epsilon: 5.29,    sigma: 2.629,  mass: 196.97, q: 0 },
+        pairs: {},
+    };
+
+    const TIP3P = {
+        rOH: 0.9572, angle: 104.52 * Math.PI / 180, qO: -0.83, qH: 0.415, mO: 15.9994, mH: 1.008,
+        O: { epsilon: 0.102, sigma: 3.188 },
+    };
+
+    // Explicit gold-ion Lennard-Jones terms of Roncoroni et al. (J. Chem. Phys. 2026) for Joung-Cheatham ions,
+    // fitted in 3D to MLIP adsorption free energies.
+    const AU_ION_3D = { Na: { epsilon: 0.010, sigma: 3.735 }, Cl: { epsilon: 3.152, sigma: 2.750 } };
+    // The same terms refitted for the 2D water slab (charge scale 0.6, relaxed 2D slab, no constant potential) so
+    // that umbrella-sampled ion-gold free energies match the 3D profiles of AU_ION_3D, by the paper's first-order
+    // Lennard-Jones correction; Na already matches with the 3D terms.
+    const AU_ION_2D = { Na: { epsilon: 0.010, sigma: 3.735 }, Cl: { epsilon: 5.50, sigma: 2.612 } };
+
+    // The water slab's default model (createWaterSlab forceField): Joung-Cheatham ions and TIP3P water in 2D. The water
+    // charges are 0.6 of TIP3P, which keeps the 2D liquid mobile; the ions carry 0.8 of the water's scale, as scaled-charge
+    // models do in 3D (ions scaled, water kept), which holds ion pairing at 2.5 mol/kg near that of real NaCl solutions.
+    // qH is -qO / 2; the water geometry and masses are TIP3P's. pairs are explicit cross terms between sites Au, Na, Cl
+    // and O; the others mix by Lorentz-Berthelot.
+    const WATER_SLAB_FF = {
+        Au: { epsilon: ELECTRODE_FF.Au.epsilon, sigma: ELECTRODE_FF.Au.sigma, mass: ELECTRODE_FF.Au.mass },
+        Na: { epsilon: ELECTRODE_FF.Na.epsilon, sigma: ELECTRODE_FF.Na.sigma, mass: ELECTRODE_FF.Na.mass, q: 0.48 },
+        Cl: { epsilon: ELECTRODE_FF.Cl.epsilon, sigma: ELECTRODE_FF.Cl.sigma, mass: ELECTRODE_FF.Cl.mass, q: -0.48 },
+        water: { qO: -0.498, epsilon: TIP3P.O.epsilon, sigma: TIP3P.O.sigma },
+        pairs: { 'Au-Na': AU_ION_2D.Na, 'Au-Cl': AU_ION_2D.Cl },
+    };
+
+    // Electrode code shared by the slab scenes (createWaterSlab, createElectrodeSlab): force-field checks, gold layers,
+    // fluid placement, electrode modes and charge control.
+
+    const ELECTRODE_MODES = ['anchored', 'frozen', 'recenter'];
+
+    function checkElectrodeOptions({ auLayers, electrodeMode, charge, chargeMode, chargeModes, potential, cpmEvery, cpmSites }) {
+        positiveInt('auLayers', auLayers);
+        oneOf('electrode mode', electrodeMode, ELECTRODE_MODES);
+        finite('charge', charge);
+        oneOf('charge mode', chargeMode, chargeModes);
+        finite('potential', potential);
+        positiveInt('cpmEvery', cpmEvery);
+        oneOf('cpmSites', cpmSites, ['surface', 'all']);
+    }
+
+    // defaults with whole entries replaced by those given and pairs merged key by key, checked: fields lists the
+    // required fields of each entry, pairSpecies the names pair keys may use.
+    function resolveSlabForceField(defaults, given = {}, { fields, pairSpecies }) {
+        if (!given || typeof given !== 'object') throw new RangeError('forceField must be an object');
+        const { pairs: givenPairs = {}, ...entries } = given;
+        const ff = { ...defaults, ...entries };
+        for (const key of Object.keys(ff)) if (key !== 'pairs' && !fields[key]) throw new RangeError(`Unknown forceField entry: ${key}`);
+        for (const [key, required] of Object.entries(fields)) {
+            const e = ff[key];
+            if (!e || typeof e !== 'object') throw new RangeError(`forceField.${key} must be an object`);
+            for (const f of Object.keys(e)) if (!required.includes(f)) throw new RangeError(`Unknown field forceField.${key}.${f}`);
+            for (const f of required) {
+                const v = e[f];
+                if (!Number.isFinite(v)) throw new RangeError(`forceField.${key}.${f} must be finite`);
+                if ((f === 'sigma' || f === 'mass') && v <= 0) throw new RangeError(`forceField.${key}.${f} must be positive`);
+                if (f === 'epsilon' && v < 0) throw new RangeError(`forceField.${key}.epsilon must be non-negative`);
             }
         }
-        if (!Number.isInteger(auLayers) || auLayers <= 0) {
-            throw new RangeError('auLayers must be a positive integer');
+        ff.pairs = resolvePairs(defaults.pairs, givenPairs, pairSpecies);
+        return ff;
+    }
+
+    // auLayers layers of nRows gold atoms per side, left side first, back layer (0) outermost; layerX(layer, side) is the
+    // layer's x and staggered(layer, side) shifts its rows by half a spacing.
+    function addElectrodes(store, { auLayers, nRows, ySp, layerX, staggered, gold, charge }) {
+        const electrodes = { left: [], right: [] };
+        const surfL = [], surfR = [], backL = [], backR = [];
+        for (const side of ['left', 'right']) {
+            for (let layer = 0; layer < auLayers; layer++) {
+                const xpos = layerX(layer, side), shift = staggered(layer, side) ? 0.5 : 0;
+                for (let row = 0; row < nRows; row++) {
+                    const i = store.add({
+                        x: xpos, y: (row + shift) * ySp,
+                        mass: gold.mass, species: 'Au', radius: gold.sigma / 2, charge, fixed: false,
+                    });
+                    electrodes[side].push(i);
+                    if (layer === 0) (side === 'left' ? backL : backR).push(i);
+                    if (layer === auLayers - 1) (side === 'left' ? surfL : surfR).push(i);
+                }
+            }
         }
-        if (!Number.isFinite(ljSkin) || ljSkin < 0) {
-            throw new RangeError('ljSkin must be finite and non-negative');
+        return { electrodes, surfL, surfR, backL, backR };
+    }
+
+    // Water ('W') and ion pairs ('Na', 'Cl') shuffled over a jittered grid between xMin and xMax, in placement order.
+    function fluidSlots({ xMin, xMax, height, waterDensity, pairsPerWater, rng }) {
+        const nW = Math.round((xMax - xMin) * height * waterDensity), nPair = Math.round(nW * pairsPerWater);
+        const kinds = [];
+        for (let i = 0; i < nPair; i++) kinds.push('Na', 'Cl');
+        for (let i = 0; i < nW; i++) kinds.push('W');
+        for (let i = kinds.length - 1; i > 0; i--) {
+            const j = (rng.random() * (i + 1)) | 0;
+            [kinds[i], kinds[j]] = [kinds[j], kinds[i]];
         }
-        if (!Number.isFinite(coupling) || coupling < 0) {
-            throw new RangeError('coupling must be finite and non-negative');
+        const cols = Math.ceil(Math.sqrt(kinds.length * (xMax - xMin) / height));
+        const rows = Math.ceil(kinds.length / cols);
+        return kinds.map((kind, n) => ({
+            kind,
+            x: xMin + ((n % cols) + 0.5 + (rng.random() - 0.5) * 0.3) * (xMax - xMin) / cols,
+            y: (((n / cols) | 0) + 0.5 + (rng.random() - 0.5) * 0.3) * height / rows,
+        }));
+    }
+
+    // 'anchored' fixes the back layers, 'frozen' all gold, 'recenter' none but holds each electrode's centre of mass
+    // with a GroupRecenter constraint added to sim. anchored, when given, flags the fixed gold for the pair force.
+    function electrodeModes({ sim, store, electrodes, back, anchored = null }) {
+        let constraints = [];
+        const gold = [...electrodes.left, ...electrodes.right];
+        return {
+            get constraints() { return constraints; },
+            set(mode) {
+                oneOf('electrode mode', mode, ELECTRODE_MODES);
+                for (const constraint of constraints) sim.removeConstraint(constraint);
+                constraints = [];
+                for (const i of gold) { store.fixed[i] = 0; if (anchored) anchored[i] = 0; }
+                if (mode === 'recenter') {
+                    for (const indices of [electrodes.left, electrodes.right]) {
+                        const constraint = new GroupRecenter({ indices });
+                        constraints.push(constraint);
+                        sim.addConstraint(constraint);
+                    }
+                    return;
+                }
+                for (const i of mode === 'frozen' ? gold : back) {
+                    store.fixed[i] = 1; store.vx[i] = 0; store.vy[i] = 0;
+                    if (anchored) anchored[i] = 1;
+                }
+            },
+        };
+    }
+
+    // Surface charges in 'uniform' mode, the constant-potential solver cpm otherwise; onChange runs first on every call.
+    function electrodeCharges({ sim, store, cpm, surfL, surfR, onChange = () => {} }) {
+        return {
+            setCharge(q) {
+                onChange();
+                if (cpm) throw new Error(`setCharge needs chargeMode 'uniform'; use ${cpm.mode === 'charge' ? 'setElectrodeCharge' : 'setPotential'}`);
+                finite('charge', q);
+                for (const i of surfL) store.charge[i] = q;
+                for (const i of surfR) store.charge[i] = -q;
+            },
+            setPotential(dV) {
+                onChange();
+                if (!cpm || cpm.mode === 'charge') throw new Error(`setPotential needs a constant-potential chargeMode; use ${cpm ? 'setElectrodeCharge' : 'setCharge'}`);
+                cpm.setPotential(dV);
+                cpm.update(store, sim);
+            },
+            setElectrodeCharge(Q) {
+                onChange();
+                if (!cpm || cpm.mode !== 'charge') throw new Error("setElectrodeCharge needs chargeMode 'charge'");
+                cpm.setCharge(Q);
+                cpm.update(store, sim);
+            },
+            setCpmSites(mode) {
+                onChange();
+                if (!cpm) throw new Error("setCpmSites needs a chargeMode other than 'uniform'");
+                cpm.setSites(mode);
+                cpm.update(store, sim);
+            },
+        };
+    }
+
+    // Runs advance() steps times with each [object, key, value] of overrides applied, restoring them even if a step throws.
+    function relaxWith(overrides, steps, advance) {
+        const saved = overrides.map(([obj, key]) => obj[key]);
+        for (const [obj, key, value] of overrides) obj[key] = value;
+        try {
+            for (let k = 0; k < steps; k++) advance();
+        } finally {
+            overrides.forEach(([obj, key], n) => { obj[key] = saved[n]; });
         }
-        if (!['uniform', 'potential'].includes(chargeMode)) {
-            throw new RangeError(`Unknown charge mode: ${chargeMode}`);
-        }
-        if (!['surface', 'all'].includes(cpmSites)) {
-            throw new RangeError(`Unknown cpmSites: ${cpmSites}`);
-        }
-        if (!Number.isFinite(potential)) {
-            throw new RangeError('potential must be finite');
-        }
-        if (!Number.isInteger(cpmEvery) || cpmEvery <= 0) {
-            throw new RangeError('cpmEvery must be a positive integer');
-        }
+    }
+
+    const ELECTRODE_OPTIONS = [
+        'width', 'height', 'dt', 'temperature', 'gamma', 'waterDensity', 'pairsPerWater', 'coupling', 'lambda', 'ljCutoff', 'ljSkin',
+        'forceField', 'auLayers', 'latticeA', 'electrodeMode', 'charge', 'chargeMode', 'potential', 'cpmEvery', 'cpmSites', 'ionBin', 'waterBin',
+        'window', 'seed',
+    ];
+
+    function createElectrodeSlab(options = {}) {
+        rejectUnknown('createElectrodeSlab', options, ELECTRODE_OPTIONS);
+        const {
+            width, height, forceField,
+            dt = 0.75,
+            temperature = 300, gamma = 0.01,
+            waterDensity = 0.060,
+            pairsPerWater = 1 / 22,
+            coupling = 2.0, lambda = 6.0, ljCutoff = 10, ljSkin = 1.5,
+            auLayers = 3, latticeA = 2.94,
+            electrodeMode = 'anchored', charge = 0.5,
+            chargeMode = 'uniform', potential = 0, cpmEvery = 1, cpmSites = 'surface',
+            ionBin = 1.0, waterBin = 0.5, window = 900, seed,
+        } = options;
+        const sites = Object.keys(ELECTRODE_FF).filter(k => k !== 'pairs');
+        const ff = resolveSlabForceField(ELECTRODE_FF, forceField, {
+            fields: Object.fromEntries(sites.map(k => [k, ['epsilon', 'sigma', 'mass', 'q']])), pairSpecies: sites,
+        });
+        const rng = createRng(seed);
+        for (const [name, value] of Object.entries({ width, height, latticeA, lambda, ljCutoff })) positive$1(name, value);
+        nonNegative('ljSkin', ljSkin);
+        nonNegative('coupling', coupling);
+        checkElectrodeOptions({ auLayers, electrodeMode, charge, chargeMode, chargeModes: ['uniform', 'potential'], potential, cpmEvery, cpmSites });
         const nRows = Math.max(3, Math.round(height / latticeA));
         const ySp = height / nRows;
         const rowGap = ySp * Math.sqrt(3) / 2;
@@ -4428,55 +4634,19 @@
 
         const sim = new Simulation({ count: 0, width, height, boundary: new SlabBoundary(), dt, maxSpeed: 0.25, rng });
         const store = sim.store;
-        const electrodes = { left: [], right: [] };
-        const surfL = [], surfR = [], backL = [], backR = [];
-
-        const addAu = (xpos, layer, side) => {
-            for (let row = 0; row < nRows; row++) {
-                const i = store.add({
-                    x: xpos,
-                    y: (row + (layer % 2 ? 0.5 : 0)) * ySp,
-                    mass: ELECTRODE_FF.Au.mass,
-                    species: 'Au',
-                    radius: ELECTRODE_FF.Au.sigma / 2,
-                    charge: ELECTRODE_FF.Au.q,
-                    fixed: false,
-                });
-                electrodes[side].push(i);
-                if (layer === 0) (side === 'left' ? backL : backR).push(i);
-                if (layer === auLayers - 1) (side === 'left' ? surfL : surfR).push(i);
-            }
-        };
         const x0 = 1.2;
-        for (let layer = 0; layer < auLayers; layer++) addAu(x0 + layer * rowGap, layer, 'left');
-        for (let layer = 0; layer < auLayers; layer++) addAu(width - x0 - layer * rowGap, layer, 'right');
-
-        const fx0 = surfXL + 2.6, fx1 = surfXR - 2.6;
-        const area = (fx1 - fx0) * height;
-        const nW = Math.round(area * waterDensity), nPair = Math.round(nW * pairsPerWater);
-        const kinds = [];
-        for (let i = 0; i < nPair; i++) kinds.push('Na', 'Cl');
-        for (let i = 0; i < nW; i++) kinds.push('W');
-        for (let i = kinds.length - 1; i > 0; i--) {
-            const j = (rng.random() * (i + 1)) | 0;
-            [kinds[i], kinds[j]] = [kinds[j], kinds[i]];
-        }
-        const cols = Math.ceil(Math.sqrt(kinds.length * (fx1 - fx0) / height));
-        const rows = Math.ceil(kinds.length / cols);
-        kinds.forEach((kind, n) => {
-            const col = n % cols, row = (n / cols) | 0;
-            store.add({
-                x: fx0 + (col + 0.5 + (rng.random() - 0.5) * 0.3) * (fx1 - fx0) / cols,
-                y: (row + 0.5 + (rng.random() - 0.5) * 0.3) * height / rows,
-                mass: ELECTRODE_FF[kind].mass,
-                species: kind,
-                radius: ELECTRODE_FF[kind].sigma / 2,
-                charge: ELECTRODE_FF[kind].q,
-                fixed: false,
-            });
+        const { electrodes, surfL, surfR, backL, backR } = addElectrodes(store, {
+            auLayers, nRows, ySp, gold: ff.Au, charge: ff.Au.q,
+            layerX: (layer, side) => side === 'left' ? x0 + layer * rowGap : width - x0 - layer * rowGap,
+            staggered: layer => layer % 2 === 1,
         });
 
-        const lj = new LJForce({ species: ELECTRODE_FF, cutoff: ljCutoff, skin: ljSkin });
+        for (const { kind, x, y } of fluidSlots({ xMin: surfXL + 2.6, xMax: surfXR - 2.6, height, waterDensity, pairsPerWater, rng })) {
+            store.add({ x, y, mass: ff[kind].mass, species: kind, radius: ff[kind].sigma / 2, charge: ff[kind].q, fixed: false });
+        }
+
+        const { pairs: _pairs, ...speciesOnly } = ff;
+        const lj = new LJForce({ species: speciesOnly, overrides: ff.pairs, cutoff: ljCutoff, skin: ljSkin });
         const coulomb = new ScreenedCoulomb2DForce({ coupling, lambda });
         coulomb.probeRepulsionSkip = new Set([...electrodes.left, ...electrodes.right]);
         const thermostat = new ThermalForce({ temperature, gamma, rng });
@@ -4503,43 +4673,8 @@
             }),
         };
 
-        let recenterConstraints = [];
-        const setElectrodeMode = mode => {
-            if (!['anchored', 'frozen', 'recenter'].includes(mode)) throw new RangeError(`Unknown electrode mode: ${mode}`);
-            for (const constraint of recenterConstraints) sim.removeConstraint(constraint);
-            recenterConstraints = [];
-            const gold = [...electrodes.left, ...electrodes.right];
-            for (const i of gold) store.fixed[i] = 0;
-            if (mode === 'recenter') {
-                for (const indices of [electrodes.left, electrodes.right]) {
-                    const constraint = new GroupRecenter({ indices });
-                    recenterConstraints.push(constraint);
-                    sim.addConstraint(constraint);
-                }
-                return;
-            }
-            const fixed = mode === 'frozen' ? gold : [...backL, ...backR];
-            for (const i of fixed) {
-                store.fixed[i] = 1;
-                store.vx[i] = 0;
-                store.vy[i] = 0;
-            }
-        };
-        const setCharge = q => {
-            if (cpm) throw new Error("setCharge needs chargeMode 'uniform'; use setPotential");
-            for (const i of surfL) store.charge[i] = q;
-            for (const i of surfR) store.charge[i] = -q;
-        };
-        const setPotential = dV => {
-            if (!cpm) throw new Error("setPotential needs chargeMode 'potential'; use setCharge");
-            cpm.setPotential(dV);
-            cpm.update(store, sim);
-        };
-        const setCpmSites = mode => {
-            if (!cpm) throw new Error("setCpmSites needs chargeMode 'potential'");
-            cpm.setSites(mode);
-            cpm.update(store, sim);
-        };
+        const { set: setElectrodeMode } = electrodeModes({ sim, store, electrodes, back: [...backL, ...backR] });
+        const { setCharge, setPotential, setCpmSites } = electrodeCharges({ sim, store, cpm, surfL, surfR });
         setElectrodeMode(electrodeMode);
         if (cpm) cpm.update(store, sim);
         else setCharge(charge);
@@ -4552,24 +4687,14 @@
         };
 
         return {
-            sim, store, coulomb, cpm, thermostat, profiles, surfXL, surfXR, electrodes,
+            sim, store, forceField: ff, coulomb, cpm, thermostat, profiles, surfXL, surfXR, electrodes,
             setCharge,
             setPotential,
             setCpmSites,
             setElectrodeMode,
             setProbe(p) { coulomb.probe = p; },
             relax(steps = 500) {
-                const dt0 = sim.dt, gamma0 = thermostat.gamma, maxSpeed0 = sim.maxSpeed;
-                sim.dt = 0.5;
-                thermostat.gamma = 0.2;
-                sim.maxSpeed = 0.05;
-                try {
-                    for (let k = 0; k < steps; k++) advance();
-                } finally {
-                    sim.dt = dt0;
-                    thermostat.gamma = gamma0;
-                    sim.maxSpeed = maxSpeed0;
-                }
+                relaxWith([[sim, 'dt', 0.5], [thermostat, 'gamma', 0.2], [sim, 'maxSpeed', 0.05]], steps, advance);
             },
             sample() {
                 profiles.ions.sample(store);
@@ -4579,38 +4704,29 @@
         };
     }
 
-    const LJ_INDEX = { Au: 0, Na: 1, Cl: 2, O: 3 };
-    const FF_FIELDS = { Au: ['epsilon', 'sigma', 'mass'], Na: ['epsilon', 'sigma', 'mass', 'q'], Cl: ['epsilon', 'sigma', 'mass', 'q'], water: ['qO', 'epsilon', 'sigma'] };
-
-    // The scene's force field: WATER_SLAB_FF with whole entries replaced by those given, checked.
-    function resolveForceField(given = {}) {
-        if (!given || typeof given !== 'object') throw new RangeError('forceField must be an object');
-        const ff = { ...WATER_SLAB_FF, ...given };
-        for (const key of Object.keys(ff)) if (key !== 'pairs' && !FF_FIELDS[key]) throw new RangeError(`Unknown forceField entry: ${key}`);
-        for (const [key, fields] of Object.entries(FF_FIELDS)) {
-            const e = ff[key];
-            if (!e || typeof e !== 'object') throw new RangeError(`forceField.${key} must be an object`);
-            for (const f of Object.keys(e)) if (!fields.includes(f)) throw new RangeError(`Unknown field forceField.${key}.${f}`);
-            for (const f of fields) {
-                const v = e[f];
-                if (!Number.isFinite(v)) throw new RangeError(`forceField.${key}.${f} must be finite`);
-                if ((f === 'sigma' || f === 'mass') && v <= 0) throw new RangeError(`forceField.${key}.${f} must be positive`);
-                if (f === 'epsilon' && v < 0) throw new RangeError(`forceField.${key}.epsilon must be non-negative`);
-            }
+    // Completes a slab's potential profile under a quasi-2D Ewald sum, in place: phi holds the real-space part convolved
+    // periodically; this adds the y-averaged reciprocal part (its k_y = 0 terms), subtracts the mean field E times x, and
+    // offsets phi so the bins wholly inside [lo, hi] and inside its mirror [width - hi, width - lo] centre on zero.
+    function longRangeProfile(phi, charge, { kernel, field, width, height, bin, lo, hi }) {
+        const nb = charge.length;
+        const kmax = 2 * kernel.alpha * Math.sqrt(-Math.log(1e-12)), area = width * height;
+        for (let m = 1; m * 2 * Math.PI / width <= kmax; m++) {
+            const kx = m * 2 * Math.PI / width, g = 2 * greens(kx, 0, kernel.alpha, kernel.C, area);
+            const s = Math.sin(kx * bin / 2) / (kx * bin / 2), w = g * s * s;
+            let cr = 0, ci = 0;
+            for (let j = 0; j < nb; j++) { const xj = (j + 0.5) * bin; cr += charge[j] * Math.cos(kx * xj); ci += charge[j] * Math.sin(kx * xj); }
+            for (let i = 0; i < nb; i++) { const xi = (i + 0.5) * bin; phi[i] += w * (cr * Math.cos(kx * xi) + ci * Math.sin(kx * xi)); }
         }
-        // The liquid is kept neutral by matching ion counts.
-        if (ff.Cl.q !== -ff.Na.q) throw new RangeError('forceField Cl.q must be -Na.q');
-        const pairs = ff.pairs ?? {};
-        if (typeof pairs !== 'object') throw new RangeError('forceField.pairs must be an object');
-        for (const [key, p] of Object.entries(pairs)) {
-            const sites = key.split('-');
-            if (sites.length !== 2 || !sites.every(t => t in LJ_INDEX)) throw new RangeError(`forceField.pairs ${key} must join two of Au, Na, Cl, O`);
-            if (!p || !(p.sigma > 0) || !(p.epsilon >= 0) || !Number.isFinite(p.sigma) || !Number.isFinite(p.epsilon)) {
-                throw new RangeError(`forceField.pairs ${key} needs a finite positive sigma and a non-negative epsilon`);
-            }
+        let left = 0, nl = 0, right = 0, nr = 0;
+        for (let i = 0; i < nb; i++) {
+            const x0 = i * bin, x1 = x0 + bin;
+            phi[i] -= field * (x0 + 0.5 * bin);
+            if (x0 >= lo && x1 <= hi) { left += phi[i]; nl++; }
+            if (x0 >= width - hi && x1 <= width - lo) { right += phi[i]; nr++; }
         }
-        normalizePairs(pairs, Object.keys(LJ_INDEX));
-        return ff;
+        const offset = nl && nr ? -0.5 * (left / nl + right / nr) : 0;
+        for (let i = 0; i < nb; i++) phi[i] += offset;
+        return phi;
     }
 
     // Marsaglia and Tsang (2000), shape a >= 1.
@@ -4659,10 +4775,10 @@
     // along y at `spacing` (optimised when null, as a cell relaxation) and layer gaps relaxed in x.
     function relaxGoldSlab({ auLayers = 3, ljCutoff = 6, spacing = null, gold = WATER_SLAB_FF.Au } = {}) {
         positiveInt('auLayers', auLayers);
-        positive('ljCutoff', ljCutoff);
-        if (spacing !== null) positive('spacing', spacing);
+        positive$1('ljCutoff', ljCutoff);
+        if (spacing !== null) positive$1('spacing', spacing);
         const { epsilon, sigma } = gold;
-        positive('gold.sigma', sigma);
+        positive$1('gold.sigma', sigma);
         nonNegative('gold.epsilon', epsilon);
         const key = `${auLayers},${ljCutoff},${spacing},${epsilon},${sigma}`;
         if (goldCache.has(key)) return goldCache.get(key);
@@ -4706,12 +4822,27 @@
         return result;
     }
 
-    const STATE_VERSION = 2;
+    const STATE_VERSION = 3;
     const OVERLAP = 0.7;
+
+    function firstDifference(a, b, path) {
+        if (a && b && typeof a === 'object' && typeof b === 'object') {
+            for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
+                const d = firstDifference(a[k], b[k], `${path}.${k}`);
+                if (d) return d;
+            }
+            return null;
+        }
+        return a === b ? null : path;
+    }
 
     function validateStart(start, p) {
         if (!start || typeof start !== 'object') throw new TypeError('start must be an object from exportState()');
-        if (start.version !== STATE_VERSION) throw new RangeError(`Unsupported start version: ${start.version}`);
+        if (start.version !== 2 && start.version !== STATE_VERSION) throw new RangeError(`Unsupported start version: ${start.version}`);
+        if (start.version === STATE_VERSION) {
+            const path = firstDifference(start.forceField, p.forceField, 'forceField');
+            if (path) throw new RangeError(`start was built with a different ${path}`);
+        }
         for (const k of ['latticeA', 'auLayers']) {
             if (start[k] !== p[k]) throw new RangeError(`start was built with ${k} ${start[k]}, not ${p[k]}`);
         }
@@ -4730,7 +4861,7 @@
         if (![...water, ...ions].every(Number.isFinite)) throw new RangeError('start has non-finite coordinates');
     }
 
-    function cropStart(start, { width, height, xMin, xMax, gold, pairSigma }) {
+    function cropStart(start, { width, height, xMin, xMax, gold, pairSigma, ljIndex }) {
         const half = width / 2, shift = width - start.width;
         const mapX = x => x < half ? x : x >= start.width - half ? x + shift : null;
         const items = [];
@@ -4742,7 +4873,7 @@
             const x = mapX(start.ions[2 * n]), y = start.ions[2 * n + 1];
             if (x !== null && y >= 0 && y < height) items.push({ kind, x, y });
         });
-        const typeOf = it => LJ_INDEX[it.kind === 'W' ? 'O' : it.kind];
+        const typeOf = it => ljIndex[it.kind === 'W' ? 'O' : it.kind];
         const oCom = 2 * TIP3P.mH * TIP3P.rOH * Math.cos(TIP3P.angle / 2) / (TIP3P.mO + 2 * TIP3P.mH);
         for (const it of items) {
             it.hx = it.kind === 'W' ? it.x - oCom * Math.cos(it.theta) : it.x;
@@ -4780,18 +4911,38 @@
         return { waterPos, ionList };
     }
 
-    const positive = (name, v) => {
-        if (!Number.isFinite(v) || v <= 0) throw new RangeError(`${name} must be finite and positive`);
-    };
-    const nonNegative = (name, v) => {
-        if (!Number.isFinite(v) || v < 0) throw new RangeError(`${name} must be finite and non-negative`);
-    };
-    const positiveInt0 = (name, v) => {
-        if (!Number.isInteger(v) || v < 0) throw new RangeError(`${name} must be a non-negative integer`);
-    };
-    const positiveInt = (name, v) => {
-        if (!Number.isInteger(v) || v <= 0) throw new RangeError(`${name} must be a positive integer`);
-    };
+    function exportStart({ width, height, latticeA, auLayers, charges, forceField, electrodeMode, water, store, ionFrom, ionCount }) {
+        const round = v => Math.round(v * 1000) / 1000;
+        const { x: bx, y: by, theta: th, count: nW } = water;
+        const { x, y } = store;
+        const waterList = [], ions = [], ionSpecies = [];
+        const roundY = v => { const r = round(v); return r < height ? r : r - height; };
+        for (let b = 0; b < nW; b++) {
+            waterList.push(round(bx[b]), roundY(by[b]), round(((th[b] % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI)));
+        }
+        for (let i = ionFrom; i < ionFrom + ionCount; i++) { ionSpecies.push(store.species[i]); ions.push(round(x[i]), roundY(y[i])); }
+        return { version: STATE_VERSION, width, height, latticeA, auLayers, charges, forceField: structuredClone(forceField), electrodeMode, water: waterList, ions, ionSpecies };
+    }
+
+    const WATER_SLAB_OPTIONS = [
+        'width', 'height', 'dt', 'temperature', 'thermostat', 'tau', 'gamma', 'ionGamma', 'maxSpeed', 'waterDensity', 'pairsPerWater',
+        'forceField', 'coulomb', 'accuracy', 'pppmOrder', 'pppmMesh', 'coulombCutoff', 'coulombAlpha', 'ljCutoff', 'skin', 'shellEvery',
+        'thermostatEvery', 'auLayers', 'latticeA', 'electrodeMode', 'charge', 'chargeMode', 'potential', 'electrodeCharge', 'thermoTau',
+        'cpmEvery', 'cpmSites', 'cpmInvertEvery', 'ionBin', 'waterBin', 'window', 'selfRadius', 'cursorSigma', 'cursorEpsilon',
+        'cursorCharge', 'cursorCutoff', 'cursorGrowSteps', 'start', 'healSteps', 'seed',
+    ];
+    const LJ_INDEX = { Au: 0, Na: 1, Cl: 2, O: 3 };
+    const FF_FIELDS = { Au: ['epsilon', 'sigma', 'mass'], Na: ['epsilon', 'sigma', 'mass', 'q'], Cl: ['epsilon', 'sigma', 'mass', 'q'], water: ['qO', 'epsilon', 'sigma'] };
+
+    // The scene's force field: WATER_SLAB_FF with whole entries replaced by those given and pairs merged key by key, checked.
+    function resolveForceField(given) {
+        const ff = resolveSlabForceField(WATER_SLAB_FF, given, { fields: FF_FIELDS, pairSpecies: Object.keys(LJ_INDEX) });
+        // The liquid is kept neutral by matching ion counts.
+        if (ff.Cl.q !== -ff.Na.q) throw new RangeError('forceField Cl.q must be -Na.q');
+        return ff;
+    }
+
+    const PROFILE_INSET = 1.5; // Å from each electrode surface
 
     function createWaterSlab({
         width, height,
@@ -4812,30 +4963,27 @@
         for (const k of ['ionScale', 'waterScale', 'ionMassScale', 'auIon']) {
             if (k in rest) throw new RangeError(`${k} was removed: set charges, masses and cross terms in forceField`);
         }
+        for (const k of Object.keys(rest)) throw new RangeError(`createWaterSlab: unknown option '${k}'; accepted: ${WATER_SLAB_OPTIONS.join(', ')}`);
         const ff = resolveForceField(givenForceField);
         const LJ_TYPES = [ff.Au, ff.Na, ff.Cl, { epsilon: ff.water.epsilon, sigma: ff.water.sigma }];
         const charges = { Na: ff.Na.q, Cl: ff.Cl.q, O: ff.water.qO };
         const rng = createRng(seed);
         const randG = rng.gaussian;
-        for (const [name, v] of Object.entries({ width, height, dt, coulombCutoff, ljCutoff, maxSpeed, cursorSigma, cursorCutoff })) positive(name, v);
+        for (const [name, v] of Object.entries({ width, height, dt, coulombCutoff, ljCutoff, maxSpeed, cursorSigma, cursorCutoff })) positive$1(name, v);
         positiveInt('auLayers', auLayers);
         if (latticeA === null) latticeA = relaxGoldSlab({ auLayers: 2 * auLayers, ljCutoff, gold: ff.Au }).spacing;
-        positive('latticeA', latticeA);
+        positive$1('latticeA', latticeA);
         for (const [name, v] of Object.entries({ coulombAlpha, temperature, cursorEpsilon, gamma, ionGamma, waterDensity, pairsPerWater, skin })) nonNegative(name, v);
-        for (const [name, v] of Object.entries({ auLayers, cpmEvery, shellEvery, thermostatEvery })) positiveInt(name, v);
-        if (!['csvr', 'langevin'].includes(thermostatKind)) throw new RangeError(`Unknown thermostat: ${thermostatKind}`);
-        positive('tau', tau);
-        if (!Number.isFinite(charge)) throw new RangeError('charge must be finite');
-        if (!Number.isFinite(potential)) throw new RangeError('potential must be finite');
-        if (!['uniform', 'potential', 'charge', 'thermo'].includes(chargeMode)) throw new RangeError(`Unknown charge mode: ${chargeMode}`);
-        if (!['dsf', 'ewald', 'pppm'].includes(coulombKind)) throw new RangeError(`Unknown coulomb solver: ${coulombKind}`);
+        for (const [name, v] of Object.entries({ shellEvery, thermostatEvery })) positiveInt(name, v);
+        oneOf('thermostat', thermostatKind, ['csvr', 'langevin']);
+        positive$1('tau', tau);
+        checkElectrodeOptions({ auLayers, electrodeMode, charge, chargeMode, chargeModes: ['uniform', 'potential', 'charge', 'thermo'], potential, cpmEvery, cpmSites });
+        oneOf('coulomb solver', coulombKind, ['dsf', 'ewald', 'pppm']);
         const longRange = coulombKind !== 'dsf';
         if (longRange && !['potential', 'thermo'].includes(chargeMode)) throw new RangeError("a long-range coulomb needs chargeMode 'potential' or 'thermo' (the voltage is a finite field)");
-        if (!Number.isFinite(electrodeCharge)) throw new RangeError('electrodeCharge must be finite');
-        positive('thermoTau', thermoTau);
-        if (!['surface', 'all'].includes(cpmSites)) throw new RangeError(`Unknown cpmSites: ${cpmSites}`);
-        if (!['anchored', 'frozen', 'recenter'].includes(electrodeMode)) throw new RangeError(`Unknown electrode mode: ${electrodeMode}`);
-        if (!Number.isFinite(cursorCharge)) throw new RangeError('cursorCharge must be finite');
+        finite('electrodeCharge', electrodeCharge);
+        positive$1('thermoTau', thermoTau);
+        finite('cursorCharge', cursorCharge);
         positiveInt0('cursorGrowSteps', cursorGrowSteps);
         if (healSteps !== null) nonNegative('healSteps', healSteps);
         const ljPairs = Object.entries(ff.pairs ?? {}).map(([key, p]) => {
@@ -4844,7 +4992,7 @@
         });
         const pairSigma = (a, b) => ljPairs.find(p => (p.types[0] === a && p.types[1] === b) || (p.types[0] === b && p.types[1] === a))?.sigma
             ?? 0.5 * (LJ_TYPES[a].sigma + LJ_TYPES[b].sigma);
-        if (start) validateStart(start, { width, height, latticeA, auLayers, charges });
+        if (start) validateStart(start, { width, height, latticeA, auLayers, charges, forceField: ff });
         if (height < 3 * (Math.max(coulombCutoff, ljCutoff) + skin)) {
             throw new RangeError('height must be at least 3 times (largest cutoff + skin)');
         }
@@ -4864,51 +5012,24 @@
         // uniform field across the cell (finite-field method).
         const sim = new Simulation({ count: 0, width, height, boundary: longRange ? new PeriodicBoundary() : new SlabBoundary(), dt, maxSpeed });
         const store = sim.store;
-        const electrodes = { left: [], right: [] };
-        const surfL = [], surfR = [], backL = [], backR = [];
-        const addAu = (xpos, layer, side) => {
-            const shift = (layer + (side === 'right' ? 1 : 0)) % 2 ? 0.5 : 0;
-            for (let row = 0; row < nRows; row++) {
-                const i = store.add({
-                    x: xpos, y: (row + shift) * ySp,
-                    mass: ff.Au.mass, species: 'Au', radius: ff.Au.sigma / 2, charge: 0, fixed: false,
-                });
-                electrodes[side].push(i);
-                if (layer === 0) (side === 'left' ? backL : backR).push(i);
-                if (layer === auLayers - 1) (side === 'left' ? surfL : surfR).push(i);
-            }
-        };
-        for (let layer = 0; layer < auLayers; layer++) addAu(layerX[layer], layer, 'left');
-        for (let layer = 0; layer < auLayers; layer++) addAu(width - layerX[layer], layer, 'right');
+        const { electrodes, surfL, surfR, backL, backR } = addElectrodes(store, {
+            auLayers, nRows, ySp, gold: ff.Au, charge: 0,
+            layerX: (layer, side) => side === 'left' ? layerX[layer] : width - layerX[layer],
+            staggered: (layer, side) => (layer + (side === 'right' ? 1 : 0)) % 2 === 1,
+        });
         const nAu = store.count;
 
         let waterPos, ionList;
         if (start) {
             const gold = [];
             for (let i = 0; i < nAu; i++) gold.push({ x: store.x[i], y: store.y[i] });
-            ({ waterPos, ionList } = cropStart(start, { width, height, xMin: surfXL, xMax: surfXR, gold, pairSigma }));
+            ({ waterPos, ionList } = cropStart(start, { width, height, xMin: surfXL, xMax: surfXR, gold, pairSigma, ljIndex: LJ_INDEX }));
         } else {
-            const fx0 = surfXL + 2.6, fx1 = surfXR - 2.6;
-            const nW0 = Math.round((fx1 - fx0) * height * waterDensity), nPair = Math.round(nW0 * pairsPerWater);
-            const kinds = [];
-            for (let i = 0; i < nPair; i++) kinds.push('Na', 'Cl');
-            for (let i = 0; i < nW0; i++) kinds.push('W');
-            for (let i = kinds.length - 1; i > 0; i--) {
-                const j = (rng.random() * (i + 1)) | 0;
-                [kinds[i], kinds[j]] = [kinds[j], kinds[i]];
-            }
-            const cols = Math.ceil(Math.sqrt(kinds.length * (fx1 - fx0) / height));
-            const rows = Math.ceil(kinds.length / cols);
-            const slot = n => ({
-                x: fx0 + ((n % cols) + 0.5 + (rng.random() - 0.5) * 0.3) * (fx1 - fx0) / cols,
-                y: (((n / cols) | 0) + 0.5 + (rng.random() - 0.5) * 0.3) * height / rows,
-            });
             waterPos = [];
             ionList = [];
-            kinds.forEach((kind, n) => {
-                const p = slot(n);
-                if (kind === 'W') waterPos.push(p); else ionList.push({ kind, ...p });
-            });
+            for (const slot of fluidSlots({ xMin: surfXL + 2.6, xMax: surfXR - 2.6, height, waterDensity, pairsPerWater, rng })) {
+                (slot.kind === 'W' ? waterPos : ionList).push(slot);
+            }
         }
         const nW = waterPos.length;
         for (const { kind, x: ix, y: iy } of ionList) {
@@ -5007,6 +5128,8 @@
         let chargeSampled = 0, potentialTable = null;
 
         const ionSlots = Int32Array.from({ length: nIon }, (_, k) => nAu + k);
+        const ionsOf = sp => ionSlots.filter(i => store.species[i] === sp);
+        const indices = { Au: Int32Array.from([...electrodes.left, ...electrodes.right]), Na: ionsOf('Na'), Cl: ionsOf('Cl'), O: oIndex, H: hIndex };
         const stats = { bodyResets: 0, speedCaps: 0, omegaCaps: 0 };
         // heat: energy the thermostats put in; work: energy the moving cursor put in; epoch: counts discrete external changes
         // (settings, cursor on, off or growing, relax), across which the conserved energy jumps.
@@ -5016,27 +5139,13 @@
         let thermoCount = 0, timeFs = 0;
         const { x, y, vx, vy, fx, fy, mass, fixed } = store;
 
-        let recenterConstraints = [];
+        // The water slab steps itself (advance), so it applies modes.constraints there rather than through sim.step.
+        const modes = electrodeModes({ sim, store, electrodes, back: [...backL, ...backR], anchored });
         const setElectrodeMode = mode => {
             bump();
-            if (!['anchored', 'frozen', 'recenter'].includes(mode)) throw new RangeError(`Unknown electrode mode: ${mode}`);
             // Under long range the two halves are one slab joined through the x boundary; recentering each would fold gold across it.
             if (longRange && mode === 'recenter') throw new RangeError("electrodeMode 'recenter' is not available with a long-range coulomb; use 'anchored' or 'frozen'");
-            for (const constraint of recenterConstraints) sim.removeConstraint(constraint);
-            recenterConstraints = [];
-            const gold = [...electrodes.left, ...electrodes.right];
-            for (const i of gold) { fixed[i] = 0; anchored[i] = 0; }
-            if (mode === 'recenter') {
-                for (const indices of [electrodes.left, electrodes.right]) {
-                    const constraint = new GroupRecenter({ indices });
-                    recenterConstraints.push(constraint);
-                    sim.addConstraint(constraint);
-                }
-            } else {
-                for (const i of mode === 'frozen' ? gold : [...backL, ...backR]) {
-                    fixed[i] = 1; anchored[i] = 1; vx[i] = 0; vy[i] = 0;
-                }
-            }
+            modes.set(mode);
             pairs.invalidate();
         };
 
@@ -5226,7 +5335,7 @@
             if (++thermoCount % thermostatEvery === 0) thermalize();
             drift(h);
             wrap();
-            for (const c of recenterConstraints) c.apply(store, sim);
+            for (const c of modes.constraints) c.apply(store, sim);
             syncSites();
             const fpx = cursorState.fx, fpy = cursorState.fy, moved = moveCursor();
             computeForces();
@@ -5236,36 +5345,11 @@
             siteVelocities();
         };
 
-        const setCharge = q => {
-            bump();
-            if (cpm) throw new Error("setCharge needs chargeMode 'uniform'; use setPotential or setElectrodeCharge");
-            if (!Number.isFinite(q)) throw new RangeError('charge must be finite');
-            for (const i of surfL) store.charge[i] = q;
-            for (const i of surfR) store.charge[i] = -q;
-        };
-        const setPotential = dV => {
-            bump();
-            if (!cpm || cpm.mode === 'charge') throw new Error("setPotential needs chargeMode 'potential' or 'thermo'");
-            cpm.setPotential(dV);
-            cpm.update(store, sim);
-        };
-        const setElectrodeCharge = Q => {
-            bump();
-            if (!cpm || cpm.mode !== 'charge') throw new Error("setElectrodeCharge needs chargeMode 'charge'");
-            cpm.setCharge(Q);
-            cpm.update(store, sim);
-        };
+        const { setCharge, setPotential, setElectrodeCharge, setCpmSites } = electrodeCharges({ sim, store, cpm, surfL, surfR, onChange: bump });
         const setTemperature = T => {
             if (!Number.isFinite(T) || T < 0) throw new RangeError('temperature must be finite and non-negative');
             thermostat.temperature = T;
             if (cpm) cpm.temperature = T;
-        };
-
-        const setCpmSites = mode => {
-            bump();
-            if (!cpm) throw new Error("setCpmSites needs a constant-potential charge mode");
-            cpm.setSites(mode);
-            cpm.update(store, sim);
         };
         const cursorRc2 = cursorCutoff * cursorCutoff;
         const cA12 = new Float64Array(4), cA6 = new Float64Array(4), cFc = new Float64Array(4);
@@ -5433,23 +5517,10 @@
 
         const relax = (steps = 3000) => {
             bump();
-            const dt0 = sim.dt, g0 = state.gamma, gi0 = thermostat.gamma, mv0 = sim.maxSpeed, mo0 = state.maxOmega, kind0 = state.thermostat;
-            sim.dt = 0.5;
-            state.thermostat = 'langevin';
-            state.gamma = 0.1;
-            thermostat.gamma = 0.1;
-            sim.maxSpeed = 0.02;
-            state.maxOmega = 0.1;
-            try {
-                for (let k = 0; k < steps; k++) advance();
-            } finally {
-                sim.dt = dt0;
-                state.gamma = g0;
-                thermostat.gamma = gi0;
-                sim.maxSpeed = mv0;
-                state.maxOmega = mo0;
-                state.thermostat = kind0;
-            }
+            relaxWith([
+                [sim, 'dt', 0.5], [state, 'thermostat', 'langevin'], [state, 'gamma', 0.1], [thermostat, 'gamma', 0.1],
+                [sim, 'maxSpeed', 0.02], [state, 'maxOmega', 0.1],
+            ], steps, advance);
             stats.speedCaps = stats.omegaCaps = stats.bodyResets = 0;
         };
 
@@ -5484,16 +5555,9 @@
             return { gold: gold * c, ions: ions * c, trans: trans * c, rot: rot * c, nGold, total: (gold + ions + trans + rot) * c };
         }
 
-        const round = v => Math.round(v * 1000) / 1000;
-        const exportState = () => {
-            const water = [], ions = [], ionSpecies = [];
-            const roundY = v => { const r = round(v); return r < height ? r : r - height; };
-            for (let b = 0; b < nW; b++) {
-                water.push(round(bx[b]), roundY(by[b]), round(((th[b] % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI)));
-            }
-            for (let i = nAu; i < nAu + nIon; i++) { ionSpecies.push(store.species[i]); ions.push(round(x[i]), roundY(y[i])); }
-            return { version: STATE_VERSION, width, height, latticeA, auLayers, charges, electrodeMode, water, ions, ionSpecies };
-        };
+        const exportState = () => exportStart({
+            width, height, latticeA, auLayers, charges, forceField: ff, electrodeMode, water: body, store, ionFrom: nAu, ionCount: nIon,
+        });
 
         return {
             sim, store, coulomb, pairs, cpm, thermostat, profiles, stats, state, forceField: ff,
@@ -5503,7 +5567,7 @@
                 get charge() { return cursorState.q; },
                 get x() { return x[cur]; },
                 get y() { return y[cur]; },
-            }, surfXL, surfXR, nAu, nIon, nWater: nW,
+            }, surfXL, surfXR, nAu, nIon, nWater: nW, indices,
             step, exportState, setCharge, setPotential, setElectrodeCharge, setCpmSites, setElectrodeMode, setProbe, setCursorCharge, setTemperature,
             relax,
             setBias(fn) {
@@ -5520,6 +5584,23 @@
                     chargeSamples[chargeSampled++ % window] = cpm.charge;
                 }
             },
+            // Mean profiles divided by their mean over the middle of the cell, for the x range between the electrode
+            // surfaces less an inset. Each series holds one value per bin from ceil(from / bin), water and ions on their own bins.
+            relativeProfiles() {
+                const bulkOf = (arr, bin) => {
+                    const lo = Math.floor(width * 0.35 / bin), hi = Math.floor(width * 0.65 / bin);
+                    let a = 0;
+                    for (let b = lo; b < hi; b++) a += arr[b];
+                    return a / (hi - lo) || 1;
+                };
+                const from = surfXL + PROFILE_INSET, to = surfXR - PROFILE_INSET;
+                const rel = (prof, group) => {
+                    const raw = prof.mean(group), bin = prof.bin, bulk = bulkOf(raw, bin), x = [], value = [];
+                    for (let b = Math.ceil(from / bin), hi = Math.floor(to / bin) - 1; b <= hi; b++) { x.push((b + 0.5) * bin); value.push(raw[b] / bulk); }
+                    return { x, value };
+                };
+                return { from, to, water: rel(profiles.water, 'W'), Na: rel(profiles.ions, 'Na'), Cl: rel(profiles.ions, 'Cl') };
+            },
             // Mean electrostatic potential across x over the sampling window, averaged over y, in kcal/(mol e) per
             // charge-profile bin; it is the model's own DSF potential, so it is exact up to the binning.
             // Under a long-range solver: the real-space part convolved periodically, plus the y-averaged reciprocal part
@@ -5529,31 +5610,14 @@
                 const q = profiles.charge.mean('q');
                 const phi = potentialProfile(q, potentialTable, { periodic: longRange });
                 if (!longRange) return phi;
-                const nb = q.length, n = Math.min(chargeSampled, window);
+                const n = Math.min(chargeSampled, window);
                 let E = 0;
                 for (let k = 0; k < n; k++) E += fieldSamples[k];
                 E = n ? E / n : field.field;
-                const kmax = 2 * coulomb.alpha * Math.sqrt(-Math.log(1e-12)), area = width * height;
-                for (let m = 1; m * 2 * Math.PI / width <= kmax; m++) {
-                    const kx = m * 2 * Math.PI / width, g = 2 * greens(kx, 0, coulomb.alpha, coulomb.C, area);
-                    const s = Math.sin(kx * waterBin / 2) / (kx * waterBin / 2), w = g * s * s;
-                    let cr = 0, ci = 0;
-                    for (let j = 0; j < nb; j++) { const xj = (j + 0.5) * waterBin; cr += q[j] * Math.cos(kx * xj); ci += q[j] * Math.sin(kx * xj); }
-                    for (let i = 0; i < nb; i++) { const xi = (i + 0.5) * waterBin; phi[i] += w * (cr * Math.cos(kx * xi) + ci * Math.sin(kx * xi)); }
-                }
                 // Gauge: bins wholly inside the gold between its back two layers (clear of the charged surface plane),
                 // centred on zero between the halves.
                 const [lo, hi] = auLayers > 1 ? [layerX[0], layerX[1]] : [0, surfXL];
-                let left = 0, nl = 0, right = 0, nr = 0;
-                for (let i = 0; i < nb; i++) {
-                    const x0 = i * waterBin, x1 = x0 + waterBin;
-                    phi[i] -= E * (x0 + 0.5 * waterBin);
-                    if (x0 >= lo && x1 <= hi) { left += phi[i]; nl++; }
-                    if (x0 >= width - hi && x1 <= width - lo) { right += phi[i]; nr++; }
-                }
-                const offset = nl && nr ? -0.5 * (left / nl + right / nr) : 0;
-                for (let i = 0; i < nb; i++) phi[i] += offset;
-                return phi;
+                return longRangeProfile(phi, q, { kernel: coulomb, field: E, width, height, bin: waterBin, lo, hi });
             },
             // Differential capacitance var(Q)/kT of the left electrode over the sampling window, in e^2/(kcal/mol),
             // the units of cpm.vacuumCapacitance; null where the charge does not fluctuate at fixed potential.
@@ -5583,6 +5647,148 @@
             },
             get timeFs() { return timeFs; },
         };
+    }
+
+    const TOP = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'neighbor', 'velocity', 'fixes', 'seed'];
+    const SPECIES_FIELDS = ['mass', 'q', 'epsilon', 'sigma'];
+    const ATOM_FIELDS = ['species', 'x', 'y', 'vx', 'vy'];
+    const BOUNDARIES = { 'p p': PeriodicBoundary, 'f p': SlabBoundary, 'f f': ReflectiveBoundary };
+
+    const PAIR_STYLES = {
+        'lj/cut':          { keys: ['style', 'cutoff'], coulomb: false },
+        'lj/cut/coul/dsf': { keys: ['style', 'cutoff', 'coulCutoff', 'alpha'], coulomb: true },
+    };
+
+    const FIXES = {
+        langevin:         { keys: ['temperature', 'damp'], make: (f, rng) => new ThermalForce({ temperature: f.temperature, gamma: 1 / f.damp, rng }) },
+        nvt:              { keys: ['temperature', 'damp'], make: f => new NoseHooverForce({ temperature: f.temperature, tau: f.damp }) },
+        'temp/berendsen': { keys: ['temperature', 'damp'], make: f => new BerendsenForce({ temperature: f.temperature, tau: f.damp }) },
+        andersen:         { keys: ['temperature', 'nu'],   make: (f, rng) => new AndersenForce({ temperature: f.temperature, nu: f.nu, rng }) },
+    };
+
+    const positive = (where, v) => {
+        if (!Number.isFinite(v) || v <= 0) throw new RangeError(`createSystem: ${where} must be finite and positive`);
+    };
+
+    function makeBoundary(boundary) {
+        if (typeof boundary !== 'string') {
+            if (boundary && typeof boundary.applyPosition === 'function') return boundary;
+            throw new RangeError(`createSystem: boundary must be one of '${Object.keys(BOUNDARIES).join("', '")}' or a boundary object`);
+        }
+        const Boundary = BOUNDARIES[boundary];
+        if (!Boundary) throw new RangeError(`createSystem: unknown boundary '${boundary}'; known: ${Object.keys(BOUNDARIES).join(', ')}`);
+        return new Boundary();
+    }
+
+    function readForceField(forceField) {
+        if (!forceField || typeof forceField !== 'object') throw new RangeError('createSystem: forceField is required');
+        const { pairs = {}, ...species } = forceField;
+        const names = Object.keys(species);
+        if (!names.length) throw new RangeError('createSystem: forceField needs at least one species');
+        for (const [name, sp] of Object.entries(species)) {
+            rejectUnknown(`createSystem forceField species '${name}'`, sp, SPECIES_FIELDS);
+            positive(`forceField '${name}' mass`, sp.mass);
+            positive(`forceField '${name}' sigma`, sp.sigma);
+            if (!Number.isFinite(sp.epsilon) || sp.epsilon < 0) throw new RangeError(`createSystem: forceField '${name}' epsilon must be finite and non-negative`);
+            if (sp.q !== undefined && !Number.isFinite(sp.q)) throw new RangeError(`createSystem: forceField '${name}' q must be finite`);
+        }
+        return { species, names, pairs: resolvePairs({}, pairs, names) };
+    }
+
+    function placeAtoms(sim, atoms, species, box, rng) {
+        const add = (name, x, y, vx = 0, vy = 0) => {
+            const sp = species[name];
+            sim.store.add({ x, y, vx, vy, species: name, mass: sp.mass, charge: sp.q ?? 0, radius: sp.sigma / 2 });
+        };
+        if (Array.isArray(atoms)) {
+            for (const a of atoms) {
+                rejectUnknown('createSystem atom', a, ATOM_FIELDS);
+                if (!(a.species in species)) throw new RangeError(`createSystem: atom species '${a.species}' is not in forceField`);
+                if (!Number.isFinite(a.x) || !Number.isFinite(a.y)) throw new RangeError('createSystem: atoms need finite x and y');
+                add(a.species, a.x, a.y, a.vx, a.vy);
+            }
+            return;
+        }
+        if (!atoms || typeof atoms !== 'object') throw new RangeError('createSystem: atoms must be counts per species or an array of atoms');
+        const entries = Object.entries(atoms);
+        for (const [name, n] of entries) {
+            if (!(name in species)) throw new RangeError(`createSystem: atoms species '${name}' is not in forceField`);
+            if (!Number.isInteger(n) || n < 0) throw new RangeError(`createSystem: atoms '${name}' must be a non-negative integer count`);
+        }
+        const total = entries.reduce((s, [, n]) => s + n, 0);
+        const positions = jitteredGrid(total, box.width, box.height, rng.random);
+        let k = 0;
+        for (const [name, n] of entries) for (let i = 0; i < n; i++, k++) add(name, positions[k][0], positions[k][1]);
+    }
+
+    function addPair(sim, pair, species, pairs, neighbor) {
+        if (pair === undefined) throw new RangeError(`createSystem: pair is required; use a style (${Object.keys(PAIR_STYLES).join(', ')}) or null for none`);
+        const charged = Object.values(species).some(sp => sp.q);
+        if (pair === null) {
+            if (charged) throw new RangeError('createSystem: charged species need pair style lj/cut/coul/dsf (charge without a Coulomb pair style)');
+            return;
+        }
+        const spec = PAIR_STYLES[pair.style];
+        if (!spec) throw new RangeError(`createSystem: unknown pair style '${pair.style}'; known: ${Object.keys(PAIR_STYLES).join(', ')}`);
+        rejectUnknown(`createSystem pair '${pair.style}'`, pair, spec.keys);
+        positive('pair cutoff', pair.cutoff);
+        if (charged && !spec.coulomb) throw new RangeError(`createSystem: charged species need pair style lj/cut/coul/dsf, not '${pair.style}' (charge without a Coulomb pair style)`);
+        const ljSpecies = Object.fromEntries(Object.entries(species).map(([n, sp]) => [n, { epsilon: sp.epsilon, sigma: sp.sigma }]));
+        sim.addForce(new LJForce({ species: ljSpecies, cutoff: pair.cutoff, overrides: pairs, ...(neighbor.skin !== undefined && { skin: neighbor.skin }) }));
+        // Pairs see only the nearest image, so a cutoff must stay under half of every periodic length.
+        const periodic = [sim.boundary.periodicX && sim.width, sim.boundary.periodicY && sim.height].filter(Boolean);
+        const half = Math.min(...periodic) / 2;
+        const checkCutoff = (name, rc) => { if (rc + (neighbor.skin ?? 0) >= half) throw new RangeError(`createSystem: ${name} plus neighbor skin (${rc + (neighbor.skin ?? 0)} Å) must be less than half the periodic box length (${half} Å)`); };
+        checkCutoff('pair cutoff', pair.cutoff);
+        if (spec.coulomb) {
+            const cutoff = pair.coulCutoff ?? pair.cutoff;
+            positive('pair coulCutoff', cutoff);
+            checkCutoff('pair coulCutoff', cutoff);
+            sim.addForce(new CoulombPairForce({ kernel: new DSFKernel({ cutoff, ...(pair.alpha !== undefined && { alpha: pair.alpha }) }) }));
+        }
+    }
+
+    function setTemperature(sim, { temperature, seed }) {
+        positive('velocity temperature', temperature);
+        sim.initVelocities(temperature, seed === undefined ? sim.rng : createRng(seed));
+        const t = sim.temperature();
+        if (t <= 0) return;
+        const s = Math.sqrt(temperature / t), { vx, vy, count } = sim.store;
+        for (let i = 0; i < count; i++) { vx[i] *= s; vy[i] *= s; }
+    }
+
+    // Builds a Simulation from one LAMMPS-style input object (units real: Å, fs, amu, kcal/mol, e); see the README.
+    function createSystem(input = {}) {
+        rejectUnknown('createSystem', input, TOP);
+        const { units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed } = input;
+        if (units !== 'real') throw new RangeError(`createSystem: units must be 'real', got '${units}'`);
+        if (!box || typeof box !== 'object') throw new RangeError('createSystem: box { width, height } is required');
+        rejectUnknown('createSystem box', box, ['width', 'height']);
+        positive('box width', box.width);
+        positive('box height', box.height);
+        rejectUnknown('createSystem neighbor', neighbor, ['skin']);
+        if (velocity !== undefined) rejectUnknown('createSystem velocity', velocity, ['temperature', 'seed']);
+        if (!Array.isArray(fixes)) throw new RangeError('createSystem: fixes must be an array');
+        if (timestep !== undefined) positive('timestep', timestep);
+
+        const { species, pairs } = readForceField(forceField);
+        const rng = createRng(seed);
+        const sim = new Simulation({ width: box.width, height: box.height, boundary: makeBoundary(boundary), rng, ...(timestep !== undefined && { dt: timestep }) });
+        placeAtoms(sim, atoms, species, box, rng);
+        addPair(sim, pair, species, pairs, neighbor);
+
+        for (const fix of fixes) {
+            const spec = FIXES[fix?.style];
+            if (!spec) throw new RangeError(`createSystem: unknown fix style '${fix?.style}'; known: ${Object.keys(FIXES).join(', ')}`);
+            rejectUnknown(`createSystem fix '${fix.style}'`, fix, ['style', ...spec.keys]);
+            for (const k of spec.keys) positive(`fix '${fix.style}' ${k}`, fix[k]);
+            const force = spec.make(fix, rng);
+            force.enabled = true;
+            sim.addForce(force);
+        }
+
+        if (velocity) setTemperature(sim, velocity);
+        return sim;
     }
 
     const STALL_S = 0.25; // a frame after a longer gap runs at most this much real time of steps
@@ -6232,6 +6438,7 @@
     exports.GravityForce = GravityForce;
     exports.GroupRecenter = GroupRecenter;
     exports.KB = KB;
+    exports.KCAL_PER_VOLT = KCAL_PER_VOLT;
     exports.LJForce = LJForce;
     exports.MeanSquaredDisplacement = MeanSquaredDisplacement;
     exports.MorseForce = MorseForce;
@@ -6259,6 +6466,7 @@
     exports.WATER_SLAB_THEME = WATER_SLAB_THEME;
     exports.createElectrodeSlab = createElectrodeSlab;
     exports.createRng = createRng;
+    exports.createSystem = createSystem;
     exports.createWaterSlab = createWaterSlab;
     exports.createWaterSlabRenderer = createWaterSlabRenderer;
     exports.harmonicRestraint = harmonicRestraint;
