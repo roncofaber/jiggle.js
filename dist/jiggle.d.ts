@@ -64,6 +64,8 @@ export interface SimulationOptions {
     maxSpeed?: number;
     /** Timestep in fs (default 1). */
     dt?: number;
+    /** Units style that energy() and temperature() report in (default 'real'); everything else stays real. */
+    units?: UnitStyle;
     /** Random source for initial velocities and mixtures (default: a fresh unseeded createRng()). */
     rng?: Rng;
 }
@@ -129,11 +131,13 @@ export class Simulation {
     rng: Rng;
     /** Two per free particle, less two when the box is periodic in x and y and nothing is fixed. */
     degreesOfFreedom(): number;
-    /** In K, from KE = dof kBT / 2. */
+    /** The units style of energy() and temperature(); converts anything read from the store (real) to it. */
+    readonly units: Units;
+    /** From KE = dof kBT / 2, in the units style (K for real and metal, T* for lj). */
     temperature(): number;
     /** In amu Å²/fs², the integrator's internal units; use energy() for kcal/mol. */
     kineticEnergy(): number;
-    /** Kinetic, potential (every enabled force with potentialEnergy) and total energy in kcal/mol. */
+    /** Kinetic, potential (every enabled force with potentialEnergy) and total energy in the units style (kcal/mol for real). */
     energy(): { kinetic: number; potential: number; total: number };
     initVelocities(temperature: number, rng?: Rng): this;
     readonly particleCount: number;
@@ -214,6 +218,23 @@ export const KB: number;
 export const FORCE_CONV: number;
 /** kcal/(mol e) per volt: the potential option of the constant-potential scenes is in kcal/(mol e). */
 export const KCAL_PER_VOLT: number;
+/** kcal Å/(mol e²), the Coulomb constant in real units. */
+export const COULOMB_K: number;
+
+export type UnitStyle = 'real' | 'metal' | 'lj';
+export type UnitDimension = 'length' | 'time' | 'mass' | 'energy' | 'charge' | 'temperature' | 'velocity' | 'force' | 'inverseLength' | 'frequency';
+/** Internal (real) value of one user unit per base dimension, and the unit labels. */
+export const UNIT_STYLES: { [style in UnitStyle]: { length: number; time: number; mass: number; energy: number; charge: number; temperature: number; labels: { length: string; time: string; mass: string; energy: string; charge: string; temperature: string } } };
+export interface Units {
+    readonly style: UnitStyle;
+    /** From the style to the internal real units. */
+    toInternal(dimension: UnitDimension, value: number): number;
+    /** From the internal real units to the style. */
+    toUser(dimension: UnitDimension, value: number): number;
+    label(dimension: UnitDimension): string;
+}
+/** A converter between a units style and the internal real units; an unknown style or dimension throws. */
+export function createUnits(style?: UnitStyle): Units;
 
 /** Uniform cell list: build() bins particles by cutoff-sized cells, forEachPair() visits each pair in neighbouring cells once. */
 export class CellGrid {
@@ -467,27 +488,28 @@ export type SystemFix =
     | { style: 'langevin' | 'nvt' | 'temp/berendsen'; temperature: number; damp: number }
     | { style: 'andersen'; temperature: number; nu: number };
 export interface SystemInput {
-    units?: 'real';
+    /** Units style of every dimensioned input value; default 'real'. */
+    units?: UnitStyle;
     box: { width: number; height: number };
     /** x then y: 'p p' periodic, 'f p' walls in x, 'f f' walls on all sides; walls reflect. Default 'p p'. */
     boundary?: 'p p' | 'f p' | 'f f' | PeriodicBoundary | SlabBoundary | ReflectiveBoundary | AbsorbingBoundary;
-    /** fs; default 1. */
+    /** In the units style's time (fs for real); default 1 fs. */
     timestep?: number;
     /** Species entries plus `pairs`, cross terms keyed 'A-B' in either order, or 'mix'. */
     forceField: { pairs?: { [pair: string]: { epsilon: number; sigma: number } | 'mix' }; [species: string]: SystemSpecies | { [pair: string]: { epsilon: number; sigma: number } | 'mix' } | undefined };
     /** Counts per species on a jittered grid, or explicit atoms. */
     atoms: { [species: string]: number } | SystemAtom[];
-    /** Required; null for no pair force (not allowed with charged species). Cutoffs in Å. */
+    /** Required; null for no pair force (not allowed with charged species). Cutoffs in the style's length. */
     pair: { style: 'lj/cut'; cutoff: number }
         | { style: 'lj/cut/coul/dsf'; cutoff: number; coulCutoff?: number; alpha?: number }
         | null;
-    /** Verlet list skin in Å; default 0. */
+    /** Verlet list skin in the style's length; default 0. */
     neighbor?: { skin?: number };
     velocity?: { temperature: number; seed?: number };
     fixes?: SystemFix[];
     seed?: number;
 }
-/** Builds a Simulation from a LAMMPS-style input in real units. Unknown keys throw. */
+/** Builds a Simulation from a LAMMPS-style input in the given units style. Unknown keys throw. */
 export function createSystem(input: SystemInput): Simulation;
 
 export const AU_ION_3D: { Na: { epsilon: number; sigma: number }; Cl: { epsilon: number; sigma: number } };

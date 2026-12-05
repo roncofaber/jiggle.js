@@ -231,7 +231,7 @@ The scene exposes `sim`, `store`, `forceField`, `coulomb`, `cpm` (the `ConstantP
 
 ## Building a system
 
-`createSystem` reads like a LAMMPS input in `real` units (Å, fs, amu, kcal/mol, e) and returns a `Simulation`. Unknown keys throw and name the accepted ones.
+`createSystem` reads like a LAMMPS input and returns a `Simulation`. Unknown keys throw and name the accepted ones. `units` sets the style of every dimensioned value: `real` (default), `metal` or `lj` (see [Units and constants](#units-and-constants)); the comments below are for `real`.
 
 ```js
 import { createSystem } from 'jiggle.js';
@@ -268,6 +268,20 @@ const mix = createSystem({
     pair: { style: 'lj/cut', cutoff: 10 },
     velocity: { temperature: 100, seed: 2 },
     fixes: [{ style: 'nvt', temperature: 100, damp: 200 }],
+});
+```
+
+The same Lennard-Jones fluid in reduced units, with `sim.energy()` in ε and `sim.temperature()` in T*:
+
+```js
+const lj = createSystem({
+    units: 'lj',
+    box: { width: 20, height: 20 },
+    timestep: 0.005,                       // τ
+    forceField: { A: { mass: 1, epsilon: 1, sigma: 1 } },
+    atoms: { A: 100 },
+    pair: { style: 'lj/cut', cutoff: 2.5 },
+    velocity: { temperature: 1, seed: 1 },
 });
 ```
 
@@ -308,15 +322,16 @@ A `fromMixture` group takes `species`, `count`, `radius` (or `radiusMin` and `ra
 | `sim.addForce(force)` / `removeForce(force)` | Chainable |
 | `sim.addConstraint(constraint)` / `sim.removeConstraint(constraint)` | Chainable; constraints run after each step |
 | `sim.addParticle(desc)` / `removeParticle(index)` | O(1) removal |
-| `sim.temperature()` | Instantaneous temperature in K, `2 KE / (dof kB)` |
+| `sim.temperature()` | Instantaneous temperature, `2 KE / (dof kB)`, in the units style (K for real) |
 | `sim.degreesOfFreedom()` | Two per free particle, less two when the box is periodic in x and y and nothing is fixed (the conserved total momentum) |
 | `sim.initVelocities(temperature)` | Chainable Maxwell-Boltzmann velocity initialization in K |
 | `sim.kineticEnergy()` | Total kinetic energy in amu Å²/fs², the integrator's internal units |
-| `sim.energy()` | `{ kinetic, potential, total }` in kcal/mol: the potential sums `potentialEnergy(store, sim)` of every enabled force that has one (a thermostat reservoir is not included) |
+| `sim.energy()` | `{ kinetic, potential, total }` in the units style (kcal/mol for real): the potential sums `potentialEnergy(store, sim)` of every enabled force that has one (a thermostat reservoir is not included) |
 | `sim.particleCount` | Live particle count |
 | `sim.store` | Structure-of-arrays backing store |
 | `sim.zeroCOMVelocity` | Subtract COM drift each step (off by default; meaningless with periodic boundaries) |
 | `sim.dt`, `sim.maxSpeed`, `sim.width`, `sim.height`, `sim.boundary` | The constructor options, as properties |
+| `sim.units` | The units style's converter (`style`, `toInternal(dim, v)`, `toUser(dim, v)`, `label(dim)`); the store and `dt` stay in real units |
 | `sim.rng` | Random source of `initVelocities` and the `from*` initialisers |
 
 `createRng(seed)` returns a seeded generator (mulberry32) with `random()` in [0, 1) and `gaussian()`; `ThermalForce`, `AndersenForce` and the scenes take one as `rng` (scenes: `seed`), so a run that is given a seed never calls `Math.random`.
@@ -593,13 +608,22 @@ const sodium = ions.mean('Na');
 
 ### Units and constants
 
-LAMMPS "real": distance Å, time fs, energy kcal/mol, mass amu, charge e, force kcal/(mol·Å), temperature K. `sim.energy()` is in kcal/mol; `sim.kineticEnergy()` is in the internal amu Å²/fs² (divide by `FORCE_CONV` for kcal/mol).
+The engine works in LAMMPS "real" units only: distance Å, time fs, energy kcal/mol, mass amu, charge e, force kcal/(mol·Å), temperature K. Other styles are translated at the edges: `createSystem({ units })` converts its input once, and `sim.energy()` and `sim.temperature()` report in that style, while `sim.store`, `sim.dt` and every force, fix and scene stay in real units (`sim.units.toUser(dim, v)` converts what you read from them). `sim.kineticEnergy()` is in the internal amu Å²/fs².
+
+| Style | Length | Time | Mass | Energy | Charge | Temperature |
+|-------|--------|------|------|--------|--------|-------------|
+| `real` | Å | fs | amu | kcal/mol | e | K |
+| `metal` | Å | ps | amu | eV (`KCAL_PER_VOLT` kcal/mol) | e | K |
+| `lj` | σ | τ | m | ε | q* | T* |
+
+`lj` takes σ = 1 Å, ε = 1 kcal/mol and m = 1 amu, so τ = 1/√`FORCE_CONV` ≈ 48.89 fs, T* = kB T/ε and q* = q √`COULOMB_K`. `createUnits(style)` returns the converter for dimensions `length`, `time`, `mass`, `energy`, `charge`, `temperature`, `velocity`, `force`, `inverseLength` and `frequency`; `UNIT_STYLES` holds the factors.
 
 | Constant | Value | Description |
 |----------|-------|-------------|
 | `KB` | `0.0019872067` | Boltzmann constant, kcal/(mol·K), as LAMMPS |
 | `FORCE_CONV` | `4.184e-4` | (Å/fs)² per (kcal/mol)/amu |
-| `KCAL_PER_VOLT` | `23.0605` | kcal/(mol e) per volt, the unit of `potential` in the constant-potential scenes |
+| `KCAL_PER_VOLT` | `23.0605` | kcal/(mol e) per volt, the unit of `potential` in the constant-potential scenes, and kcal/mol per eV |
+| `COULOMB_K` | `332.0637` | Coulomb constant, kcal Å/(mol e²) |
 
 ## Development
 

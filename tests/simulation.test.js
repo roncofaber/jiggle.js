@@ -506,3 +506,31 @@ test('createUnits: metal and lj convert to the internal real units and back', ()
     assert.throws(() => createUnits('cgs'), /real, metal, lj/);
     assert.throws(() => createUnits('real').toInternal('pressure', 1), /length/);
 });
+
+test('createSystem units: a metal input is the same system as its real one, and reports eV', () => {
+    const real = argon({ seed: 2 });
+    const metal = argon({ seed: 2, units: 'metal', forceField: { Ar: { ...ARGON.Ar, epsilon: ARGON.Ar.epsilon / KCAL_PER_VOLT } }, timestep: 0.002 });
+    for (let i = 0; i < 50; i++) { real.step(); metal.step(); }
+    for (let i = 0; i < 100; i++) assert.ok(Math.abs(real.store.x[i] - metal.store.x[i]) < 1e-9);
+    assert.ok(Math.abs(metal.energy().total * KCAL_PER_VOLT / real.energy().total - 1) < 1e-9);
+    assert.ok(Math.abs(metal.temperature() / real.temperature() - 1) < 1e-9);
+});
+
+test('createSystem units: lj reads reduced temperature, time and charge', () => {
+    const sim = createSystem({
+        units: 'lj', box: { width: 20, height: 20 }, forceField: { A: { mass: 1, epsilon: 1, sigma: 1 } }, atoms: { A: 100 },
+        pair: { style: 'lj/cut', cutoff: 2.5 }, velocity: { temperature: 1, seed: 1 }, timestep: 0.005,
+    });
+    assert.ok(Math.abs(sim.temperature() - 1) < 1e-9);
+    assert.ok(Math.abs(sim.dt / (0.005 * UNIT_STYLES.lj.time) - 1) < 1e-12);
+    const e0 = sim.energy().total;
+    for (let i = 0; i < 500; i++) sim.step();
+    assert.ok(Math.abs(sim.energy().total / e0 - 1) < 1e-3);
+
+    const pairOf = (units, q) => createSystem({
+        units, box: { width: 30, height: 30 }, forceField: { P: { mass: 1, q, epsilon: 0.1, sigma: 1 }, M: { mass: 1, q: -q, epsilon: 0.1, sigma: 1 } },
+        atoms: [{ species: 'P', x: 10, y: 10 }, { species: 'M', x: 13, y: 10 }], pair: { style: 'lj/cut/coul/dsf', cutoff: 8 },
+    }).energy().potential;
+    assert.ok(Math.abs(pairOf('lj', 1) / pairOf('real', 1 / Math.sqrt(COULOMB_K)) - 1) < 1e-12);
+    assert.throws(() => argon({ units: 'cgs' }), /real, metal, lj/);
+});

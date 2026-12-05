@@ -13,6 +13,7 @@ import { jitteredGrid }        from '../utils/placement.js';
 import { resolvePairs }        from '../utils/mixingRules.js';
 import { createRng }           from '../utils/random.js';
 import { rejectUnknown }       from '../utils/validate.js';
+import { createUnits }         from '../utils/units.js';
 
 const TOP = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'neighbor', 'velocity', 'fixes', 'seed'];
 const SPECIES_FIELDS = ['mass', 'q', 'epsilon', 'sigma'];
@@ -103,7 +104,7 @@ function addPair(sim, pair, species, pairs, neighbor) {
     // Pairs see only the nearest image, so a cutoff must stay under half of every periodic length.
     const periodic = [sim.boundary.periodicX && sim.width, sim.boundary.periodicY && sim.height].filter(Boolean);
     const half = Math.min(...periodic) / 2;
-    const checkCutoff = (name, rc) => { if (rc + (neighbor.skin ?? 0) >= half) throw new RangeError(`createSystem: ${name} plus neighbor skin (${rc + (neighbor.skin ?? 0)} Å) must be less than half the periodic box length (${half} Å)`); };
+    const checkCutoff = (name, rc) => { if (rc + (neighbor.skin ?? 0) >= half) { const L = sim.units, len = v => `${L.toUser('length', v)} ${L.label('length')}`; throw new RangeError(`createSystem: ${name} plus neighbor skin (${len(rc + (neighbor.skin ?? 0))}) must be less than half the periodic box length (${len(half)})`); } };
     checkCutoff('pair cutoff', pair.cutoff);
     if (spec.coulomb) {
         const cutoff = pair.coulCutoff ?? pair.cutoff;
@@ -116,17 +117,50 @@ function addPair(sim, pair, species, pairs, neighbor) {
 function setTemperature(sim, { temperature, seed }) {
     positive('velocity temperature', temperature);
     sim.initVelocities(temperature, seed === undefined ? sim.rng : createRng(seed));
-    const t = sim.temperature();
+    const t = sim.units.toInternal('temperature', sim.temperature());
     if (t <= 0) return;
     const s = Math.sqrt(temperature / t), { vx, vy, count } = sim.store;
     for (let i = 0; i < count; i++) { vx[i] *= s; vy[i] *= s; }
 }
 
-// Builds a Simulation from one LAMMPS-style input object (units real: Å, fs, amu, kcal/mol, e); see the README.
+const DIMS = {
+    species: { mass: 'mass', q: 'charge', epsilon: 'energy', sigma: 'length' },
+    atom:    { x: 'length', y: 'length', vx: 'velocity', vy: 'velocity' },
+    pair:    { cutoff: 'length', coulCutoff: 'length', alpha: 'inverseLength' },
+    fix:     { temperature: 'temperature', damp: 'time', nu: 'frequency' },
+};
+
+// Converts every dimensioned number of an input from its units style to the internal real units, once; anything
+// else passes through for the checks below to judge.
+function toInternal(input, u) {
+    const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
+    const map = (o, dims) => isObj(o) ? Object.fromEntries(Object.entries(o).map(([k, v]) => [k, dims[k] && typeof v === 'number' ? u.toInternal(dims[k], v) : v])) : o;
+    const { forceField, atoms, box, timestep, pair, neighbor, velocity, fixes } = input;
+    let ff = forceField;
+    if (isObj(forceField)) {
+        const { pairs, ...species } = forceField;
+        ff = Object.fromEntries(Object.entries(species).map(([n, sp]) => [n, map(sp, DIMS.species)]));
+        if (pairs !== undefined) ff.pairs = isObj(pairs) ? Object.fromEntries(Object.entries(pairs).map(([k, p]) => [k, map(p, DIMS.species)])) : pairs;
+    }
+    return {
+        ...input,
+        forceField: ff,
+        atoms: Array.isArray(atoms) ? atoms.map(a => map(a, DIMS.atom)) : atoms,
+        box: map(box, { width: 'length', height: 'length' }),
+        timestep: typeof timestep === 'number' ? u.toInternal('time', timestep) : timestep,
+        pair: map(pair, DIMS.pair),
+        neighbor: map(neighbor, { skin: 'length' }),
+        velocity: map(velocity, { temperature: 'temperature' }),
+        fixes: Array.isArray(fixes) ? fixes.map(f => map(f, DIMS.fix)) : fixes,
+    };
+}
+
+// Builds a Simulation from one LAMMPS-style input object in the given units style (default real: Å, fs, amu,
+// kcal/mol, e, K); see the README.
 export function createSystem(input = {}) {
     rejectUnknown('createSystem', input, TOP);
-    const { units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed } = input;
-    if (units !== 'real') throw new RangeError(`createSystem: units must be 'real', got '${units}'`);
+    const u = createUnits(input.units);
+    const { units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed } = toInternal(input, u);
     if (!box || typeof box !== 'object') throw new RangeError('createSystem: box { width, height } is required');
     rejectUnknown('createSystem box', box, ['width', 'height']);
     positive('box width', box.width);
@@ -138,7 +172,7 @@ export function createSystem(input = {}) {
 
     const { species, pairs } = readForceField(forceField);
     const rng = createRng(seed);
-    const sim = new Simulation({ width: box.width, height: box.height, boundary: makeBoundary(boundary), rng, ...(timestep !== undefined && { dt: timestep }) });
+    const sim = new Simulation({ width: box.width, height: box.height, boundary: makeBoundary(boundary), rng, units, ...(timestep !== undefined && { dt: timestep }) });
     placeAtoms(sim, atoms, species, box, rng);
     addPair(sim, pair, species, pairs, neighbor);
 

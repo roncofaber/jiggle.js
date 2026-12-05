@@ -1,11 +1,11 @@
 import { ParticleStore }     from './ParticleStore.js';
 import { PeriodicBoundary }  from '../boundary/PeriodicBoundary.js';
-import { FORCE_CONV, KB }    from '../utils/units.js';
+import { FORCE_CONV, KB, createUnits } from '../utils/units.js';
 import { createRng }         from '../utils/random.js';
 import { rejectUnknown }     from '../utils/validate.js';
 import { jitteredGrid }      from '../utils/placement.js';
 
-const SIM_OPTIONS = ['count', 'width', 'height', 'boundary', 'maxSpeed', 'dt', 'rng'];
+const SIM_OPTIONS = ['count', 'width', 'height', 'boundary', 'maxSpeed', 'dt', 'rng', 'units'];
 const MIXTURE_OPTIONS = ['width', 'height', 'boundary', 'dt', 'maxSpeed', 'rng'];
 const MIXTURE_GROUP = ['species', 'count', 'radius', 'radiusMin', 'radiusMax', 'radiusSampler', 'mass'];
 
@@ -13,7 +13,8 @@ const MIXTURE_GROUP = ['species', 'count', 'radius', 'radiusMin', 'radiusMax', '
 export class Simulation {
     constructor(options = {}) {
         rejectUnknown('Simulation', options, SIM_OPTIONS);
-        const { count = 0, width = 800, height = 600, boundary = new PeriodicBoundary(), maxSpeed = 50, dt = 1, rng = createRng() } = options;
+        const { count = 0, width = 800, height = 600, boundary = new PeriodicBoundary(), maxSpeed = 50, dt = 1, rng = createRng(), units = 'real' } = options;
+        this.units           = createUnits(units); // the style energy() and temperature() report in; everything else is internal real
         this.rng             = rng;
         this.width           = width;
         this.height          = height;
@@ -168,8 +169,8 @@ export class Simulation {
         return ke;
     }
 
-    // Kinetic, potential and total energy in kcal/mol. The potential sums every enabled force that has a
-    // potentialEnergy(store, sim); thermostat reservoirs are not included.
+    // Kinetic, potential and total energy in the units style (kcal/mol for real). The potential sums every enabled
+    // force that has a potentialEnergy(store, sim); thermostat reservoirs are not included.
     energy() {
         const kinetic = this.kineticEnergy() / FORCE_CONV;
         let potential = 0;
@@ -179,7 +180,8 @@ export class Simulation {
             if (typeof u === 'number') potential += u;
             else for (const v of Object.values(u)) if (typeof v === 'number') potential += v;
         }
-        return { kinetic, potential, total: kinetic + potential };
+        const e = v => this.units.toUser('energy', v);
+        return { kinetic: e(kinetic), potential: e(potential), total: e(kinetic + potential) };
     }
 
     // Two per free particle, less the two of the total momentum, which is conserved only in a fully periodic
@@ -192,11 +194,11 @@ export class Simulation {
         return 2 * n - (momentum ? 2 : 0);
     }
 
-    // Instantaneous temperature in Kelvin from 2D equipartition, KE = dof kBT / 2.
+    // Instantaneous temperature from 2D equipartition, KE = dof kBT / 2, in the units style (K for real).
     // KE is in amu·(Å/fs)²; kB in those units = KB * FORCE_CONV.
     temperature() {
         const dof = this.degreesOfFreedom();
-        return dof ? 2 * this.kineticEnergy() / (dof * KB * FORCE_CONV) : 0;
+        return dof ? this.units.toUser('temperature', 2 * this.kineticEnergy() / (dof * KB * FORCE_CONV)) : 0;
     }
 
     // Assign velocities from the Maxwell-Boltzmann distribution at `temperature` K.
