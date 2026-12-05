@@ -16,3 +16,9 @@ export const positiveInt0 = (name, v) => {
 export const positiveInt = (name, v) => {
     if (!Number.isInteger(v) || v <= 0) throw new RangeError(`${name} must be a positive integer`);
 };
+export const finite = (name, v) => {
+    if (!Number.isFinite(v)) throw new RangeError(`${name} must be finite`);
+};
+export const oneOf = (what, v, allowed) => {
+    if (!allowed.includes(v)) throw new RangeError(`Unknown ${what}: ${v}`);
+};
