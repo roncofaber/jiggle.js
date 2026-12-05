@@ -24,7 +24,6 @@
 - `KCAL_PER_VOLT` (23.0605 kcal/(mol e) per volt).
 - `createElectrodeSlab({ forceField })` takes the same shape as the water slab's, and `ELECTRODE_FF.pairs` (empty); the scene's masses, charges and Lennard-Jones terms come from the resolved `scene.forceField`.
 - Water slab scenes expose `indices` (store indices per species) and `relativeProfiles()` (bulk-normalised mean profiles and the x range to plot); the renderer draws from them and no longer imports `WATER_SLAB_FF`.
-- README with a table of contents, a `WATER_SLAB_FF` table and a reference grouped by LAMMPS category.
 
 ### Fixed
 - `Simulation.step` kicks with the forces at the starting positions on the first step, and after particles or forces are added or removed (it used zero).
@@ -32,7 +31,6 @@
 - `waterSlabLayout` and mounted water slabs size the box from the scene's gold (`forceField.Au`, `latticeA`), not the default gold.
 - `RollingProfile.density` divides a partial last bin by its own width.
 - Type declarations: `ParticleStore` is a class, `SpringForce` bonds are `[i, j, restLength?]`, and `MouseForce` (`drag`, `dragMax`, `dragThreshold`) and `PackedPairForce` (`ljPairs`) list all their options, with defaults in the doc comments.
-- README: `MouseForce` `dragMax` defaults to `0.1`, and the `LJForce` table lists `cutoff` and `minDistMult`.
 
 ### Upgrade notes
 - Pass `count` to `new Simulation()`, or use `addParticle`, `fromMixture` or `createSystem`, where a Simulation relied on 60 default particles.
