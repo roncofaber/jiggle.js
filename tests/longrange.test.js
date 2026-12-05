@@ -1,15 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EwaldKernel } from '../src/forces/EwaldKernel.js';
-import { erfc, COULOMB_K } from '../src/forces/DSFKernel.js';
-import { EwaldForce } from '../src/forces/EwaldForce.js';
-import { CoulombPairForce } from '../src/forces/CoulombPairForce.js';
-import { PPPMForce } from '../src/forces/PPPMForce.js';
-import { PackedPairForce } from '../src/forces/PackedPairForce.js';
-import { FiniteFieldForce } from '../src/forces/FiniteFieldForce.js';
-import { ConstantPotential } from '../src/forces/ConstantPotential.js';
+import { EwaldKernel } from '../src/pair/EwaldKernel.js';
+import { erfc, COULOMB_K } from '../src/pair/DSFKernel.js';
+import { EwaldForce } from '../src/kspace/EwaldForce.js';
+import { CoulombPairForce } from '../src/pair/CoulombPairForce.js';
+import { PPPMForce } from '../src/kspace/PPPMForce.js';
+import { PackedPairForce } from '../src/pair/PackedPairForce.js';
+import { FiniteFieldForce } from '../src/fix/FiniteFieldForce.js';
+import { ConstantPotential } from '../src/fix/ConstantPotential.js';
 import { KB } from '../src/utils/units.js';
-import { reciprocalPairTable } from '../src/forces/ewald2d.js';
+import { reciprocalPairTable } from '../src/kspace/ewald2d.js';
 import { fft2d } from '../src/utils/fft.js';
 import { Simulation, PeriodicBoundary, createRng } from '../src/index.js';
 

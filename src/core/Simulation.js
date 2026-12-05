@@ -1,5 +1,5 @@
 import { ParticleStore }     from './ParticleStore.js';
-import { PeriodicBoundary }  from '../boundaries/PeriodicBoundary.js';
+import { PeriodicBoundary }  from '../boundary/PeriodicBoundary.js';
 import { FORCE_CONV, KB }    from '../utils/units.js';
 import { createRng }         from '../utils/random.js';
 import { rejectUnknown }     from '../utils/validate.js';

@@ -1,6 +1,6 @@
 import { KB } from '../utils/units.js';
 import { createRng } from '../utils/random.js';
-import { reciprocalPairTable } from './ewald2d.js';
+import { reciprocalPairTable } from '../kspace/ewald2d.js';
 
 const MODES = ['potential', 'charge', 'thermo'];
 

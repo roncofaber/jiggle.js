@@ -18,6 +18,7 @@
 - `BerendsenForce` targets the degrees of freedom `Simulation.temperature()` divides by.
 - `ConstantPotential` requires `selfRadius > 0` and a `kspace` solver that uses its `coulomb` kernel.
 - The package's `require` entry is gone (Node loads the ESM build with `require`), and `exports` names the types.
+- Sources follow LAMMPS categories (`src/pair`, `src/bond`, `src/kspace`, `src/fix`, `src/compute`, `src/boundary`), so deep imports from `src/forces`, `src/analysis`, `src/constraints` and `src/boundaries` moved; the package exports are unchanged.
 
 ### Fixed
 - `Simulation.step` kicks with the forces at the starting positions on the first step, and after particles or forces are added or removed (it used zero).

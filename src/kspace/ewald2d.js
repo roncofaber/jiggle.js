@@ -1,7 +1,7 @@
 // Shared pieces of the quasi-2D Ewald sum: charges in the plane, 3D 1/r interaction, periodic in x and y.
 // The 2D Fourier transform of erf(a r)/r is (2 pi/k) erfc(k/2a), so the reciprocal energy is
 // (1/2) sum_{k != 0} greens(k) |S(k)|^2 with S(k) = sum_j q_j exp(i k.r_j).
-import { erfc } from './DSFKernel.js';
+import { erfc } from '../pair/DSFKernel.js';
 import { fft2d, nextPow2 } from '../utils/fft.js';
 
 export function greens(kx, ky, alpha, C, area) {

@@ -1,22 +1,22 @@
 import { Simulation }         from '../core/Simulation.js';
-import { DSFKernel }          from '../forces/DSFKernel.js';
-import { EwaldKernel }        from '../forces/EwaldKernel.js';
-import { EwaldForce }         from '../forces/EwaldForce.js';
-import { PPPMForce }          from '../forces/PPPMForce.js';
-import { FiniteFieldForce }   from '../forces/FiniteFieldForce.js';
-import { greens }             from '../forces/ewald2d.js';
-import { PeriodicBoundary }   from '../boundaries/PeriodicBoundary.js';
-import { PackedPairForce }    from '../forces/PackedPairForce.js';
-import { ConstantPotential }  from '../forces/ConstantPotential.js';
-import { ThermalForce }       from '../forces/ThermalForce.js';
-import { GroupRecenter }      from '../constraints/GroupRecenter.js';
-import { SlabBoundary }       from '../boundaries/SlabBoundary.js';
-import { RollingProfile }     from '../analysis/RollingProfile.js';
+import { DSFKernel }          from '../pair/DSFKernel.js';
+import { EwaldKernel }        from '../pair/EwaldKernel.js';
+import { EwaldForce }         from '../kspace/EwaldForce.js';
+import { PPPMForce }          from '../kspace/PPPMForce.js';
+import { FiniteFieldForce }   from '../fix/FiniteFieldForce.js';
+import { greens }             from '../kspace/ewald2d.js';
+import { PeriodicBoundary }   from '../boundary/PeriodicBoundary.js';
+import { PackedPairForce }    from '../pair/PackedPairForce.js';
+import { ConstantPotential }  from '../fix/ConstantPotential.js';
+import { ThermalForce }       from '../fix/ThermalForce.js';
+import { GroupRecenter }      from '../fix/GroupRecenter.js';
+import { SlabBoundary }       from '../boundary/SlabBoundary.js';
+import { RollingProfile }     from '../compute/RollingProfile.js';
 import { TIP3P, WATER_SLAB_FF } from '../forcefields.js';
 import { ljMix, resolvePairs } from '../utils/mixingRules.js';
 import { KB, FORCE_CONV }     from '../utils/units.js';
 import { createRng }          from '../utils/random.js';
-import { yAveragedKernel, potentialProfile as convolve } from '../analysis/potential.js';
+import { yAveragedKernel, potentialProfile as convolve } from '../compute/potential.js';
 
 const WATER_SLAB_OPTIONS = [
     'width', 'height', 'dt', 'temperature', 'thermostat', 'tau', 'gamma', 'ionGamma', 'maxSpeed', 'waterDensity', 'pairsPerWater',
