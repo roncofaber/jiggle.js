@@ -158,6 +158,16 @@ test('the force field sets the charges and masses of each species', () => {
     }
 });
 
+test('forceField pairs merge key by key, in either order, and mix removes a default', () => {
+    const p = { epsilon: 0.5, sigma: 3 };
+    const pairs = forceField => createWaterSlab({ ...BOX, forceField }).forceField.pairs;
+    assert.deepEqual(pairs({ pairs: { 'Na-Cl': p } }), { ...WATER_SLAB_FF.pairs, 'Cl-Na': p });
+    assert.deepEqual(pairs({ pairs: { 'Cl-Au': p } }), { 'Au-Na': WATER_SLAB_FF.pairs['Au-Na'], 'Au-Cl': p });
+    assert.deepEqual(pairs({ pairs: { 'Au-Cl': 'mix' } }), { 'Au-Na': WATER_SLAB_FF.pairs['Au-Na'] });
+    const weak = { ...WATER_SLAB_FF.pairs['Au-Cl'], epsilon: 0.3 * WATER_SLAB_FF.pairs['Au-Cl'].epsilon };
+    assert.deepEqual(pairs({ pairs: { ...WATER_SLAB_FF.pairs, 'Au-Cl': weak } }), { 'Au-Na': WATER_SLAB_FF.pairs['Au-Na'], 'Au-Cl': weak });
+});
+
 test('options are validated', () => {
     for (const bad of [
         { cursorSigma: 0 }, { cursorSigma: 14 }, { cursorCutoff: 0 }, { cursorGrowSteps: -1 },
@@ -239,6 +249,23 @@ test('a start is rejected for a larger box or a different model', () => {
         assert.throws(() => createWaterSlab({ ...BOX, ...bad, start }), RangeError, JSON.stringify(bad));
     }
     assert.throws(() => createWaterSlab({ ...BOX, start: { ...start, version: 1 } }), /version/);
+});
+
+test('a version 3 start stores the force field and is refused by a different one, naming the path', () => {
+    const start = createWaterSlab({ ...BOX }).exportState();
+    assert.equal(start.version, 3);
+    assert.deepEqual(start.forceField, createWaterSlab({ ...BOX }).forceField);
+    const heavy = { Na: { ...WATER_SLAB_FF.Na, mass: 30 } };
+    assert.throws(() => createWaterSlab({ ...BOX, forceField: heavy, start }), /forceField\.Na\.mass/);
+    assert.throws(() => createWaterSlab({ ...BOX, forceField: { pairs: { 'Au-Cl': 'mix' } }, start }), /forceField\.pairs\.Au-Cl/);
+    assert.doesNotThrow(() => createWaterSlab({ ...BOX, healSteps: 0, start: JSON.parse(JSON.stringify(start)) }));
+});
+
+test('a version 2 start loads on the charge check alone', () => {
+    const { forceField, ...rest } = createWaterSlab({ ...BOX }).exportState();
+    const v2 = { ...rest, version: 2 };
+    assert.doesNotThrow(() => createWaterSlab({ ...BOX, healSteps: 0, start: v2, forceField: { Na: { ...WATER_SLAB_FF.Na, mass: 30 } } }));
+    assert.throws(() => createWaterSlab({ ...BOX, start: v2, forceField: { water: { ...WATER_SLAB_FF.water, qO: -0.6 } } }), /charge/);
 });
 
 test('packed pair forces match an O(N^2) DSF and Lennard-Jones sum after list rebuilds', () => {

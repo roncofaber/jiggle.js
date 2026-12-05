@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createElectrodeSlab, KB, FORCE_CONV } from '../src/index.js';
+import { createElectrodeSlab, KB, FORCE_CONV, KCAL_PER_VOLT } from '../src/index.js';
+import { ELECTRODE_FF } from '../src/forcefields.js';
 
 const BOX = { width: 90, height: 36 };
 const stepsFor = ps => Math.round(ps * 1000 / 0.75);
@@ -367,4 +368,18 @@ test('probe repulsion skips gold but still pushes ions', () => {
     };
     assert.equal(push(au), 0);
     assert.ok(push(ion) > 1);
+});
+
+test('the force field sets the masses, charges and cross terms of the electrode slab', () => {
+    const scene = createElectrodeSlab({ ...BOX, forceField: { Na: { ...ELECTRODE_FF.Na, mass: 30 }, pairs: { 'Cl-Au': { epsilon: 1, sigma: 3 } } } });
+    const { store } = scene;
+    let sites = 0;
+    for (let i = 0; i < store.count; i++) if (store.species[i] === 'Na') { sites++; assert.ok(Math.abs(store.mass[i] - 30) < 1e-9); }
+    assert.ok(sites > 0);
+    assert.deepEqual(scene.forceField.pairs, { 'Au-Cl': { epsilon: 1, sigma: 3 } });
+    assert.deepEqual(createElectrodeSlab(BOX).forceField.pairs, {});
+    for (const bad of [{ K: ELECTRODE_FF.Na }, { Na: { ...ELECTRODE_FF.Na, extra: 1 } }, { Na: { ...ELECTRODE_FF.Na, mass: NaN } }, { pairs: { 'Na-K': 'mix' } }]) {
+        assert.throws(() => createElectrodeSlab({ ...BOX, forceField: bad }), RangeError, JSON.stringify(bad));
+    }
+    assert.equal(KCAL_PER_VOLT, 23.0605);
 });

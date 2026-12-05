@@ -9,17 +9,42 @@ import { RollingProfile }        from '../analysis/RollingProfile.js';
 import { createRng }             from '../utils/random.js';
 import { ELECTRODE_FF }          from '../forcefields.js';
 import { rejectUnknown }         from '../utils/validate.js';
+import { resolvePairs }          from '../utils/mixingRules.js';
 
 const ELECTRODE_OPTIONS = [
     'width', 'height', 'dt', 'temperature', 'gamma', 'waterDensity', 'pairsPerWater', 'coupling', 'lambda', 'ljCutoff', 'ljSkin',
-    'auLayers', 'latticeA', 'electrodeMode', 'charge', 'chargeMode', 'potential', 'cpmEvery', 'cpmSites', 'ionBin', 'waterBin',
+    'forceField', 'auLayers', 'latticeA', 'electrodeMode', 'charge', 'chargeMode', 'potential', 'cpmEvery', 'cpmSites', 'ionBin', 'waterBin',
     'window', 'seed',
 ];
+
+const FF_FIELDS = ['epsilon', 'sigma', 'mass', 'q'];
+
+// The scene's force field: ELECTRODE_FF with whole entries replaced by those given and pairs merged key by key, checked.
+function resolveForceField(given = {}) {
+    if (!given || typeof given !== 'object') throw new RangeError('forceField must be an object');
+    const { pairs: givenPairs = {}, ...entries } = given;
+    const ff = { ...ELECTRODE_FF, ...entries };
+    const sites = Object.keys(ELECTRODE_FF).filter(k => k !== 'pairs');
+    for (const key of Object.keys(ff)) if (key !== 'pairs' && !sites.includes(key)) throw new RangeError(`Unknown forceField entry: ${key}`);
+    for (const key of sites) {
+        const e = ff[key];
+        if (!e || typeof e !== 'object') throw new RangeError(`forceField.${key} must be an object`);
+        for (const f of Object.keys(e)) if (!FF_FIELDS.includes(f)) throw new RangeError(`Unknown field forceField.${key}.${f}`);
+        for (const f of FF_FIELDS) {
+            const v = e[f];
+            if (!Number.isFinite(v)) throw new RangeError(`forceField.${key}.${f} must be finite`);
+            if ((f === 'sigma' || f === 'mass') && v <= 0) throw new RangeError(`forceField.${key}.${f} must be positive`);
+            if (f === 'epsilon' && v < 0) throw new RangeError(`forceField.${key}.epsilon must be non-negative`);
+        }
+    }
+    ff.pairs = resolvePairs(ELECTRODE_FF.pairs, givenPairs, sites);
+    return ff;
+}
 
 export function createElectrodeSlab(options = {}) {
     rejectUnknown('createElectrodeSlab', options, ELECTRODE_OPTIONS);
     const {
-        width, height,
+        width, height, forceField,
         dt = 0.75,
         temperature = 300, gamma = 0.01,
         waterDensity = 0.060,
@@ -30,6 +55,7 @@ export function createElectrodeSlab(options = {}) {
         chargeMode = 'uniform', potential = 0, cpmEvery = 1, cpmSites = 'surface',
         ionBin = 1.0, waterBin = 0.5, window = 900, seed,
     } = options;
+    const ff = resolveForceField(forceField);
     const rng = createRng(seed);
     for (const [name, value] of Object.entries({ width, height, latticeA, lambda, ljCutoff })) {
         if (!Number.isFinite(value) || value <= 0) {
@@ -75,10 +101,10 @@ export function createElectrodeSlab(options = {}) {
             const i = store.add({
                 x: xpos,
                 y: (row + (layer % 2 ? 0.5 : 0)) * ySp,
-                mass: ELECTRODE_FF.Au.mass,
+                mass: ff.Au.mass,
                 species: 'Au',
-                radius: ELECTRODE_FF.Au.sigma / 2,
-                charge: ELECTRODE_FF.Au.q,
+                radius: ff.Au.sigma / 2,
+                charge: ff.Au.q,
                 fixed: false,
             });
             electrodes[side].push(i);
@@ -107,15 +133,16 @@ export function createElectrodeSlab(options = {}) {
         store.add({
             x: fx0 + (col + 0.5 + (rng.random() - 0.5) * 0.3) * (fx1 - fx0) / cols,
             y: (row + 0.5 + (rng.random() - 0.5) * 0.3) * height / rows,
-            mass: ELECTRODE_FF[kind].mass,
+            mass: ff[kind].mass,
             species: kind,
-            radius: ELECTRODE_FF[kind].sigma / 2,
-            charge: ELECTRODE_FF[kind].q,
+            radius: ff[kind].sigma / 2,
+            charge: ff[kind].q,
             fixed: false,
         });
     });
 
-    const lj = new LJForce({ species: ELECTRODE_FF, cutoff: ljCutoff, skin: ljSkin });
+    const { pairs: _pairs, ...speciesOnly } = ff;
+    const lj = new LJForce({ species: speciesOnly, overrides: ff.pairs, cutoff: ljCutoff, skin: ljSkin });
     const coulomb = new ScreenedCoulomb2DForce({ coupling, lambda });
     coulomb.probeRepulsionSkip = new Set([...electrodes.left, ...electrodes.right]);
     const thermostat = new ThermalForce({ temperature, gamma, rng });
@@ -191,7 +218,7 @@ export function createElectrodeSlab(options = {}) {
     };
 
     return {
-        sim, store, coulomb, cpm, thermostat, profiles, surfXL, surfXR, electrodes,
+        sim, store, forceField: ff, coulomb, cpm, thermostat, profiles, surfXL, surfXR, electrodes,
         setCharge,
         setPotential,
         setCpmSites,

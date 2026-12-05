@@ -201,6 +201,8 @@ export function harmonicRestraint(options: { index: number; center: number; k: n
 export const KB: number;
 /** (Å/fs)² per (kcal/mol) per amu, LAMMPS real units' 1/mvv2e. */
 export const FORCE_CONV: number;
+/** kcal/(mol e) per volt: the potential option of the constant-potential scenes is in kcal/(mol e). */
+export const KCAL_PER_VOLT: number;
 
 /** Uniform cell list: build() bins particles by cutoff-sized cells, forEachPair() visits each pair in neighbouring cells once. */
 export class CellGrid {
@@ -220,11 +222,23 @@ export const ELECTRODE_FF: {
     Cl: ElectrodeSpeciesParams;
     W: ElectrodeSpeciesParams;
     Au: ElectrodeSpeciesParams;
+    /** Explicit cross terms keyed 'A-B' over Na, Cl, W, Au; empty by default, so every pair mixes. */
+    pairs: Record<string, LJParams>;
 };
+
+export interface ElectrodeSlabForceField {
+    Na: ElectrodeSpeciesParams;
+    Cl: ElectrodeSpeciesParams;
+    W: ElectrodeSpeciesParams;
+    Au: ElectrodeSpeciesParams;
+    pairs: Record<string, LJParams>;
+}
 
 export interface ElectrodeSlabOptions {
     width: number;
     height: number;
+    /** Entries given replace those of ELECTRODE_FF whole; pairs merge key by key ('mix' removes a default). */
+    forceField?: Partial<Omit<ElectrodeSlabForceField, 'pairs'>> & { pairs?: Record<string, LJParams | 'mix'> };
     dt?: number;
     temperature?: number;
     gamma?: number;
@@ -259,6 +273,8 @@ export interface ElectrodeSlabScene {
     surfXL: number;
     surfXR: number;
     electrodes: { left: number[]; right: number[] };
+    /** The resolved force field. */
+    forceField: ElectrodeSlabForceField;
     setCharge(q: number): void;
     setPotential(dV: number): void;
     setCpmSites(mode: 'surface' | 'all'): void;
@@ -284,8 +300,8 @@ export interface WaterSlabOptions {
     maxSpeed?: number;
     waterDensity?: number;
     pairsPerWater?: number;
-    /** Charges, masses and Lennard-Jones terms; entries given replace those of WATER_SLAB_FF whole. */
-    forceField?: Partial<WaterSlabForceField>;
+    /** Charges, masses and Lennard-Jones terms; entries given replace those of WATER_SLAB_FF whole, except pairs, which merge key by key (either key order; 'mix' removes a default pair). */
+    forceField?: Partial<Omit<WaterSlabForceField, 'pairs'>> & { pairs?: Record<string, LJParams | 'mix'> };
     coulombCutoff?: number;
     /** DSF damping in 1/Å (default 0.2). */
     coulombAlpha?: number;
@@ -340,6 +356,8 @@ export interface WaterSlabState {
     auLayers: number;
     /** Charges in e of Na, Cl and water O the start was made with. */
     charges: { Na: number; Cl: number; O: number };
+    /** Version 3: the resolved force field, which a start must equal; version 2 starts have none and are checked on charges only. */
+    forceField?: WaterSlabForceField;
     electrodeMode: ElectrodeMode;
     /** Flat triples: centre of mass x, y and angle of each water. */
     water: number[];
@@ -440,7 +458,7 @@ export interface WaterSlabForceField {
     Cl: LJParams & { mass: number; q: number };
     /** Rigid TIP3P geometry and masses; qH = -qO / 2; Lennard-Jones on O. */
     water: LJParams & { qO: number };
-    /** Explicit cross terms keyed 'A-B' over sites Au, Na, Cl, O; others mix by Lorentz-Berthelot. */
+    /** Explicit cross terms keyed 'A-B' over sites Au, Na, Cl, O (resolved keys are in sorted order); others mix by Lorentz-Berthelot. */
     pairs: Record<string, LJParams>;
 }
 /** Default water slab model: Joung-Cheatham ions at +-0.48, water O -0.498, gold-ion terms AU_ION_2D. */

@@ -2,7 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+- `KCAL_PER_VOLT` (23.0605 kcal/(mol e) per volt).
+- `createElectrodeSlab({ forceField })` takes the same shape as the water slab's, and `ELECTRODE_FF.pairs` (empty); the scene's masses, charges and Lennard-Jones terms come from the resolved `scene.forceField`.
+- Water slab states are version 3 and store the resolved `forceField`; a start must equal the scene's, and the error names the first difference. Version 2 starts still load on the charge check.
+
 ### Changed
+- Breaking: water slab `forceField.pairs` merge key by key with the default pairs, in either key order, instead of replacing them all; the string `'mix'` removes a default pair. Inputs that relied on dropping the default `Au-Na` and `Au-Cl` must set them to `'mix'`.
 - Breaking: `new Simulation()` starts with no particles (`count` defaulted to 60).
 - Unknown options throw a `RangeError` naming the key and the accepted ones in `Simulation`, `Simulation.fromMixture` and its groups, `LJForce`, `MorseForce`, `createWaterSlab` and `createElectrodeSlab`; `LJForce` species need a finite `epsilon >= 0` and `sigma > 0`.
 - `ParticleStore` holds positions, velocities, forces, masses and charges in double precision.

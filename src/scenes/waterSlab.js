@@ -13,7 +13,7 @@ import { GroupRecenter }      from '../constraints/GroupRecenter.js';
 import { SlabBoundary }       from '../boundaries/SlabBoundary.js';
 import { RollingProfile }     from '../analysis/RollingProfile.js';
 import { TIP3P, WATER_SLAB_FF } from '../forcefields.js';
-import { ljMix, normalizePairs } from '../utils/mixingRules.js';
+import { ljMix, resolvePairs } from '../utils/mixingRules.js';
 import { KB, FORCE_CONV }     from '../utils/units.js';
 import { createRng }          from '../utils/random.js';
 import { yAveragedKernel, potentialProfile as convolve } from '../analysis/potential.js';
@@ -28,10 +28,11 @@ const WATER_SLAB_OPTIONS = [
 const LJ_INDEX = { Au: 0, Na: 1, Cl: 2, O: 3 };
 const FF_FIELDS = { Au: ['epsilon', 'sigma', 'mass'], Na: ['epsilon', 'sigma', 'mass', 'q'], Cl: ['epsilon', 'sigma', 'mass', 'q'], water: ['qO', 'epsilon', 'sigma'] };
 
-// The scene's force field: WATER_SLAB_FF with whole entries replaced by those given, checked.
+// The scene's force field: WATER_SLAB_FF with whole entries replaced by those given and pairs merged key by key, checked.
 function resolveForceField(given = {}) {
     if (!given || typeof given !== 'object') throw new RangeError('forceField must be an object');
-    const ff = { ...WATER_SLAB_FF, ...given };
+    const { pairs: givenPairs = {}, ...entries } = given;
+    const ff = { ...WATER_SLAB_FF, ...entries };
     for (const key of Object.keys(ff)) if (key !== 'pairs' && !FF_FIELDS[key]) throw new RangeError(`Unknown forceField entry: ${key}`);
     for (const [key, fields] of Object.entries(FF_FIELDS)) {
         const e = ff[key];
@@ -46,16 +47,7 @@ function resolveForceField(given = {}) {
     }
     // The liquid is kept neutral by matching ion counts.
     if (ff.Cl.q !== -ff.Na.q) throw new RangeError('forceField Cl.q must be -Na.q');
-    const pairs = ff.pairs ?? {};
-    if (typeof pairs !== 'object') throw new RangeError('forceField.pairs must be an object');
-    for (const [key, p] of Object.entries(pairs)) {
-        const sites = key.split('-');
-        if (sites.length !== 2 || !sites.every(t => t in LJ_INDEX)) throw new RangeError(`forceField.pairs ${key} must join two of Au, Na, Cl, O`);
-        if (!p || !(p.sigma > 0) || !(p.epsilon >= 0) || !Number.isFinite(p.sigma) || !Number.isFinite(p.epsilon)) {
-            throw new RangeError(`forceField.pairs ${key} needs a finite positive sigma and a non-negative epsilon`);
-        }
-    }
-    normalizePairs(pairs, Object.keys(LJ_INDEX));
+    ff.pairs = resolvePairs(WATER_SLAB_FF.pairs, givenPairs, Object.keys(LJ_INDEX));
     return ff;
 }
 
@@ -152,12 +144,27 @@ export function relaxGoldSlab({ auLayers = 3, ljCutoff = 6, spacing = null, gold
     return result;
 }
 
-const STATE_VERSION = 2;
+const STATE_VERSION = 3;
 const OVERLAP = 0.7;
+
+function firstDifference(a, b, path) {
+    if (a && b && typeof a === 'object' && typeof b === 'object') {
+        for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
+            const d = firstDifference(a[k], b[k], `${path}.${k}`);
+            if (d) return d;
+        }
+        return null;
+    }
+    return a === b ? null : path;
+}
 
 function validateStart(start, p) {
     if (!start || typeof start !== 'object') throw new TypeError('start must be an object from exportState()');
-    if (start.version !== STATE_VERSION) throw new RangeError(`Unsupported start version: ${start.version}`);
+    if (start.version !== 2 && start.version !== STATE_VERSION) throw new RangeError(`Unsupported start version: ${start.version}`);
+    if (start.version === STATE_VERSION) {
+        const path = firstDifference(start.forceField, p.forceField, 'forceField');
+        if (path) throw new RangeError(`start was built with a different ${path}`);
+    }
     for (const k of ['latticeA', 'auLayers']) {
         if (start[k] !== p[k]) throw new RangeError(`start was built with ${k} ${start[k]}, not ${p[k]}`);
     }
@@ -291,7 +298,7 @@ export function createWaterSlab({
     });
     const pairSigma = (a, b) => ljPairs.find(p => (p.types[0] === a && p.types[1] === b) || (p.types[0] === b && p.types[1] === a))?.sigma
         ?? 0.5 * (LJ_TYPES[a].sigma + LJ_TYPES[b].sigma);
-    if (start) validateStart(start, { width, height, latticeA, auLayers, charges });
+    if (start) validateStart(start, { width, height, latticeA, auLayers, charges, forceField: ff });
     if (height < 3 * (Math.max(coulombCutoff, ljCutoff) + skin)) {
         throw new RangeError('height must be at least 3 times (largest cutoff + skin)');
     }
@@ -939,7 +946,7 @@ export function createWaterSlab({
             water.push(round(bx[b]), roundY(by[b]), round(((th[b] % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI)));
         }
         for (let i = nAu; i < nAu + nIon; i++) { ionSpecies.push(store.species[i]); ions.push(round(x[i]), roundY(y[i])); }
-        return { version: STATE_VERSION, width, height, latticeA, auLayers, charges, electrodeMode, water, ions, ionSpecies };
+        return { version: STATE_VERSION, width, height, latticeA, auLayers, charges, forceField: structuredClone(ff), electrodeMode, water, ions, ionSpecies };
     };
 
     return {

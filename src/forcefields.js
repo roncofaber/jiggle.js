@@ -6,6 +6,7 @@ export const ELECTRODE_FF = {
     Cl: { epsilon: 0.03559, sigma: 4.4777, mass: 35.45,  q: -1 },
     W:  { epsilon: 0.102,   sigma: 3.188,  mass: 18.015, q: 0 },
     Au: { epsilon: 5.29,    sigma: 2.629,  mass: 196.97, q: 0 },
+    pairs: {},
 };
 
 export const TIP3P = {
