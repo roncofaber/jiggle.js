@@ -1,4 +1,5 @@
-import { createWaterSlab, relaxGoldSlab } from '../../scenes/waterSlab.js';
+import { createWaterSlab } from '../../scenes/waterSlab.js';
+import { relaxGoldSlab }   from '../../scenes/gold.js';
 import { WATER_SLAB_FF } from '../../forcefields.js';
 import { createWaterSlabRenderer } from '../../renderers/WaterSlabRenderer.js';
 

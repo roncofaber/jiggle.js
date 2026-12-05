@@ -4,7 +4,6 @@ import { EwaldKernel }        from '../pair/EwaldKernel.js';
 import { EwaldForce }         from '../kspace/EwaldForce.js';
 import { PPPMForce }          from '../kspace/PPPMForce.js';
 import { FiniteFieldForce }   from '../fix/FiniteFieldForce.js';
-import { greens }             from '../kspace/ewald2d.js';
 import { PeriodicBoundary }   from '../boundary/PeriodicBoundary.js';
 import { PackedPairForce }    from '../pair/PackedPairForce.js';
 import { ConstantPotential }  from '../fix/ConstantPotential.js';
@@ -17,6 +16,11 @@ import { ljMix, resolvePairs } from '../utils/mixingRules.js';
 import { KB, FORCE_CONV }     from '../utils/units.js';
 import { createRng }          from '../utils/random.js';
 import { yAveragedKernel, potentialProfile as convolve } from '../compute/potential.js';
+import { longRangeProfile }   from '../compute/potentialLongRange.js';
+import { rescaleFactor }      from '../fix/csvr.js';
+import { positive, nonNegative, positiveInt0, positiveInt } from '../utils/validate.js';
+import { relaxGoldSlab }      from './gold.js';
+import { validateStart, cropStart, exportStart } from './waterSlabState.js';
 
 const WATER_SLAB_OPTIONS = [
     'width', 'height', 'dt', 'temperature', 'thermostat', 'tau', 'gamma', 'ionGamma', 'maxSpeed', 'waterDensity', 'pairsPerWater',
@@ -50,201 +54,6 @@ function resolveForceField(given = {}) {
     ff.pairs = resolvePairs(WATER_SLAB_FF.pairs, givenPairs, Object.keys(LJ_INDEX));
     return ff;
 }
-
-// Marsaglia and Tsang (2000), shape a >= 1.
-function randGamma(rng, a) {
-    const randG = rng.gaussian;
-    const d = a - 1 / 3, c = 1 / Math.sqrt(9 * d);
-    for (;;) {
-        let g, v;
-        do { g = randG(); v = 1 + c * g; } while (v <= 0);
-        v = v * v * v;
-        const u = rng.random();
-        if (u < 1 - 0.0331 * g * g * g * g) return d * v;
-        if (Math.log(u) < 0.5 * g * g + d * (1 - v + Math.log(v))) return d * v;
-    }
-}
-
-function sumSquaredGaussians(rng, n) {
-    if (n >= 2) return 2 * randGamma(rng, n / 2);
-    let sum = 0;
-    for (let k = 0; k < n; k++) { const g = rng.gaussian(); sum += g * g; }
-    return sum;
-}
-
-// Stochastic velocity rescaling (Bussi, Donadio and Parrinello, J. Chem. Phys. 126, 014101, 2007): the factor
-// that takes kinetic energy K of nf degrees of freedom one step of length c = exp(-dt / tau) towards kT.
-function rescaleFactor(rng, K, nf, kT, c) {
-    if (nf <= 0 || !(K > 0)) return 1;
-    const Kt = 0.5 * nf * kT, r = rng.gaussian();
-    const Knew = K + (1 - c) * (Kt * (sumSquaredGaussians(rng, nf - 1) + r * r) / nf - K) + 2 * r * Math.sqrt(K * Kt / nf * (1 - c) * c);
-    return Knew > 0 ? Math.sqrt(Knew / K) : 0;
-}
-
-const goldCache = new Map();
-
-const goldenMin = (f, lo, hi, tol = 1e-7) => {
-    const r = (Math.sqrt(5) - 1) / 2;
-    let a = lo, b = hi, c = b - r * (b - a), d = a + r * (b - a), fc = f(c), fd = f(d);
-    while (b - a > tol) {
-        if (fc < fd) { b = d; d = c; fd = fc; c = b - r * (b - a); fc = f(c); }
-        else { a = c; c = d; fc = fd; d = a + r * (b - a); fd = f(d); }
-    }
-    return (a + b) / 2;
-};
-
-// Energy minimum of the bare gold slab with the scene's shifted-force Lennard-Jones: rows periodic
-// along y at `spacing` (optimised when null, as a cell relaxation) and layer gaps relaxed in x.
-export function relaxGoldSlab({ auLayers = 3, ljCutoff = 6, spacing = null, gold = WATER_SLAB_FF.Au } = {}) {
-    positiveInt('auLayers', auLayers);
-    positive('ljCutoff', ljCutoff);
-    if (spacing !== null) positive('spacing', spacing);
-    const { epsilon, sigma } = gold;
-    positive('gold.sigma', sigma);
-    nonNegative('gold.epsilon', epsilon);
-    const key = `${auLayers},${ljCutoff},${spacing},${epsilon},${sigma}`;
-    if (goldCache.has(key)) return goldCache.get(key);
-    const rc2 = ljCutoff * ljCutoff, s6 = sigma ** 6;
-    const u = r2 => { const q = s6 / (r2 * r2 * r2); return 4 * epsilon * q * (q - 1); };
-    const fcut = (48 * epsilon * s6 * s6) / rc2 ** 7 - (24 * epsilon * s6) / rc2 ** 4;
-    const pair = r2 => (r2 < rc2 ? u(r2) - u(rc2) + fcut * (r2 - rc2) / 2 : 0);
-    const energy = (a, gaps) => {
-        const xs = [0];
-        for (const g of gaps) xs.push(xs[xs.length - 1] + g);
-        const kMax = Math.ceil(ljCutoff / a) + 1;
-        let e = 0;
-        for (let l = 0; l < auLayers; l++) for (let m = 0; m < auLayers; m++) {
-            const dx2 = (xs[l] - xs[m]) ** 2;
-            if (dx2 >= rc2) continue;
-            const shift = 0.5 * ((l % 2) - (m % 2));
-            for (let k = -kMax; k <= kMax; k++) {
-                if (l === m && k === 0) continue;
-                e += 0.5 * pair(dx2 + ((k + shift) * a) ** 2);
-            }
-        }
-        return e / auLayers;
-    };
-    const relaxGaps = a => {
-        const gaps = Array(auLayers - 1).fill(a * Math.sqrt(3) / 2);
-        for (let sweep = 0; sweep < 50; sweep++) {
-            let moved = 0;
-            for (let g = 0; g < gaps.length; g++) {
-                const old = gaps[g];
-                gaps[g] = goldenMin(v => { gaps[g] = v; return energy(a, gaps); }, 0.5 * sigma, 1.5 * sigma);
-                moved = Math.max(moved, Math.abs(gaps[g] - old));
-            }
-            if (moved < 1e-6) break;
-        }
-        return gaps;
-    };
-    const a = spacing ?? goldenMin(v => energy(v, relaxGaps(v)), 0.9 * sigma, 1.4 * sigma, 1e-6);
-    const gaps = relaxGaps(a);
-    const result = { spacing: a, gaps, energy: energy(a, gaps) };
-    goldCache.set(key, result);
-    return result;
-}
-
-const STATE_VERSION = 3;
-const OVERLAP = 0.7;
-
-function firstDifference(a, b, path) {
-    if (a && b && typeof a === 'object' && typeof b === 'object') {
-        for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
-            const d = firstDifference(a[k], b[k], `${path}.${k}`);
-            if (d) return d;
-        }
-        return null;
-    }
-    return a === b ? null : path;
-}
-
-function validateStart(start, p) {
-    if (!start || typeof start !== 'object') throw new TypeError('start must be an object from exportState()');
-    if (start.version !== 2 && start.version !== STATE_VERSION) throw new RangeError(`Unsupported start version: ${start.version}`);
-    if (start.version === STATE_VERSION) {
-        const path = firstDifference(start.forceField, p.forceField, 'forceField');
-        if (path) throw new RangeError(`start was built with a different ${path}`);
-    }
-    for (const k of ['latticeA', 'auLayers']) {
-        if (start[k] !== p[k]) throw new RangeError(`start was built with ${k} ${start[k]}, not ${p[k]}`);
-    }
-    for (const k of ['Na', 'Cl', 'O']) {
-        if (start.charges?.[k] !== p.charges[k]) throw new RangeError(`start was built with ${k} charge ${start.charges?.[k]}, not ${p.charges[k]}`);
-    }
-    if (!(start.width > 0 && start.height > 0)) throw new RangeError('start has no box');
-    if (p.width > start.width || p.height > start.height) {
-        throw new RangeError(`Box ${p.width} x ${p.height} is larger than the start ${start.width} x ${start.height}`);
-    }
-    const { water, ions, ionSpecies } = start;
-    if (!Array.isArray(water) || water.length % 3 || !Array.isArray(ions) || !Array.isArray(ionSpecies) || ions.length !== 2 * ionSpecies.length) {
-        throw new RangeError('start has malformed water or ion lists');
-    }
-    if (ionSpecies.some(k => k !== 'Na' && k !== 'Cl')) throw new RangeError('start has an unknown ion species');
-    if (![...water, ...ions].every(Number.isFinite)) throw new RangeError('start has non-finite coordinates');
-}
-
-function cropStart(start, { width, height, xMin, xMax, gold, pairSigma }) {
-    const half = width / 2, shift = width - start.width;
-    const mapX = x => x < half ? x : x >= start.width - half ? x + shift : null;
-    const items = [];
-    for (let m = 0; m < start.water.length; m += 3) {
-        const x = mapX(start.water[m]), y = start.water[m + 1];
-        if (x !== null && y >= 0 && y < height) items.push({ kind: 'W', x, y, theta: start.water[m + 2] });
-    }
-    start.ionSpecies.forEach((kind, n) => {
-        const x = mapX(start.ions[2 * n]), y = start.ions[2 * n + 1];
-        if (x !== null && y >= 0 && y < height) items.push({ kind, x, y });
-    });
-    const typeOf = it => LJ_INDEX[it.kind === 'W' ? 'O' : it.kind];
-    const oCom = 2 * TIP3P.mH * TIP3P.rOH * Math.cos(TIP3P.angle / 2) / (TIP3P.mO + 2 * TIP3P.mH);
-    for (const it of items) {
-        it.hx = it.kind === 'W' ? it.x - oCom * Math.cos(it.theta) : it.x;
-        it.hy = it.kind === 'W' ? it.y - oCom * Math.sin(it.theta) : it.y;
-    }
-    const alive = new Uint8Array(items.length).fill(1);
-    const close = (a, b, dx, dy) => {
-        dy -= height * Math.round(dy / height);
-        const r = OVERLAP * pairSigma(a, b);
-        return dx * dx + dy * dy < r * r;
-    };
-    items.forEach((it, i) => {
-        const t = typeOf(it);
-        if (it.x < xMin || it.x > xMax) { alive[i] = 0; return; }
-        for (const g of gold) if (close(t, 0, it.hx - g.x, it.hy - g.y)) { alive[i] = 0; break; }
-    });
-    for (let i = 0; i < items.length; i++) {
-        if (!alive[i]) continue;
-        for (let j = i + 1; j < items.length; j++) {
-            if (!alive[j] || !alive[i]) continue;
-            const a = items[i], b = items[j];
-            if (!close(typeOf(a), typeOf(b), a.hx - b.hx, a.hy - b.hy)) continue;
-            if (a.kind !== 'W' && b.kind === 'W') alive[j] = 0; else alive[i] = 0;
-        }
-    }
-    const waterPos = [], ionList = [];
-    items.forEach((it, i) => { if (alive[i]) (it.kind === 'W' ? waterPos : ionList).push(it); });
-    const excess = ionList.filter(it => it.kind === 'Na').length - ionList.filter(it => it.kind === 'Cl').length;
-    if (excess !== 0) {
-        const species = excess > 0 ? 'Na' : 'Cl';
-        const drop = new Set(ionList.filter(it => it.kind === species)
-            .sort((p, q) => Math.abs(p.x - half) - Math.abs(q.x - half)).slice(0, Math.abs(excess)));
-        return { waterPos, ionList: ionList.filter(it => !drop.has(it)) };
-    }
-    return { waterPos, ionList };
-}
-
-const positive = (name, v) => {
-    if (!Number.isFinite(v) || v <= 0) throw new RangeError(`${name} must be finite and positive`);
-};
-const nonNegative = (name, v) => {
-    if (!Number.isFinite(v) || v < 0) throw new RangeError(`${name} must be finite and non-negative`);
-};
-const positiveInt0 = (name, v) => {
-    if (!Number.isInteger(v) || v < 0) throw new RangeError(`${name} must be a non-negative integer`);
-};
-const positiveInt = (name, v) => {
-    if (!Number.isInteger(v) || v <= 0) throw new RangeError(`${name} must be a positive integer`);
-};
 
 export function createWaterSlab({
     width, height,
@@ -340,7 +149,7 @@ export function createWaterSlab({
     if (start) {
         const gold = [];
         for (let i = 0; i < nAu; i++) gold.push({ x: store.x[i], y: store.y[i] });
-        ({ waterPos, ionList } = cropStart(start, { width, height, xMin: surfXL, xMax: surfXR, gold, pairSigma }));
+        ({ waterPos, ionList } = cropStart(start, { width, height, xMin: surfXL, xMax: surfXR, gold, pairSigma, ljIndex: LJ_INDEX }));
     } else {
         const fx0 = surfXL + 2.6, fx1 = surfXR - 2.6;
         const nW0 = Math.round((fx1 - fx0) * height * waterDensity), nPair = Math.round(nW0 * pairsPerWater);
@@ -938,16 +747,9 @@ export function createWaterSlab({
         return { gold: gold * c, ions: ions * c, trans: trans * c, rot: rot * c, nGold, total: (gold + ions + trans + rot) * c };
     }
 
-    const round = v => Math.round(v * 1000) / 1000;
-    const exportState = () => {
-        const water = [], ions = [], ionSpecies = [];
-        const roundY = v => { const r = round(v); return r < height ? r : r - height; };
-        for (let b = 0; b < nW; b++) {
-            water.push(round(bx[b]), roundY(by[b]), round(((th[b] % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI)));
-        }
-        for (let i = nAu; i < nAu + nIon; i++) { ionSpecies.push(store.species[i]); ions.push(round(x[i]), roundY(y[i])); }
-        return { version: STATE_VERSION, width, height, latticeA, auLayers, charges, forceField: structuredClone(ff), electrodeMode, water, ions, ionSpecies };
-    };
+    const exportState = () => exportStart({
+        width, height, latticeA, auLayers, charges, forceField: ff, electrodeMode, water: body, store, ionFrom: nAu, ionCount: nIon,
+    });
 
     return {
         sim, store, coulomb, pairs, cpm, thermostat, profiles, stats, state, forceField: ff,
@@ -983,31 +785,14 @@ export function createWaterSlab({
             const q = profiles.charge.mean('q');
             const phi = convolve(q, potentialTable, { periodic: longRange });
             if (!longRange) return phi;
-            const nb = q.length, n = Math.min(chargeSampled, window);
+            const n = Math.min(chargeSampled, window);
             let E = 0;
             for (let k = 0; k < n; k++) E += fieldSamples[k];
             E = n ? E / n : field.field;
-            const kmax = 2 * coulomb.alpha * Math.sqrt(-Math.log(1e-12)), area = width * height;
-            for (let m = 1; m * 2 * Math.PI / width <= kmax; m++) {
-                const kx = m * 2 * Math.PI / width, g = 2 * greens(kx, 0, coulomb.alpha, coulomb.C, area);
-                const s = Math.sin(kx * waterBin / 2) / (kx * waterBin / 2), w = g * s * s;
-                let cr = 0, ci = 0;
-                for (let j = 0; j < nb; j++) { const xj = (j + 0.5) * waterBin; cr += q[j] * Math.cos(kx * xj); ci += q[j] * Math.sin(kx * xj); }
-                for (let i = 0; i < nb; i++) { const xi = (i + 0.5) * waterBin; phi[i] += w * (cr * Math.cos(kx * xi) + ci * Math.sin(kx * xi)); }
-            }
             // Gauge: bins wholly inside the gold between its back two layers (clear of the charged surface plane),
             // centred on zero between the halves.
             const [lo, hi] = auLayers > 1 ? [layerX[0], layerX[1]] : [0, surfXL];
-            let left = 0, nl = 0, right = 0, nr = 0;
-            for (let i = 0; i < nb; i++) {
-                const x0 = i * waterBin, x1 = x0 + waterBin;
-                phi[i] -= E * (x0 + 0.5 * waterBin);
-                if (x0 >= lo && x1 <= hi) { left += phi[i]; nl++; }
-                if (x0 >= width - hi && x1 <= width - lo) { right += phi[i]; nr++; }
-            }
-            const offset = nl && nr ? -0.5 * (left / nl + right / nr) : 0;
-            for (let i = 0; i < nb; i++) phi[i] += offset;
-            return phi;
+            return longRangeProfile(phi, q, { kernel: coulomb, field: E, width, height, bin: waterBin, lo, hi });
         },
         // Differential capacitance var(Q)/kT of the left electrode over the sampling window, in e^2/(kcal/mol),
         // the units of cpm.vacuumCapacitance; null where the charge does not fluctuate at fixed potential.
