@@ -75,3 +75,19 @@ test('setTheme restyles the next draw, and a wobble gives each species several o
     assert.equal(ctx.calls.find(c => c.name === 'fillRect').fill, '#FFFFFF');
     assert.ok(sprites() >= 3 * plain, `${sprites()} sprites with wobble, ${plain} without`);
 });
+
+test('each species is drawn from the scene index lists', () => {
+    const sc = scene();
+    const blitsPerSprite = () => {
+        const canvases = [];
+        const ctx = fakeContext();
+        createWaterSlabRenderer(ctx, sc, { scale: SCALE, makeCanvas: size => { const c = makeCanvas(size); canvases.push(c); return c; } }).draw();
+        const count = c => spriteBlits(ctx).filter(b => b.args[0] === canvases[c]).length;
+        return { Na: count(0), Cl: count(1) };
+    };
+    const before = blitsPerSprite();
+    const moved = sc.indices.Cl[0];
+    sc.indices = { ...sc.indices, Na: Int32Array.from([...sc.indices.Na, moved]), Cl: sc.indices.Cl.slice(1) };
+    const after = blitsPerSprite();
+    assert.ok(after.Na > before.Na && after.Cl < before.Cl, `Na ${before.Na} -> ${after.Na}, Cl ${before.Cl} -> ${after.Cl}`);
+});

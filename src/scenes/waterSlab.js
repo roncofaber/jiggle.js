@@ -42,6 +42,8 @@ function resolveForceField(given) {
     return ff;
 }
 
+const PROFILE_INSET = 1.5; // Å from each electrode surface
+
 export function createWaterSlab({
     width, height,
     dt = 2.0, temperature = 300, thermostat: thermostatKind = 'csvr', tau = 100, gamma = 0.005, ionGamma = 0.01, maxSpeed = 0.05,
@@ -226,6 +228,8 @@ export function createWaterSlab({
     let chargeSampled = 0, potentialTable = null;
 
     const ionSlots = Int32Array.from({ length: nIon }, (_, k) => nAu + k);
+    const ionsOf = sp => ionSlots.filter(i => store.species[i] === sp);
+    const indices = { Au: Int32Array.from([...electrodes.left, ...electrodes.right]), Na: ionsOf('Na'), Cl: ionsOf('Cl'), O: oIndex, H: hIndex };
     const stats = { bodyResets: 0, speedCaps: 0, omegaCaps: 0 };
     // heat: energy the thermostats put in; work: energy the moving cursor put in; epoch: counts discrete external changes
     // (settings, cursor on, off or growing, relax), across which the conserved energy jumps.
@@ -663,7 +667,7 @@ export function createWaterSlab({
             get charge() { return cursorState.q; },
             get x() { return x[cur]; },
             get y() { return y[cur]; },
-        }, surfXL, surfXR, nAu, nIon, nWater: nW,
+        }, surfXL, surfXR, nAu, nIon, nWater: nW, indices,
         step, exportState, setCharge, setPotential, setElectrodeCharge, setCpmSites, setElectrodeMode, setProbe, setCursorCharge, setTemperature,
         relax,
         setBias(fn) {
@@ -679,6 +683,23 @@ export function createWaterSlab({
                 if (field) fieldSamples[chargeSampled % window] = field.field;
                 chargeSamples[chargeSampled++ % window] = cpm.charge;
             }
+        },
+        // Mean profiles divided by their mean over the middle of the cell, for the x range between the electrode
+        // surfaces less an inset. Each series holds one value per bin from ceil(from / bin), water and ions on their own bins.
+        relativeProfiles() {
+            const bulkOf = (arr, bin) => {
+                const lo = Math.floor(width * 0.35 / bin), hi = Math.floor(width * 0.65 / bin);
+                let a = 0;
+                for (let b = lo; b < hi; b++) a += arr[b];
+                return a / (hi - lo) || 1;
+            };
+            const from = surfXL + PROFILE_INSET, to = surfXR - PROFILE_INSET;
+            const rel = (prof, group) => {
+                const raw = prof.mean(group), bin = prof.bin, bulk = bulkOf(raw, bin), x = [], value = [];
+                for (let b = Math.ceil(from / bin), hi = Math.floor(to / bin) - 1; b <= hi; b++) { x.push((b + 0.5) * bin); value.push(raw[b] / bulk); }
+                return { x, value };
+            };
+            return { from, to, water: rel(profiles.water, 'W'), Na: rel(profiles.ions, 'Na'), Cl: rel(profiles.ions, 'Cl') };
         },
         // Mean electrostatic potential across x over the sampling window, averaged over y, in kcal/(mol e) per
         // charge-profile bin; it is the model's own DSF potential, so it is exact up to the binning.

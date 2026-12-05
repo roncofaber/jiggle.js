@@ -1,5 +1,3 @@
-import { WATER_SLAB_FF } from '../forcefields.js';
-
 export const WATER_SLAB_THEME = {
     bg: '#1E2A44', line: '#111111', water: '#EE5D50', h: '#FFFFFF', Na: '#9B5DE0', Cl: '#3DBE5A', Au: '#F2C230',
     probe: '#FF7A45', chargePos: '#E5303C', chargeNeg: '#2F80ED', guide: '#7A808E', waterLine: '#D9483D',
@@ -16,7 +14,6 @@ const HALO_MIN_Q = 0.005; // e, keeps noise near 0 V from saturating
 const HALO_MIN_ALPHA = 0.02;
 const HALO_RES = 0.5; // halo sprites are rasterized at this fraction of the canvas resolution: a radial fade loses nothing
 const PROFILE_YMAX = 4; // relative to the bulk
-const PROFILE_INSET = 1.5; // Å from each electrode surface
 const WOBBLE_POINTS = 24;
 const WOBBLE_VARIANTS = 4;
 
@@ -46,11 +43,8 @@ export function createWaterSlabRenderer(ctx, scene, { theme = {}, sizes = {}, dp
     let COL, N;
     const setLook = look => { COL = { ...WATER_SLAB_THEME, ...look.theme }; N = { ...WATER_SLAB_SIZES, ...look.sizes }; };
     setLook({ theme, sizes });
-    const H = scene.sim.height, W = scene.sim.width;
+    const H = scene.sim.height;
     let sprites = null, haloMax = 0;
-
-    const ions = sp => Int32Array.from({ length: scene.nIon }, (_, k) => scene.nAu + k).filter(i => scene.store.species[i] === sp);
-    const slots = { Au: Int32Array.from({ length: scene.nAu }, (_, k) => k), Na: ions('Na'), Cl: ions('Cl'), O: scene.water.o, H: scene.water.h };
 
     function makeSprite(fill, rPx, { glyph = null, alpha = 1, hatch = false, seed = 0 } = {}) {
         const sh = N.shadow, size = Math.ceil((2 * (rPx + N.wobble + sh) + 4) * dpr);
@@ -119,7 +113,7 @@ export function createWaterSlabRenderer(ctx, scene, { theme = {}, sizes = {}, dp
     }
 
     function makeSprites() {
-        const ff = scene.forceField ?? WATER_SLAB_FF, r = sp => ff[sp].sigma / 2 * scale;
+        const ff = scene.forceField, r = sp => ff[sp].sigma / 2 * scale;
         const probeR = scene.cursor.sigma / 2 * scale * N.cursorScale;
         sprites = {
             Na: variants(1, COL.Na, r('Na'), { glyph: '+' }),
@@ -137,7 +131,7 @@ export function createWaterSlabRenderer(ctx, scene, { theme = {}, sizes = {}, dp
     const blitHalo = (s, xA, yA) => ctx.drawImage(s.c, (xA * scale - s.half) * dpr, (yA * scale - s.half) * dpr, s.px, s.px);
 
     function drawSpecies(sp) {
-        const s = scene.store, set = sprites[sp], n = set.length, idx = slots[sp], rr = set[0].half / scale;
+        const s = scene.store, set = sprites[sp], n = set.length, idx = scene.indices[sp], rr = set[0].half / scale;
         for (let k = 0; k < idx.length; k++) {
             const i = idx[k], spr = set[i % n];
             blit(spr, s.x[i], s.y[i]);
@@ -147,12 +141,12 @@ export function createWaterSlabRenderer(ctx, scene, { theme = {}, sizes = {}, dp
     }
 
     function drawHalos(elapsedMs) {
-        const s = scene.store, q = s.charge;
+        const s = scene.store, q = s.charge, gold = scene.indices.Au;
         let frameMax = 0;
-        for (let i = 0; i < scene.nAu; i++) frameMax = Math.max(frameMax, Math.abs(q[i]));
+        for (const i of gold) frameMax = Math.max(frameMax, Math.abs(q[i]));
         haloMax = haloMax ? haloMax + (1 - Math.exp(-elapsedMs / HALO_TAU_MS)) * (frameMax - haloMax) : frameMax;
         const full = Math.max(HALO_MIN_Q, HALO_FRACTION * haloMax);
-        for (let i = 0; i < scene.nAu; i++) {
+        for (const i of gold) {
             const alpha = Math.min(1, Math.abs(q[i]) / full);
             if (alpha < HALO_MIN_ALPHA) continue;
             const spr = q[i] > 0 ? sprites.haloP : sprites.haloM, rr = spr.half / scale;
@@ -177,13 +171,6 @@ export function createWaterSlabRenderer(ctx, scene, { theme = {}, sizes = {}, dp
         }
     }
 
-    function bulkMean(arr, bin) {
-        const lo = Math.floor(W * 0.35 / bin), hi = Math.floor(W * 0.65 / bin);
-        let a = 0;
-        for (let b = lo; b < hi; b++) a += arr[b];
-        return a / (hi - lo) || 1;
-    }
-
     function drawProfiles({ ready = true } = {}) {
         if (!profiles) return;
         const h = profiles.canvas.height, xPx = xA => xA * scale * dpr;
@@ -193,24 +180,19 @@ export function createWaterSlabRenderer(ctx, scene, { theme = {}, sizes = {}, dp
         profiles.globalAlpha = N.profileAlpha;
         const pad = N.pad * dpr, base = h - pad, span = h - 2 * pad;
         const yOf = v => base - Math.min(v, PROFILE_YMAX) / PROFILE_YMAX * span;
-        const xl = scene.surfXL + PROFILE_INSET, xr = scene.surfXR - PROFILE_INSET;
+        const rel = scene.relativeProfiles(), xl = rel.from, xr = rel.to;
         profiles.setLineDash([N.dash * dpr, N.dash * dpr]); profiles.strokeStyle = COL.guide; profiles.lineWidth = N.guideLine * dpr;
         profiles.beginPath(); profiles.moveTo(xPx(xl), yOf(1)); profiles.lineTo(xPx(xr), yOf(1)); profiles.stroke();
         profiles.setLineDash([]);
         const series = [
-            [scene.profiles.water, 'W', COL.waterLine, N.profWater],
-            [scene.profiles.ions, 'Na', COL.NaLine ?? COL.Na, N.profIon],
-            [scene.profiles.ions, 'Cl', COL.ClLine ?? COL.Cl, N.profIon],
+            [rel.water, COL.waterLine, N.profWater],
+            [rel.Na, COL.NaLine ?? COL.Na, N.profIon],
+            [rel.Cl, COL.ClLine ?? COL.Cl, N.profIon],
         ];
-        for (const [prof, group, col, lw] of series) {
-            const raw = prof.mean(group), bin = prof.bin, bulk = bulkMean(raw, bin);
-            const lo = Math.ceil(xl / bin), hi = Math.floor(xr / bin) - 1;
+        for (const [{ x, value }, col, lw] of series) {
             profiles.strokeStyle = col; profiles.lineWidth = lw * dpr; profiles.lineJoin = 'round';
             profiles.beginPath();
-            for (let b = lo; b <= hi; b++) {
-                const px = xPx((b + 0.5) * bin), py = yOf(raw[b] / bulk);
-                b === lo ? profiles.moveTo(px, py) : profiles.lineTo(px, py);
-            }
+            value.forEach((v, k) => { k ? profiles.lineTo(xPx(x[k]), yOf(v)) : profiles.moveTo(xPx(x[k]), yOf(v)); });
             profiles.stroke();
         }
         profiles.globalAlpha = 1;

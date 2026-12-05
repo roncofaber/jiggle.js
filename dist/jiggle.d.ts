@@ -414,6 +414,10 @@ export interface WaterSlabScene {
     nAu: number;
     nIon: number;
     nWater: number;
+    /** Store indices per species. */
+    indices: { Au: Int32Array; Na: Int32Array; Cl: Int32Array; O: Int32Array; H: Int32Array };
+    /** Profiles over the sampling window divided by their mean over the middle of the cell, at bin centres `x` (Å) between `from` and `to`. */
+    relativeProfiles(): { from: number; to: number; water: WaterSlabProfile; Na: WaterSlabProfile; Cl: WaterSlabProfile };
     step(): void;
     setCharge(q: number): void;
     setPotential(dV: number): void;
@@ -979,6 +983,8 @@ export class CanvasRenderer {
     constructor(canvas: HTMLCanvasElement, options?: CanvasRendererOptions);
     render(store: ParticleStore, mouse?: { x: number | null; y: number | null }, sim?: Simulation | null): void;
 }
+
+export interface WaterSlabProfile { x: number[]; value: number[] }
 
 export interface WaterSlabTheme {
     bg: string; line: string; water: string; h: string; Na: string; Cl: string; Au: string;
