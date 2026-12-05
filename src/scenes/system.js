@@ -100,16 +100,22 @@ function addPair(sim, pair, species, pairs, neighbor) {
     if (charged && !spec.coulomb) throw new RangeError(`createSystem: charged species need pair style lj/cut/coul/dsf, not '${pair.style}' (charge without a Coulomb pair style)`);
     const ljSpecies = Object.fromEntries(Object.entries(species).map(([n, sp]) => [n, { epsilon: sp.epsilon, sigma: sp.sigma }]));
     sim.addForce(new LJForce({ species: ljSpecies, cutoff: pair.cutoff, overrides: pairs, ...(neighbor.skin !== undefined && { skin: neighbor.skin }) }));
+    // Pairs see only the nearest image, so a cutoff must stay under half of every periodic length.
+    const periodic = [sim.boundary.periodicX && sim.width, sim.boundary.periodicY && sim.height].filter(Boolean);
+    const half = Math.min(...periodic) / 2;
+    const checkCutoff = (name, rc) => { if (rc + (neighbor.skin ?? 0) >= half) throw new RangeError(`createSystem: ${name} plus neighbor skin (${rc + (neighbor.skin ?? 0)} Å) must be less than half the periodic box length (${half} Å)`); };
+    checkCutoff('pair cutoff', pair.cutoff);
     if (spec.coulomb) {
         const cutoff = pair.coulCutoff ?? pair.cutoff;
         positive('pair coulCutoff', cutoff);
+        checkCutoff('pair coulCutoff', cutoff);
         sim.addForce(new CoulombPairForce({ kernel: new DSFKernel({ cutoff, ...(pair.alpha !== undefined && { alpha: pair.alpha }) }) }));
     }
 }
 
 function setTemperature(sim, { temperature, seed }) {
     positive('velocity temperature', temperature);
-    sim.initVelocities(temperature, createRng(seed));
+    sim.initVelocities(temperature, seed === undefined ? sim.rng : createRng(seed));
     const t = sim.temperature();
     if (t <= 0) return;
     const s = Math.sqrt(temperature / t), { vx, vy, count } = sim.store;

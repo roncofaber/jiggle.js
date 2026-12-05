@@ -474,7 +474,7 @@ export interface SystemInput {
     /** fs; default 1. */
     timestep?: number;
     /** Species entries plus `pairs`, cross terms keyed 'A-B' in either order, or 'mix'. */
-    forceField: { [species: string]: SystemSpecies } & { pairs?: { [pair: string]: { epsilon: number; sigma: number } | 'mix' } };
+    forceField: { pairs?: { [pair: string]: { epsilon: number; sigma: number } | 'mix' }; [species: string]: SystemSpecies | { [pair: string]: { epsilon: number; sigma: number } | 'mix' } | undefined };
     /** Counts per species on a jittered grid, or explicit atoms. */
     atoms: { [species: string]: number } | SystemAtom[];
     /** Required; null for no pair force (not allowed with charged species). Cutoffs in Å. */

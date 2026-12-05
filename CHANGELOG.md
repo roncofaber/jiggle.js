@@ -8,7 +8,9 @@
 ### Changed
 - Breaking: `new Simulation()` starts with no particles (`count` defaulted to 60).
 - Breaking: water slab `forceField.pairs` merge key by key with the default pairs, in either key order, instead of replacing them all; the string `'mix'` removes a default pair.
-- Breaking: unknown options throw a `RangeError` naming the key and the accepted ones in `Simulation`, `Simulation.fromMixture` and its groups, `LJForce`, `MorseForce`, `createWaterSlab` and `createElectrodeSlab`; `LJForce` species need a finite `epsilon >= 0` and `sigma > 0`.
+- Breaking: unknown options throw a `RangeError` naming the key and the accepted ones in `Simulation`, `Simulation.fromMixture` and its groups, `LJForce`, `MorseForce`, `createWaterSlab`, `createElectrodeSlab` and `forceField.pairs` entries; `LJForce` species need a finite `epsilon >= 0` and `sigma > 0`.
+- Breaking: `ELECTRODE_FF` has a `pairs` entry, so drop it before passing `ELECTRODE_FF` to `LJForce` as `species`.
+- Breaking: `createWaterSlabRenderer` needs `scene.indices`, `scene.relativeProfiles()` and `scene.forceField` from the scene it draws.
 - Breaking: sources follow LAMMPS categories (`src/pair`, `src/bond`, `src/kspace`, `src/fix`, `src/compute`, `src/boundary`), so deep imports from `src/forces`, `src/analysis`, `src/constraints` and `src/boundaries` moved; the package exports are unchanged.
 - `LJForce` and `MorseForce` cross terms apply whichever order their key names the species; a key naming an unknown species, or a pair given twice, throws, as does a water slab `forceField.pairs` entry given in both orders.
 - `createElectrodeSlab` rejects a non-finite `charge`, as an option or in `setCharge`, as the water slab does.
@@ -23,7 +25,7 @@
 - `Simulation.energy()` returns `{ kinetic, potential, total }` in kcal/mol.
 - `KCAL_PER_VOLT` (23.0605 kcal/(mol e) per volt).
 - `createElectrodeSlab({ forceField })` takes the same shape as the water slab's, and `ELECTRODE_FF.pairs` (empty); the scene's masses, charges and Lennard-Jones terms come from the resolved `scene.forceField`.
-- Water slab scenes expose `indices` (store indices per species) and `relativeProfiles()` (bulk-normalised mean profiles and the x range to plot); the renderer draws from them and no longer imports `WATER_SLAB_FF`.
+- Water slab scenes expose `indices` (store indices per species) and `relativeProfiles()` (bulk-normalised mean profiles at bin centres between the electrodes).
 
 ### Fixed
 - `Simulation.step` kicks with the forces at the starting positions on the first step, and after particles or forces are added or removed (it used zero).
@@ -37,7 +39,9 @@
 - Set a default pair (`'Au-Na'`, `'Au-Cl'`) to `'mix'` in `forceField.pairs` where an input relied on its pairs replacing the defaults.
 - Fix any option that `Simulation`, `LJForce`, `MorseForce`, `createWaterSlab` or `createElectrodeSlab` now rejects; the error names the accepted ones.
 - Load the package with `import`; the `require` entry is gone.
-- Update deep imports from `src/forces`, `src/analysis`, `src/constraints` and `src/boundaries` to `src/pair`, `src/bond`, `src/kspace`, `src/fix`, `src/compute` and `src/boundary`.
+- Update deep imports from `src/forces`, `src/analysis`, `src/constraints` and `src/boundaries` to `src/pair`, `src/bond`, `src/kspace`, `src/fix`, `src/compute` and `src/boundary`, and import `relaxGoldSlab` from `src/scenes/gold.js` (or the package).
+- Pass `{ ...ELECTRODE_FF }` without `pairs` where it was used as `LJForce` species.
+- Give a custom scene drawn by `createWaterSlabRenderer` the `indices`, `relativeProfiles()` and `forceField` members.
 
 ## [0.11.0]
 

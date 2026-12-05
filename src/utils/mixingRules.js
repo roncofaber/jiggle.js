@@ -1,3 +1,5 @@
+import { rejectUnknown } from './validate.js';
+
 export function pairKey(a, b) {
     return a <= b ? `${a}-${b}` : `${b}-${a}`;
 }
@@ -24,6 +26,7 @@ export function resolvePairs(defaults, given, sites) {
     const out = normalizePairs(defaults ?? {}, sites);
     for (const [key, p] of Object.entries(normalizePairs(given, sites))) {
         if (p === 'mix') { delete out[key]; continue; }
+        if (p && typeof p === 'object') rejectUnknown(`forceField.pairs ${key}`, p, ['epsilon', 'sigma']);
         if (!p || typeof p !== 'object' || !(Number.isFinite(p.sigma) && p.sigma > 0) || !(Number.isFinite(p.epsilon) && p.epsilon >= 0)) {
             throw new RangeError(`forceField.pairs ${key} needs a finite positive sigma and a non-negative epsilon, or 'mix'`);
         }

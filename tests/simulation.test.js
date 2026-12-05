@@ -481,3 +481,13 @@ test('createSystem: rejects charges without Coulomb, unknown styles and unknown 
     assert.throws(() => createSystem({ ...base, pair: { style: 'lj/cut/coul/dsf', cutoff: 8 }, fixes: [{ style: 'shake' }] }), /langevin/);
     assert.throws(() => createSystem({ ...base, pair: null, forceField: ARGON, atoms: { Ar: 1 }, temp: 1 }), /temp/);
 });
+
+test('createSystem inputs: a top-level seed fixes the velocities, and cutoffs and pair fields are checked', () => {
+    const input = (extra = {}) => ({
+        box: { width: 40, height: 40 }, forceField: { Ar: { mass: 39.95, epsilon: 0.238, sigma: 3.4 }, Kr: { mass: 83.8, epsilon: 0.325, sigma: 3.65 } },
+        atoms: { Ar: 20, Kr: 20 }, pair: { style: 'lj/cut', cutoff: 8.5 }, velocity: { temperature: 120 }, seed: 1, ...extra,
+    });
+    assert.deepEqual([...createSystem(input()).store.vx.subarray(0, 40)], [...createSystem(input()).store.vx.subarray(0, 40)]);
+    assert.throws(() => createSystem(input({ pair: { style: 'lj/cut', cutoff: 20 } })), /half/);
+    assert.throws(() => createSystem(input({ forceField: { ...input().forceField, pairs: { 'Ar-Kr': { epsilon: 0.3, sigma: 3.5, sgima: 9 } } } })), /sgima/);
+});
