@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.13.0]
+
+### Added
+- Water slab renderer size `referenceScale` (px/Å): stroke, shadow, wobble and hatch sizes hold at that zoom and follow the drawing scale, with 1 px line and 2 px hatch floors; 0 (default) keeps them fixed.
+
 ## [0.12.0]
 
 ### Removed

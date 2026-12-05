@@ -3839,7 +3839,7 @@
 
     const WATER_SLAB_SIZES = {
         line: 1.5, lineGlyph: 2, oScale: 0.6, clScale: 0.8, hRadius: 0.5, waterAlpha: 0.6, cursorScale: 0.6, haloScale: 2.8,
-        profileAlpha: 0.3, pad: 8, dash: 4, guideLine: 1, profWater: 1.5, profIon: 2.5, shadow: 0, wobble: 0, hatch: 0,
+        profileAlpha: 0.3, pad: 8, dash: 4, guideLine: 1, profWater: 1.5, profIon: 2.5, shadow: 0, wobble: 0, hatch: 0, referenceScale: 0,
     };
 
     const HALO_FRACTION = 0.35;
@@ -3878,15 +3878,15 @@
         const setLook = look => { COL = { ...WATER_SLAB_THEME, ...look.theme }; N = { ...WATER_SLAB_SIZES, ...look.sizes }; };
         setLook({ theme, sizes });
         const H = scene.sim.height;
-        let sprites = null, haloMax = 0;
+        let sprites = null, haloMax = 0, S = null;
 
         function makeSprite(fill, rPx, { glyph = null, alpha = 1, hatch = false, seed = 0 } = {}) {
-            const sh = N.shadow, size = Math.ceil((2 * (rPx + N.wobble + sh) + 4) * dpr);
+            const sh = S.shadow, size = Math.ceil((2 * (rPx + S.wobble + sh) + 4) * dpr);
             const c = makeCanvas(size);
             const g = c.getContext('2d');
             g.scale(dpr, dpr);
             const mid = size / dpr / 2;
-            const radii = N.wobble > 0 ? wobbleRadii(N.wobble, seed) : null;
+            const radii = S.wobble > 0 ? wobbleRadii(S.wobble, seed) : null;
             const outline = (dx = 0) => {
                 g.beginPath();
                 if (!radii) { g.arc(mid + dx, mid + dx, rPx, 0, Math.PI * 2); return; }
@@ -3906,17 +3906,17 @@
             outline();
             g.globalAlpha = alpha; g.fillStyle = fill; g.fill();
             g.globalAlpha = 1;
-            if (hatch && N.hatch > 0) {
+            if (hatch && S.hatch > 0) {
                 g.save(); g.clip();
                 g.lineWidth = 1; g.strokeStyle = COL.line; g.beginPath();
-                for (let k = -2 * rPx; k <= 2 * rPx; k += N.hatch * Math.SQRT2) { g.moveTo(mid + k - rPx, mid + rPx); g.lineTo(mid + k + rPx, mid - rPx); }
+                for (let k = -2 * rPx; k <= 2 * rPx; k += S.hatch * Math.SQRT2) { g.moveTo(mid + k - rPx, mid + rPx); g.lineTo(mid + k + rPx, mid - rPx); }
                 g.stroke(); g.restore();
                 outline();
             }
-            g.lineWidth = N.line; g.strokeStyle = COL.line; g.lineJoin = 'round'; g.stroke();
+            g.lineWidth = S.line; g.strokeStyle = COL.line; g.lineJoin = 'round'; g.stroke();
             if (glyph) {
                 const a = rPx * 0.45;
-                g.lineWidth = N.lineGlyph; g.lineCap = 'round';
+                g.lineWidth = S.lineGlyph; g.lineCap = 'round';
                 g.beginPath(); g.moveTo(mid - a, mid); g.lineTo(mid + a, mid);
                 if (glyph === '+') { g.moveTo(mid, mid - a); g.lineTo(mid, mid + a); }
                 g.stroke();
@@ -3926,7 +3926,7 @@
 
         // Wobbly outlines come in a few variants, picked by particle index so neighbours do not wobble alike.
         function variants(seed, fill, rPx, opts) {
-            const n = N.wobble > 0 ? WOBBLE_VARIANTS : 1;
+            const n = S.wobble > 0 ? WOBBLE_VARIANTS : 1;
             return Array.from({ length: n }, (_, k) => makeSprite(fill, rPx, { ...opts, seed: seed * WOBBLE_VARIANTS + k }));
         }
 
@@ -3947,6 +3947,10 @@
         }
 
         function makeSprites() {
+            // With a reference scale the stroke sizes hold at that zoom and follow the drawing scale, never thinner than a
+            // 1 px line or a 2 px hatch spacing unless given thinner.
+            const k = N.referenceScale > 0 ? scale / N.referenceScale : 1, floor = (v, f) => Math.max(Math.min(v, f), v * k);
+            S = { line: floor(N.line, 1), lineGlyph: floor(N.lineGlyph, 1), shadow: N.shadow * k, wobble: N.wobble * k, hatch: floor(N.hatch, 2) };
             const ff = scene.forceField, r = sp => ff[sp].sigma / 2 * scale;
             const probeR = scene.cursor.sigma / 2 * scale * N.cursorScale;
             sprites = {

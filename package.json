@@ -1,6 +1,6 @@
 {
   "name": "jiggle.js",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "description": "Composable 2D particle physics for canvas",
   "type": "module",
   "main": "dist/jiggle.esm.js",
