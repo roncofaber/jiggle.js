@@ -74,7 +74,7 @@ export function createEngine({
             const t1 = now();
             sinceDraw += elapsedMs;
             if (ran || dirty) { renderer.draw({ elapsedMs: sinceDraw }); sinceDraw = 0; dirty = false; }
-            if (extraCtx && t - lastProfiles >= PROFILES_MS) { renderer.drawProfiles({ ready: true }); lastProfiles = t; }
+            if (t - lastProfiles >= PROFILES_MS) { renderer.drawProfiles?.({ ready: true }); lastProfiles = t; }
             const t2 = now();
             if (samples.length) post({ type: 'samples', list: samples });
             stats.frames++;
@@ -129,7 +129,7 @@ export function createEngine({
     async function renderStatic() {
         const bid = buildId, sid = ++staticId;
         profilesReady = false;
-        renderer.drawProfiles({ ready: false });
+        renderer.drawProfiles?.({ ready: false });
         renderer.draw({ elapsedMs: 0 });
         let left = Math.round(STATIC_FS / scene.dt);
         const samples = [];
@@ -141,7 +141,7 @@ export function createEngine({
         if (samples.length) post({ type: 'samples', list: samples });
         profilesReady = true;
         renderer.draw({ elapsedMs: 0 });
-        renderer.drawProfiles({ ready: profilesReady });
+        renderer.drawProfiles?.({ ready: profilesReady });
         post({ type: 'stats', readout: scene.readout(), speed: 0, simSpeed: 0 });
     }
 
@@ -190,7 +190,7 @@ export function createEngine({
             if (everyFs) restartObserve();
             post({ type: 'ready' });
             if (reduced) redrawStatic();
-            else { renderer.draw({ elapsedMs: 0 }); renderer.drawProfiles({ ready: true }); start(); }
+            else { renderer.draw({ elapsedMs: 0 }); renderer.drawProfiles?.({ ready: true }); start(); }
         } catch (err) {
             if (id === buildId) fail(err);
         }
@@ -201,7 +201,7 @@ export function createEngine({
         size(view, scene.layout);
         renderer.resize?.({ dpr: view.dpr });
         renderer.draw({ elapsedMs: 0 });
-        renderer.drawProfiles({ ready: profilesReady });
+        renderer.drawProfiles?.({ ready: profilesReady });
     }
 
     function replay(methods) {
@@ -241,7 +241,7 @@ export function createEngine({
         case 'theme':
             look = { ...look, theme: msg.theme, sizes: msg.sizes };
             renderer?.setTheme?.(look);
-            if (!pending && scene) { renderer.draw({ elapsedMs: 0 }); renderer.drawProfiles({ ready: profilesReady }); }
+            if (!pending && scene) { renderer.draw({ elapsedMs: 0 }); renderer.drawProfiles?.({ ready: profilesReady }); }
             break;
         case 'observe':
             everyFs = msg.everyFs || 0;

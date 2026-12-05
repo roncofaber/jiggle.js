@@ -94,11 +94,11 @@ test('SlabBoundary: LJForce pairs across y but not across x', () => {
     const lj = () => new LJForce({ species: { A: { epsilon: 1, sigma: 3 } } });
     const a = new Simulation({ count: 0, width: 100, height: 50, boundary: new SlabBoundary() });
     a.store.add({ x: 50, y: 0.5, species: 'A' }); a.store.add({ x: 50, y: 49.5, species: 'A' });
-    a.addForce(lj()); a.step();
+    lj().apply(a.store, a);
     assert.notEqual(a.store.fy[0], 0);
     const b = new Simulation({ count: 0, width: 100, height: 50, boundary: new SlabBoundary() });
     b.store.add({ x: 0.5, y: 25, species: 'A' }); b.store.add({ x: 99.5, y: 25, species: 'A' });
-    b.addForce(lj()); b.step();
+    lj().apply(b.store, b);
     assert.equal(b.store.fx[0], 0);
 });
 
@@ -409,4 +409,28 @@ test('temperature leaves out the conserved momentum only in a fully periodic box
     assert.equal(make(new PeriodicBoundary(), true).degreesOfFreedom(), 6);
     assert.equal(make(new SlabBoundary(), false).degreesOfFreedom(), 8);
     assert.equal(KB, 0.0019872067);
+});
+
+test('the first step kicks with the forces at the starting positions', () => {
+    const sim = new Simulation({ count: 0, width: 100, height: 100, dt: 2 });
+    sim.addParticle({ x: 50, y: 50, mass: 40, species: 'Ar' }).addParticle({ x: 53.2, y: 50, mass: 40, species: 'Ar' });
+    sim.addForce(new LJForce({ species: { Ar: { epsilon: 0.24, sigma: 3.4 } } }));
+    const probe = new Simulation({ count: 0, width: 100, height: 100 });
+    probe.addParticle({ x: 50, y: 50, mass: 40, species: 'Ar' }).addParticle({ x: 53.2, y: 50, mass: 40, species: 'Ar' });
+    sim.forces[0].apply(probe.store, probe);
+    const f0 = probe.store.fx[1];
+    sim.step();
+    const x1 = 53.2 + 0.5 * 2 * 2 * FORCE_CONV * f0 / 40;
+    assert.ok(Math.abs(sim.store.x[1] - x1) < 1e-6 * Math.abs(x1 - 53.2), `${sim.store.x[1] - 53.2} vs ${x1 - 53.2}`);
+});
+
+test('LJForce cross terms apply whichever order the pair key names the species', () => {
+    const species = { A: { epsilon: 0.1, sigma: 3 }, B: { epsilon: 0.1, sigma: 3 } };
+    const energy = overrides => {
+        const sim = new Simulation({ count: 0, width: 100, height: 100 });
+        sim.addParticle({ x: 50, y: 50, species: 'A' }).addParticle({ x: 53.5, y: 50, species: 'B' });
+        return new LJForce({ species, overrides }).potentialEnergy(sim.store, sim);
+    };
+    assert.equal(energy({ 'B-A': { epsilon: 0.5, sigma: 3 } }), energy({ 'A-B': { epsilon: 0.5, sigma: 3 } }));
+    assert.notEqual(energy({ 'B-A': { epsilon: 0.5, sigma: 3 } }), energy({}));
 });

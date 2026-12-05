@@ -2,6 +2,21 @@ export function pairKey(a, b) {
     return a <= b ? `${a}-${b}` : `${b}-${a}`;
 }
 
+// Cross terms keyed 'A-B' in either order, re-keyed by pairKey; a key naming an unknown species, or a pair given twice, throws.
+export function normalizePairs(overrides, names) {
+    const known = new Set(names), out = {};
+    for (const [key, value] of Object.entries(overrides)) {
+        const parts = key.split('-');
+        if (parts.length !== 2 || !known.has(parts[0]) || !known.has(parts[1])) {
+            throw new RangeError(`cross term '${key}' must be 'A-B' with A and B among ${[...known].join(', ')}`);
+        }
+        const k = pairKey(parts[0], parts[1]);
+        if (k in out) throw new RangeError(`cross term ${k} is given twice`);
+        out[k] = value;
+    }
+    return out;
+}
+
 // Lorentz-Berthelot: sigma arithmetic, epsilon geometric
 export function ljMix(pA, pB) {
     return {
@@ -22,6 +37,7 @@ export function morseMix(pA, pB) {
 // Build full pair lookup table; overrides replace computed cross-pair values
 export function buildPairTable(speciesParams, mixFn, overrides = {}) {
     const keys = Object.keys(speciesParams);
+    overrides = normalizePairs(overrides, keys);
     const table = {};
     for (let i = 0; i < keys.length; i++) {
         for (let j = i; j < keys.length; j++) {

@@ -16,6 +16,7 @@ export class Simulation {
         this.forces          = [];
         this.constraints     = [];
         this.zeroCOMVelocity = false; // subtract COM drift every step (only meaningful without periodic boundaries)
+        this._forcesStale    = true;
         this.store           = new ParticleStore(Math.max(count, 32));
         for (let i = 0; i < count; i++) this.store.add(this._mkDesc());
     }
@@ -119,6 +120,7 @@ export class Simulation {
 
     addParticle(descriptor) {
         this.store.add(descriptor);
+        this._forcesStale = true;
         return this;
     }
 
@@ -128,6 +130,7 @@ export class Simulation {
         for (const c of this.constraints) c.onRemove?.(index, last, this.store);
         for (const f of this.forces) f.onRemove?.(index, last, this.store);
         this.store.remove(index);
+        this._forcesStale = true;
         return this;
     }
 
@@ -135,11 +138,13 @@ export class Simulation {
 
     addForce(force) {
         this.forces.push(force);
+        this._forcesStale = true;
         return this;
     }
 
     removeForce(force) {
         this.forces = this.forces.filter(f => f !== force);
+        this._forcesStale = true;
         return this;
     }
 
@@ -235,8 +240,16 @@ export class Simulation {
     // [recompute conservative forces at new positions]
     // B  v += ½ F/m            (half-kick)
     //
-    // Forces p.fx/fy are initialised to 0 by ParticleStore and reset before
-    // each force evaluation, so the first step correctly uses F=0 for the first B.
+    // The first step, and the first after particles or forces change, evaluates the forces before the first B.
+
+    _computeForces(context) {
+        this.store.resetForces();
+        for (const force of this.forces) {
+            if (force.enabled === false || force.isLangevin) continue;
+            force.apply(this.store, this, context);
+        }
+        this._forcesStale = false;
+    }
 
     step(context = {}) {
         const store = this.store;
@@ -244,6 +257,8 @@ export class Simulation {
         const n     = store.count;
         const dt    = this.dt;
         const fconv = this._fconv;
+
+        if (this._forcesStale) this._computeForces(context);
 
         // ── B: first half-kick ───────────────────────────────────────
         for (let i = 0; i < n; i++) {
@@ -278,11 +293,7 @@ export class Simulation {
         }
 
         // ── Recompute conservative forces at new positions ────────────
-        store.resetForces();
-        for (const force of this.forces) {
-            if (force.enabled === false || force.isLangevin) continue;
-            force.apply(store, this, context);
-        }
+        this._computeForces(context);
 
         // ── B: second half-kick + guards ─────────────────────────────
         const maxSpeed2 = this.maxSpeed * this.maxSpeed;

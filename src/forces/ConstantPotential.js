@@ -4,7 +4,7 @@ import { reciprocalPairTable } from './ewald2d.js';
 
 const MODES = ['potential', 'charge', 'thermo'];
 
-// A_ii = e(selfRadius = 1 A) keeps A positive definite (lambda_min 1.1 on the initial lattice) and sets the capacitance.
+// A_ii = e(selfRadius = 1 A) keeps A positive definite and sets the capacitance.
 // Add before the Coulomb force: the charges it solves make that force the exact derivative of E = U_coul - sum q V.
 // Each solve finds the charges the electrolyte induces at zero potential (s = -A^-1 phi) and each electrode's response to
 // a unit potential (A^-1 1_L, A^-1 1_R); their sums form the 2 x 2 macro capacitance (as LAMMPS fix electrode), from which
@@ -28,10 +28,11 @@ export class ConstantPotential {
         if (!Number.isInteger(invertEvery) || invertEvery < 0) throw new RangeError('invertEvery must be a non-negative integer');
         if (!Number.isFinite(tolerance) || tolerance <= 0) throw new RangeError('tolerance must be finite and positive');
         if (!Number.isInteger(maxIterations) || maxIterations <= 0) throw new RangeError('maxIterations must be a positive integer');
-        if (!Number.isFinite(selfRadius) || selfRadius < 0) throw new RangeError('selfRadius must be finite and non-negative');
+        if (!Number.isFinite(selfRadius) || selfRadius <= 0) throw new RangeError('selfRadius must be finite and positive');
         if (!['surface', 'all'].includes(sites)) throw new RangeError(`Unknown cpmSites: ${sites}`);
         if (!Number.isFinite(planeLeft) || !Number.isFinite(planeRight)) throw new RangeError('planeLeft and planeRight must be finite');
         if (field && !kspace) throw new RangeError('a finite field needs a k-space solver');
+        if (kspace && kspace.kernel !== coulomb) throw new RangeError('kspace must use the same kernel as coulomb, or the solved charges do not match the forces');
         if (field && mode === 'charge') throw new RangeError("mode 'charge' is not available under a finite field; use 'potential' or 'thermo'");
         this.coulomb       = coulomb;
         this.kspace        = kspace;

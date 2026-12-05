@@ -13,7 +13,7 @@ import { GroupRecenter }      from '../constraints/GroupRecenter.js';
 import { SlabBoundary }       from '../boundaries/SlabBoundary.js';
 import { RollingProfile }     from '../analysis/RollingProfile.js';
 import { TIP3P, WATER_SLAB_FF } from '../forcefields.js';
-import { ljMix }              from '../utils/mixingRules.js';
+import { ljMix, normalizePairs } from '../utils/mixingRules.js';
 import { KB, FORCE_CONV }     from '../utils/units.js';
 import { createRng }          from '../utils/random.js';
 import { yAveragedKernel, potentialProfile as convolve } from '../analysis/potential.js';
@@ -48,6 +48,7 @@ function resolveForceField(given = {}) {
             throw new RangeError(`forceField.pairs ${key} needs a finite positive sigma and a non-negative epsilon`);
         }
     }
+    normalizePairs(pairs, Object.keys(LJ_INDEX));
     return ff;
 }
 
@@ -380,12 +381,6 @@ export function createWaterSlab({
         }
     }
     const total = store.count;
-    for (const k of ['x', 'y', 'vx', 'vy', 'fx', 'fy', 'mass', 'charge', 'radius']) {
-        const wide = new Float64Array(store._cap);
-        wide.set(store[k]);
-        store[k] = wide;
-    }
-
     const molId = new Int32Array(total).fill(-1);
     for (let b = 0; b < nW; b++) molId[oIndex[b]] = molId[hIndex[2 * b]] = molId[hIndex[2 * b + 1]] = b;
     const ljType = new Int32Array(total).fill(-1);
@@ -835,6 +830,7 @@ export function createWaterSlab({
             if (t >= 0) {
                 const r2 = d2 < 3 ? 3 : d2, i6 = 1 / (r2 * r2 * r2);
                 e += cA12[t] / 12 * (i6 * i6 - 1 / (rc6 * rc6)) - cA6[t] / 6 * (i6 - 1 / rc6) + cFc[t] * (r2 - cursorRc2) / 2;
+                if (d2 < 3) e += (i6 / r2 * (cA12[t] * i6 - cA6[t]) - cFc[t]) * (3 - d2) / 2;
             }
             if (store.charge[i] !== 0) e += q * store.charge[i] * cursorKernel.energyR2(d2);
         }

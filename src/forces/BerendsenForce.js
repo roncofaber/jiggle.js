@@ -19,14 +19,14 @@ export class BerendsenForce {
     apply(store, sim) {
         const { vx, vy, mass, fixed, count } = store;
         const dt = sim?.dt ?? 1;
-        let KE = 0, nFree = 0;
+        let KE = 0;
         for (let i = 0; i < count; i++) {
             if (fixed[i]) continue;
-            nFree++;
             KE += 0.5 * mass[i] * (vx[i] * vx[i] + vy[i] * vy[i]);
         }
         if (KE < 1e-30) return;
-        const KE_target = nFree * KB * this.temperature * FORCE_CONV; // [amu·(Å/fs)²]
+        // The same degrees of freedom Simulation.temperature() divides by, so the thermostat holds the reported temperature.
+        const KE_target = 0.5 * sim.degreesOfFreedom() * KB * this.temperature * FORCE_CONV; // [amu·(Å/fs)²]
         // Exact solution of dT/dt = (T_target − T)/τ - always real and positive,
         // unlike the Euler form (1 + dt/τ·(KE_target/KE − 1)) which can go negative.
         const decay = Math.exp(-dt / this.tau);

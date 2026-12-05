@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createWaterSlab } from '../src/index.js';
+import { createWaterSlab, relaxGoldSlab, WATER_SLAB_FF } from '../src/index.js';
 import { layout, createScene } from '../src/mount/scenes/waterSlab.js';
 
 const originalRandom = Math.random;
@@ -24,6 +24,14 @@ test('layout follows the hero rule: whole gold rows, at least 4 px per Å, heigh
         const got = layout({ cssWidth, cssHeight: 0, dpr: 1 });
         for (const k of Object.keys(want)) assert.ok(close(got[k], want[k]), `${cssWidth} px ${k}: ${got[k]} vs ${want[k]}`);
     }
+});
+
+test('layout stacks whole rows of the gold the scene will use', () => {
+    const whole = (h, row) => Math.abs(h / row - Math.round(h / row)) < 1e-9;
+    const gold = { ...WATER_SLAB_FF.Au, sigma: 2.8 };
+    const row = relaxGoldSlab({ auLayers: 6, ljCutoff: 6, gold }).spacing;
+    assert.ok(whole(layout({ cssWidth: 820 }, {}, { forceField: { Au: gold } }).height, row), 'custom gold');
+    assert.ok(whole(layout({ cssWidth: 820 }, {}, { latticeA: 2.9 }).height, 2.9), 'given latticeA');
 });
 
 test('profiles are sampled every sampleEveryFs of simulated time', async () => {

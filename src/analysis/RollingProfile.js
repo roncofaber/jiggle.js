@@ -69,8 +69,9 @@ export class RollingProfile {
 
     // The mean per unit area: span is the box length across the binned axis (the height for an x profile).
     density(group, span) {
-        const out = this.mean(group), area = this.bin * span;
-        for (let b = 0; b < this.bins; b++) out[b] /= area;
+        const out = this.mean(group), last = this.bins - 1;
+        for (let b = 0; b < last; b++) out[b] /= this.bin * span;
+        out[last] /= (this.width - last * this.bin) * span;
         return out;
     }
 }

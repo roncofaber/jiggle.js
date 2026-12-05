@@ -1,25 +1,26 @@
 import { createWaterSlab, relaxGoldSlab } from '../../scenes/waterSlab.js';
+import { WATER_SLAB_FF } from '../../forcefields.js';
 import { createWaterSlabRenderer } from '../../renderers/WaterSlabRenderer.js';
 
 export const LAYOUT = { boxWidth: 205, boxHeight: 74, minScale: 4, minHeightPx: 440, maxHeightPx: 640 };
 const RELAX_STEPS = 500;
 
 const rowCache = new Map();
-function goldRow(auLayers, ljCutoff) {
-    const key = `${auLayers}/${ljCutoff}`;
-    if (!rowCache.has(key)) rowCache.set(key, relaxGoldSlab({ auLayers: 2 * auLayers, ljCutoff }).spacing);
+function goldRow(auLayers, ljCutoff, gold) {
+    const key = `${auLayers}/${ljCutoff}/${gold.epsilon}/${gold.sigma}`;
+    if (!rowCache.has(key)) rowCache.set(key, relaxGoldSlab({ auLayers: 2 * auLayers, ljCutoff, gold }).spacing);
     return rowCache.get(key);
 }
 
 // The box is at most boxWidth wide and drawn at no less than minScale px/Å; its height is a whole number of relaxed
 // gold rows, so the gold starts unstrained. Width and height are computed in Å directly: cssWidth / (cssWidth / boxWidth)
 // can round to just above boxWidth, larger than a stored start.
-export function layout({ cssWidth }, limits = {}, { auLayers = 3, ljCutoff = 6 } = {}) {
+export function layout({ cssWidth }, limits = {}, { auLayers = 3, ljCutoff = 6, latticeA = null, forceField = {} } = {}) {
     const { boxWidth, boxHeight, minScale, minHeightPx, maxHeightPx } = { ...LAYOUT, ...limits };
     const scale = Math.max(minScale, cssWidth / boxWidth);
     const width = cssWidth >= boxWidth * minScale ? boxWidth : cssWidth / minScale;
     const target = Math.min(maxHeightPx, Math.max(minHeightPx, boxHeight * scale));
-    const row = goldRow(auLayers, ljCutoff);
+    const row = latticeA ?? goldRow(auLayers, ljCutoff, forceField.Au ?? WATER_SLAB_FF.Au);
     const height = Math.round(target / scale / row) * row;
     return { width, height, scale, heightPx: height * scale };
 }

@@ -1,4 +1,4 @@
-import { morseMix, pairKey } from '../utils/mixingRules.js';
+import { morseMix, pairKey, normalizePairs } from '../utils/mixingRules.js';
 import { CellGrid }          from '../utils/CellGrid.js';
 
 // Morse pair potential: softer repulsion than LJ, asymmetric well
@@ -6,6 +6,7 @@ import { CellGrid }          from '../utils/CellGrid.js';
 export class MorseForce {
     constructor({ species = {}, cutoffMult = 4.0, minDistMult = 0.3, overrides = {} } = {}) {
         const names = Object.keys(species);
+        overrides = normalizePairs(overrides, names);
         const n     = names.length;
 
         this._si = Object.fromEntries(names.map((s, i) => [s, i]));

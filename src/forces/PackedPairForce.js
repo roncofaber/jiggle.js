@@ -329,13 +329,14 @@ export class PackedPairForce {
         for (let a = 0; a < n; a++) {
             for (let p = lStart[a]; p < lStart[a + 1]; p++) {
                 const b = lji[p], tp = ltp[p], dx = lx[a] - lx[b] + (px ? lxs[p] : 0), dy = ly[a] - ly[b] + ls[p];
-                let d2 = dx * dx + dy * dy;
+                const d2 = dx * dx + dy * dy;
                 if (d2 >= rcL2) continue;
-                if (d2 < 3) d2 = 3;
-                const i6 = 1 / (d2 * d2 * d2), c6 = 1 / (rc4 * rcL2);
+                // Below the clamp the force is held at its r² = 3 value, so the energy continues linearly in r².
+                const r2 = d2 < 3 ? 3 : d2, i6 = 1 / (r2 * r2 * r2), c6 = 1 / (rc4 * rcL2);
                 const u = a12[tp] / 12 * i6 * i6 - a6[tp] / 6 * i6;
                 const uc = a12[tp] / 12 * c6 * c6 - a6[tp] / 6 * c6;
-                lj += u - uc + fc[tp] * (d2 - rcL2) / 2;
+                lj += u - uc + fc[tp] * (r2 - rcL2) / 2;
+                if (d2 < 3) lj += (i6 / r2 * (a12[tp] * i6 - a6[tp]) - fc[tp]) * (3 - d2) / 2;
             }
         }
         return { coulomb: coul, lj };

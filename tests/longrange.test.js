@@ -309,3 +309,18 @@ test('Dense matrix rebuilds on surface site changes', () => {
     fieldSolver(slab, extra).cpm.update(slab.store, slab.sim);
     for (let i = 0; i < slab.store.count; i++) assert.ok(Math.abs(slab.store.charge[i] - q[i]) < 1e-9, `charge ${i}`);
 });
+
+test('PackedPairForce energy keeps matching its force inside the close-contact clamp', () => {
+    const sim = new Simulation({ count: 0, width: 40, height: 40, boundary: new PeriodicBoundary() });
+    const store = sim.store;
+    store.add({ x: 10, y: 10 }); store.add({ x: 11.4, y: 10 });
+    const packed = new PackedPairForce({
+        kernel: new EwaldKernel({ cutoff: 6 }), ljCutoff: 6, skin: 2, ljType: Int32Array.of(0, 0), ljTypes: [{ epsilon: 0.1, sigma: 3 }],
+        molId: Int32Array.of(-1, -1), alwaysCharged: new Uint8Array(2), anchored: new Uint8Array(2),
+    });
+    const h = 1e-4, at = x => { store.x[1] = x; return packed.potentialEnergy(store, sim).lj; };
+    const dE = (at(11.4 + h) - at(11.4 - h)) / (2 * h);
+    store.x[1] = 11.4;
+    const f = kspaceForces(packed, store, sim);
+    assert.ok(rel(-dE, f.fx[1]) < 1e-4, `-dE/dx ${-dE} vs force ${f.fx[1]}`);
+});

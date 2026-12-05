@@ -5,15 +5,15 @@ export class ParticleStore {
     constructor(capacity = 256) {
         this._cap    = capacity;
         this.count   = 0;
-        this.x       = new Float32Array(capacity);
-        this.y       = new Float32Array(capacity);
-        this.vx      = new Float32Array(capacity);
-        this.vy      = new Float32Array(capacity);
-        this.fx      = new Float32Array(capacity);
-        this.fy      = new Float32Array(capacity);
-        this.radius  = new Float32Array(capacity);
-        this.mass    = new Float32Array(capacity);
-        this.charge  = new Float32Array(capacity);
+        this.x       = new Float64Array(capacity);
+        this.y       = new Float64Array(capacity);
+        this.vx      = new Float64Array(capacity);
+        this.vy      = new Float64Array(capacity);
+        this.fx      = new Float64Array(capacity);
+        this.fy      = new Float64Array(capacity);
+        this.radius  = new Float64Array(capacity);
+        this.mass    = new Float64Array(capacity);
+        this.charge  = new Float64Array(capacity);
         this.fixed   = new Uint8Array(capacity);
         this.species = new Array(capacity).fill('');
     }

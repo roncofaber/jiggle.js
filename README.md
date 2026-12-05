@@ -217,7 +217,7 @@ new LJForce({
 |--------|---------|-------------|
 | `species` | `{}` | Per-species `{ epsilon, sigma }` |
 | `cutoffMult` | `2.5` | Cutoff as a multiple of σ |
-| `overrides` | `{}` | Manual cross-pair params, keyed `'A-B'` |
+| `overrides` | `{}` | Manual cross-pair params, keyed `'A-B'` in either order; a key naming an unknown species, or a pair given twice, throws |
 | `skin` | `0` | Verlet list skin in Å; `0` rebuilds the cell list every step, `> 0` reuses a pair list until a particle moves more than `skin / 2` |
 
 Mixing: `σ_AB = (σ_A + σ_B) / 2`, `ε_AB = √(ε_A × ε_B)`.
@@ -388,7 +388,7 @@ The scene exposes `sim`, `store`, `coulomb`, `cpm` (the `ConstantPotential` forc
 
 Coulomb is the damped shifted force of Fennell and Gezelter (`DSFKernel`, `coulombAlpha = 0.2` Å^-1 at the 6 Å cutoff, 332.0637 kcal Å/(mol e²), intramolecular pairs excluded); the damping keeps the force error per ion near 10% against an undamped sum, against 21-25% at `2 / coulombCutoff`. Lennard-Jones is shifted in force/r so it is the exact derivative of its energy. `PackedPairForce` evaluates both from cell-sorted Verlet lists (skin 2.5 Å, rebuilt when a site has moved half the skin); the thermostat acts every `thermostatEvery`-th step. The Coulomb pairs inside the cutoff when the list is built are evaluated every step; the rest, the skin shell, can only enter the cutoff during the list's life, and are evaluated every `shellEvery`-th step as an impulse of `shellEvery` times their force, which keeps the integrator time-reversible. `shellEvery: 2` (the default) saves about 5-10% per step; without a thermostat the energy then wanders by 0.1-0.3% of the kinetic energy over 3 ps, against 0.015% with `shellEvery: 1`. The scene needs `height >= 3 * (max(coulombCutoff, ljCutoff) + skin)`.
 
-Constant potential uses `ConstantPotential` with the DSF kernel: the matrix is `A_ij = DSFKernel.energy(r_ij)` over the charged gold sites, including gold-gold pairs, and the right-hand side includes every charged non-electrode site (water O and H, ions) and the probe, so the forces at the solved charges are exact derivatives of the constant-potential energy. The diagonal is the kernel at `selfRadius = 1` Å (about 210 kcal/(mol e²)); it is a capacitance parameter, not the DSF self energy, which is negative and would make `A` indefinite. Charges are re-solved every `cpmEvery` steps (default 1). Each solve gives the charges the electrolyte induces at zero potential and each electrode's response to a unit potential; their sums form a 2 x 2 capacitance matrix, as in LAMMPS `fix electrode`, from which `chargeMode: 'potential'` fixes the potential difference, `'charge'` fixes the left electrode's charge `electrodeCharge` (the right one has the opposite), and `'thermo'` moves the charge as the thermo-potentiostat of Deissenbeck et al. (PRL 2021, LAMMPS `fix electrode/thermo`), which samples the constant-potential ensemble at `temperature` with time constant `thermoTau`. `cpm.charge`, `cpm.potentialDifference` and `cpm.vacuumCapacitance` report the left charge in e, the potential difference in kcal/(mol e) and the empty cell's capacitance in e²/(kcal/mol).
+Constant potential uses `ConstantPotential` with the DSF kernel: the matrix is `A_ij = DSFKernel.energy(r_ij)` over the charged gold sites, including gold-gold pairs, and the right-hand side includes every charged non-electrode site (water O and H, ions) and the probe, so the forces at the solved charges are exact derivatives of the constant-potential energy. The diagonal is the kernel at `selfRadius = 1` Å (about 234 kcal/(mol e²) at the default damping); it is a capacitance parameter, not the DSF self energy, which is negative and would make `A` indefinite. Charges are re-solved every `cpmEvery` steps (default 1). Each solve gives the charges the electrolyte induces at zero potential and each electrode's response to a unit potential; their sums form a 2 x 2 capacitance matrix, as in LAMMPS `fix electrode`, from which `chargeMode: 'potential'` fixes the potential difference, `'charge'` fixes the left electrode's charge `electrodeCharge` (the right one has the opposite), and `'thermo'` moves the charge as the thermo-potentiostat of Deissenbeck et al. (PRL 2021, LAMMPS `fix electrode/thermo`), which samples the constant-potential ensemble at `temperature` with time constant `thermoTau`. `cpm.charge`, `cpm.potentialDifference` and `cpm.vacuumCapacitance` report the left charge in e, the potential difference in kcal/(mol e) and the empty cell's capacitance in e²/(kcal/mol).
 
 ```js
 const scene = createWaterSlab({ width: 205, height: 86, potential: 9.2 });
@@ -421,7 +421,7 @@ scene.setProbe({ x: 100, y: 40 }, 5);
 | `potential`, `cpmEvery`, `cpmSites` | `0`, `1`, `'surface'` | As `createElectrodeSlab` |
 | `electrodeCharge`, `thermoTau` | `0`, `100` | Left electrode charge in e for `'charge'`; thermo-potentiostat time constant in fs |
 | `cpmInvertEvery` | `0` | Steps between Cholesky factorizations of the constant-potential matrix, which every charge update in between reuses (refactored at once when the charged sites change); the charges then lag the gold motion slightly, so the gold forces are no longer exact derivatives. `0` solves iteratively at every update |
-| `selfRadius` | `1.0` | Å; the constant-potential diagonal is the DSF kernel at this distance (about 209 kcal/(mol e²) at 1 Å). It sets the capacitance: a larger radius lowers the diagonal and raises the charge per volt, a smaller one the reverse |
+| `selfRadius` | `1.0` | Å; the constant-potential diagonal is the DSF kernel at this distance (about 234 kcal/(mol e²) at 1 Å with the default DSF damping). It sets the capacitance: a larger radius lowers the diagonal and raises the charge per volt, a smaller one the reverse |
 | `cursorSigma`, `cursorEpsilon` | `4.0`, `3.0` | Lennard-Jones size in Å and well depth in kcal/mol of the cursor, mixed with every species by Lorentz-Berthelot (gold included); `cursorSigma` also sets how big the cursor is drawn. The repulsive core `sigma_ij 2^(1/6)` must stay inside `cursorCutoff`, which must not exceed `height / 2` |
 | `cursorCharge`, `cursorCutoff` | `1`, `8` | Cursor charge in e, and the cutoff in Å of all its Coulomb (damped shifted force, `alpha = 2 / cursorCutoff`) and Lennard-Jones (shifted force) pairs; the same for every species |
 | `cursorGrowSteps` | `40` | Steps over which the cursor's sigma and charge grow from zero after `setProbe` activates it (epsilon stays full, so with Lorentz mixing each pair starts at half its partner's sigma), so that it does not blast the molecules it appears on; `0` switches it on at full size |
@@ -483,7 +483,7 @@ Open `demo/index.html` (served) for the binary mixture, crystal, flocking, and i
 ```bash
 npm install
 npm test          # node:test - physics invariants (cell list, energy drift, thermostats, units)
-npm run build     # rollup → dist/jiggle.esm.js + dist/jiggle.umd.js
+npm run build     # rollup → dist/jiggle.esm.js, dist/jiggle.umd.js (script tag) and dist/jiggle.worker.js
 npm run dev       # watch mode
 npm run demo      # serve the demos on :3000
 ```

@@ -26,15 +26,15 @@ export interface MorseParams {
 
 export interface ParticleStore {
     count: number;
-    x: Float32Array;
-    y: Float32Array;
-    vx: Float32Array;
-    vy: Float32Array;
-    fx: Float32Array;
-    fy: Float32Array;
-    radius: Float32Array;
-    mass: Float32Array;
-    charge: Float32Array;
+    x: Float64Array;
+    y: Float64Array;
+    vx: Float64Array;
+    vy: Float64Array;
+    fx: Float64Array;
+    fy: Float64Array;
+    radius: Float64Array;
+    mass: Float64Array;
+    charge: Float64Array;
     fixed: Uint8Array;
     species: string[];
     add(descriptor: ParticleDescriptor): number;
@@ -974,7 +974,7 @@ export interface WaterSlabLayoutLimits {
 }
 
 /** Box size in Å and scale in px/Å for a canvas width: at most boxWidth wide, at least minScale px/Å, height in whole gold rows. */
-export function waterSlabLayout(view: { cssWidth: number }, limits?: WaterSlabLayoutLimits, slab?: { auLayers?: number; ljCutoff?: number }):
+export function waterSlabLayout(view: { cssWidth: number }, limits?: WaterSlabLayoutLimits, slab?: { auLayers?: number; ljCutoff?: number; latticeA?: number | null; forceField?: Partial<WaterSlabForceField> }):
     { width: number; height: number; scale: number; heightPx: number };
 
 export interface MountView { cssWidth: number; cssHeight: number; dpr: number; extras: Record<string, { cssWidth: number; cssHeight: number }> }
@@ -988,12 +988,19 @@ export interface MountScene {
     warning: string | null;
     step(): void;
     afterStep(): void;
+    /** The probe position in Å (the engine divides CSS px by `layout.scale`), or null to remove it. */
     setProbe(point: { x: number; y: number } | null, steps: number): void;
     relax(steps?: number): void;
     readout(): Record<string, number>;
     observables(): Record<string, number> & { t: number };
     calls: Record<string, (...args: any[]) => void>;
-    renderer(ctx: Context2D, extras: Record<string, Context2D>, data: object): { draw(o?: { elapsedMs?: number }): void; drawProfiles(o?: { ready?: boolean }): void };
+    renderer(ctx: Context2D, extras: Record<string, Context2D>, data: object): {
+        draw(o?: { elapsedMs?: number }): void;
+        /** Draws on the extra canvases, if any. */
+        drawProfiles?(o?: { ready?: boolean }): void;
+        resize?(o: { dpr?: number }): void;
+        setTheme?(look: { theme?: object; sizes?: object }): void;
+    };
     finite?(): boolean;
 }
 

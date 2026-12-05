@@ -90,3 +90,9 @@ test('a weight bins each particle with its value, and density divides by the bin
     assert.deepEqual(profile.mean('q'), Float64Array.of(-0.5, 2));
     assert.deepEqual(profile.density('q', 10), Float64Array.of(-0.025, 0.1));
 });
+
+test('density divides the partial last bin by its own width', () => {
+    const p = new RollingProfile({ width: 10, bin: 4, window: 1, groups: ['a'], classify: () => 'a' });
+    p.sample({ x: Float64Array.of(1, 9), count: 2 });
+    assert.deepEqual([...p.density('a', 1)], [0.25, 0, 0.5]);
+});

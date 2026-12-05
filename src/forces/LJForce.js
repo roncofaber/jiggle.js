@@ -1,4 +1,4 @@
-import { ljMix, pairKey }  from '../utils/mixingRules.js';
+import { ljMix, pairKey, normalizePairs } from '../utils/mixingRules.js';
 import { CellGrid }        from '../utils/CellGrid.js';
 
 // Lennard-Jones 12-6 pair potential with shifted potential (V(rc) = 0).
@@ -8,6 +8,7 @@ export class LJForce {
         if (!Number.isFinite(skin) || skin < 0) throw new RangeError('skin must be finite and non-negative');
         const names = Object.keys(species);
         const n     = names.length;
+        overrides   = normalizePairs(overrides, names);
 
         this._si = Object.fromEntries(names.map((s, i) => [s, i]));
         this._n  = n;
