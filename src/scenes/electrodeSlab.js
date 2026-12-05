@@ -8,19 +8,28 @@ import { SlabBoundary }          from '../boundaries/SlabBoundary.js';
 import { RollingProfile }        from '../analysis/RollingProfile.js';
 import { createRng }             from '../utils/random.js';
 import { ELECTRODE_FF }          from '../forcefields.js';
+import { rejectUnknown }         from '../utils/validate.js';
 
-export function createElectrodeSlab({
-    width, height,
-    dt = 0.75,
-    temperature = 300, gamma = 0.01,
-    waterDensity = 0.060,
-    pairsPerWater = 1 / 22,
-    coupling = 2.0, lambda = 6.0, ljCutoff = 10, ljSkin = 1.5,
-    auLayers = 3, latticeA = 2.94,
-    electrodeMode = 'anchored', charge = 0.5,
-    chargeMode = 'uniform', potential = 0, cpmEvery = 1, cpmSites = 'surface',
-    ionBin = 1.0, waterBin = 0.5, window = 900, seed,
-} = {}) {
+const ELECTRODE_OPTIONS = [
+    'width', 'height', 'dt', 'temperature', 'gamma', 'waterDensity', 'pairsPerWater', 'coupling', 'lambda', 'ljCutoff', 'ljSkin',
+    'auLayers', 'latticeA', 'electrodeMode', 'charge', 'chargeMode', 'potential', 'cpmEvery', 'cpmSites', 'ionBin', 'waterBin',
+    'window', 'seed',
+];
+
+export function createElectrodeSlab(options = {}) {
+    rejectUnknown('createElectrodeSlab', options, ELECTRODE_OPTIONS);
+    const {
+        width, height,
+        dt = 0.75,
+        temperature = 300, gamma = 0.01,
+        waterDensity = 0.060,
+        pairsPerWater = 1 / 22,
+        coupling = 2.0, lambda = 6.0, ljCutoff = 10, ljSkin = 1.5,
+        auLayers = 3, latticeA = 2.94,
+        electrodeMode = 'anchored', charge = 0.5,
+        chargeMode = 'uniform', potential = 0, cpmEvery = 1, cpmSites = 'surface',
+        ionBin = 1.0, waterBin = 0.5, window = 900, seed,
+    } = options;
     const rng = createRng(seed);
     for (const [name, value] of Object.entries({ width, height, latticeA, lambda, ljCutoff })) {
         if (!Number.isFinite(value) || value <= 0) {

@@ -1,10 +1,14 @@
 import { morseMix, pairKey, normalizePairs } from '../utils/mixingRules.js';
 import { CellGrid }          from '../utils/CellGrid.js';
+import { rejectUnknown }     from '../utils/validate.js';
 
 // Morse pair potential: softer repulsion than LJ, asymmetric well
 // V(r) = De[(1 - e^{-a(r-re)})² - 1],  F = -dV/dr projected along pair vector
 export class MorseForce {
-    constructor({ species = {}, cutoffMult = 4.0, minDistMult = 0.3, overrides = {} } = {}) {
+    constructor(options = {}) {
+        rejectUnknown('MorseForce', options, ['species', 'cutoffMult', 'minDistMult', 'overrides']);
+        let { species = {}, cutoffMult = 4.0, minDistMult = 0.3, overrides = {} } = options;
+        for (const [name, sp] of Object.entries(species)) rejectUnknown(`MorseForce species '${name}'`, sp, ['De', 're', 'a', 'mass', 'q', 'radius']);
         const names = Object.keys(species);
         overrides = normalizePairs(overrides, names);
         const n     = names.length;

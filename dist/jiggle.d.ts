@@ -16,12 +16,18 @@ export interface ParticleDescriptor {
 export interface SpeciesParams {
     epsilon: number;
     sigma: number;
+    mass?: number;
+    q?: number;
+    radius?: number;
 }
 
 export interface MorseParams {
     De: number;
     re: number;
     a: number;
+    mass?: number;
+    q?: number;
+    radius?: number;
 }
 
 export interface ParticleStore {
@@ -43,6 +49,7 @@ export interface ParticleStore {
 }
 
 export interface SimulationOptions {
+    /** Particles placed at random; default 0. */
     count?: number;
     width?: number;
     height?: number;
@@ -91,7 +98,7 @@ export class Simulation {
     boundary: PeriodicBoundary | SlabBoundary | ReflectiveBoundary | AbsorbingBoundary;
 
     constructor(options?: SimulationOptions);
-    static fromMixture(groups: MixtureGroup[], options?: SimulationOptions): Simulation;
+    static fromMixture(groups: MixtureGroup[], options?: Omit<SimulationOptions, 'count'>): Simulation;
     static fromRing(count: number, options?: {
         radius?: number; cx?: number; cy?: number; species?: string;
         particleRadius?: number; width?: number; height?: number;
@@ -754,6 +761,7 @@ export class ConstantPotential {
 export interface MorseForceOptions {
     species?: Record<string, MorseParams>;
     cutoffMult?: number;
+    minDistMult?: number;
     overrides?: Record<string, MorseParams>;
 }
 

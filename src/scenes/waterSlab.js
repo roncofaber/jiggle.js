@@ -16,8 +16,16 @@ import { TIP3P, WATER_SLAB_FF } from '../forcefields.js';
 import { ljMix, normalizePairs } from '../utils/mixingRules.js';
 import { KB, FORCE_CONV }     from '../utils/units.js';
 import { createRng }          from '../utils/random.js';
+import { rejectUnknown }      from '../utils/validate.js';
 import { yAveragedKernel, potentialProfile as convolve } from '../analysis/potential.js';
 
+const WATER_SLAB_OPTIONS = [
+    'width', 'height', 'dt', 'temperature', 'thermostat', 'tau', 'gamma', 'ionGamma', 'maxSpeed', 'waterDensity', 'pairsPerWater',
+    'forceField', 'coulomb', 'accuracy', 'pppmOrder', 'pppmMesh', 'coulombCutoff', 'coulombAlpha', 'ljCutoff', 'skin', 'shellEvery',
+    'thermostatEvery', 'auLayers', 'latticeA', 'electrodeMode', 'charge', 'chargeMode', 'potential', 'electrodeCharge', 'thermoTau',
+    'cpmEvery', 'cpmSites', 'cpmInvertEvery', 'ionBin', 'waterBin', 'window', 'selfRadius', 'cursorSigma', 'cursorEpsilon',
+    'cursorCharge', 'cursorCutoff', 'cursorGrowSteps', 'start', 'healSteps', 'seed',
+];
 const LJ_INDEX = { Au: 0, Na: 1, Cl: 2, O: 3 };
 const FF_FIELDS = { Au: ['epsilon', 'sigma', 'mass'], Na: ['epsilon', 'sigma', 'mass', 'q'], Cl: ['epsilon', 'sigma', 'mass', 'q'], water: ['qO', 'epsilon', 'sigma'] };
 
@@ -251,6 +259,7 @@ export function createWaterSlab({
     for (const k of ['ionScale', 'waterScale', 'ionMassScale', 'auIon']) {
         if (k in rest) throw new RangeError(`${k} was removed: set charges, masses and cross terms in forceField`);
     }
+    rejectUnknown('createWaterSlab', rest, WATER_SLAB_OPTIONS);
     const ff = resolveForceField(givenForceField);
     const LJ_TYPES = [ff.Au, ff.Na, ff.Cl, { epsilon: ff.water.epsilon, sigma: ff.water.sigma }];
     const charges = { Na: ff.Na.q, Cl: ff.Cl.q, O: ff.water.qO };

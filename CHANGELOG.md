@@ -3,6 +3,8 @@
 ## [Unreleased]
 
 ### Changed
+- Breaking: `new Simulation()` starts with no particles (`count` defaulted to 60).
+- Unknown options throw a `RangeError` naming the key and the accepted ones in `Simulation`, `Simulation.fromMixture` and its groups, `LJForce`, `MorseForce`, `createWaterSlab` and `createElectrodeSlab`; `LJForce` species need a finite `epsilon >= 0` and `sigma > 0`.
 - `ParticleStore` holds positions, velocities, forces, masses and charges in double precision.
 - `LJForce` and `MorseForce` cross terms apply whichever order their key names the species; a key naming an unknown species, or a pair given twice, throws, as does a water slab `forceField.pairs` entry given in both orders.
 - `BerendsenForce` targets the degrees of freedom `Simulation.temperature()` divides by.

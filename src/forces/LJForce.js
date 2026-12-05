@@ -1,10 +1,18 @@
 import { ljMix, pairKey, normalizePairs } from '../utils/mixingRules.js';
 import { CellGrid }        from '../utils/CellGrid.js';
+import { rejectUnknown }   from '../utils/validate.js';
 
 // Lennard-Jones 12-6 pair potential with shifted potential (V(rc) = 0).
 // f = 24ε/r² [2(σ/r)¹² − (σ/r)⁶], folding 1/r into the unit vector
 export class LJForce {
-    constructor({ species = {}, cutoffMult = 2.5, cutoff = null, minDistMult = 0.5, overrides = {}, skin = 0 } = {}) {
+    constructor(options = {}) {
+        rejectUnknown('LJForce', options, ['species', 'cutoffMult', 'cutoff', 'minDistMult', 'overrides', 'skin']);
+        let { species = {}, cutoffMult = 2.5, cutoff = null, minDistMult = 0.5, overrides = {}, skin = 0 } = options;
+        for (const [name, sp] of Object.entries(species)) {
+            rejectUnknown(`LJForce species '${name}'`, sp, ['epsilon', 'sigma', 'mass', 'q', 'radius']);
+            if (!Number.isFinite(sp.epsilon) || sp.epsilon < 0) throw new RangeError(`LJForce species '${name}': epsilon must be finite and non-negative`);
+            if (!Number.isFinite(sp.sigma) || sp.sigma <= 0) throw new RangeError(`LJForce species '${name}': sigma must be finite and positive`);
+        }
         if (!Number.isFinite(skin) || skin < 0) throw new RangeError('skin must be finite and non-negative');
         const names = Object.keys(species);
         const n     = names.length;

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     Simulation, ParticleStore, CellGrid, LJForce, ThermalForce, BerendsenForce,
-    NoseHooverForce, PeriodicBoundary, SlabBoundary, MouseForce, KB, FORCE_CONV,
+    NoseHooverForce, PeriodicBoundary, SlabBoundary, MouseForce, MorseForce, KB, FORCE_CONV,
 } from '../src/index.js';
 
 const originalRandom = Math.random;
@@ -433,4 +433,17 @@ test('LJForce cross terms apply whichever order the pair key names the species',
     };
     assert.equal(energy({ 'B-A': { epsilon: 0.5, sigma: 3 } }), energy({ 'A-B': { epsilon: 0.5, sigma: 3 } }));
     assert.notEqual(energy({ 'B-A': { epsilon: 0.5, sigma: 3 } }), energy({}));
+});
+
+test('Simulation starts empty and rejects unknown options and species fields', () => {
+    assert.equal(new Simulation().store.count, 0);
+    assert.throws(() => new Simulation({ cout: 3 }), { name: 'RangeError', message: /cout.*count/s });
+    assert.throws(() => Simulation.fromMixture([{ species: 'A', count: 1 }], { wdith: 5 }), /wdith/);
+    assert.throws(() => Simulation.fromMixture([{ species: 'A', count: 1, radious: 1 }]), /radious/);
+    assert.throws(() => new LJForce({ species: { A: { epsilon: 1, sgima: 3 } } }), /sgima/);
+    assert.throws(() => new LJForce({ species: { A: { epsilon: 1 } } }), /sigma/);
+    assert.throws(() => new LJForce({ species: { A: { epsilon: -1, sigma: 3 } } }), /epsilon/);
+    assert.throws(() => new LJForce({ cutof: 5 }), /cutof/);
+    assert.throws(() => new MorseForce({ species: { A: { De: 1, re: 3, a: 1, b: 2 } } }), /b/);
+    assert.doesNotThrow(() => new LJForce({ species: { A: { epsilon: 1, sigma: 3, mass: 2, q: 1, radius: 1 } } }));
 });

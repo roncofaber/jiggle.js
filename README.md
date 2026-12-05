@@ -58,7 +58,7 @@ const sim = mount(document.querySelector('canvas'), { scene: 'waterSlab', option
 ## Simulation
 
 ```js
-const sim  = new Simulation({ count: 75, width: 800, height: 600 });
+const sim  = new Simulation({ count: 75, width: 800, height: 600 }); // count defaults to 0
 const mix  = Simulation.fromMixture([{ species: 'A', count: 40, radiusMin: 1, radiusMax: 4 }], { width: 800, height: 600, dt: 1 });
 const ring = Simulation.fromRing(24, { radius: 200, particleRadius: 2 });
 const grid = Simulation.fromGrid(6, 4, { spacing: 30, particleRadius: 2 });

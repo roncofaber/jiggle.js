@@ -2,10 +2,17 @@ import { ParticleStore }     from './ParticleStore.js';
 import { PeriodicBoundary }  from '../boundaries/PeriodicBoundary.js';
 import { FORCE_CONV, KB }    from '../utils/units.js';
 import { createRng }         from '../utils/random.js';
+import { rejectUnknown }     from '../utils/validate.js';
+
+const SIM_OPTIONS = ['count', 'width', 'height', 'boundary', 'maxSpeed', 'dt', 'rng'];
+const MIXTURE_OPTIONS = ['width', 'height', 'boundary', 'dt', 'maxSpeed', 'rng'];
+const MIXTURE_GROUP = ['species', 'count', 'radius', 'radiusMin', 'radiusMax', 'radiusSampler', 'mass'];
 
 
 export class Simulation {
-    constructor({ count = 60, width = 800, height = 600, boundary = new PeriodicBoundary(), maxSpeed = 50, dt = 1, rng = createRng() } = {}) {
+    constructor(options = {}) {
+        rejectUnknown('Simulation', options, SIM_OPTIONS);
+        const { count = 0, width = 800, height = 600, boundary = new PeriodicBoundary(), maxSpeed = 50, dt = 1, rng = createRng() } = options;
         this.rng             = rng;
         this.width           = width;
         this.height          = height;
@@ -34,7 +41,10 @@ export class Simulation {
 
     // ── Structured initialisers ───────────────────────────────────────
 
-    static fromMixture(groups, { width = 800, height = 600, boundary, dt, maxSpeed, rng } = {}) {
+    static fromMixture(groups, options = {}) {
+        rejectUnknown('Simulation.fromMixture', options, MIXTURE_OPTIONS);
+        groups.forEach(g => rejectUnknown(`Simulation.fromMixture group '${g.species}'`, g, MIXTURE_GROUP));
+        const { width = 800, height = 600, boundary, dt, maxSpeed, rng } = options;
         const sim   = new Simulation({ count: 0, width, height, ...(boundary && { boundary }), ...(dt !== undefined && { dt }), ...(maxSpeed !== undefined && { maxSpeed }), ...(rng && { rng }) });
         const random = sim.rng.random;
         const total = groups.reduce((s, g) => s + g.count, 0);

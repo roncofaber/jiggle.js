@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createWaterSlab, relaxGoldSlab, TIP3P, KB, WATER_SLAB_FF } from '../src/index.js';
+import { createWaterSlab, createElectrodeSlab, relaxGoldSlab, TIP3P, KB, WATER_SLAB_FF } from '../src/index.js';
 import { erfc } from '../src/forces/DSFKernel.js';
 import { ljMix } from '../src/utils/mixingRules.js';
 import { ELECTRODE_FF } from '../src/forcefields.js';
@@ -538,4 +538,15 @@ test('Long-range coulomb rejects uniform and charge modes, recentered electrodes
     assert.throws(() => createWaterSlab({ ...LR_BOX, coulomb: 'ewald', electrodeMode: 'recenter' }), RangeError);
     const scene = createWaterSlab({ ...LR_BOX, coulomb: 'ewald' });
     assert.throws(() => scene.setElectrodeMode('recenter'), RangeError);
+});
+
+test('createWaterSlab and createElectrodeSlab reject unknown options and accept the hero input', () => {
+    assert.throws(() => createWaterSlab({ ...BOX, temprature: 350 }), { name: 'RangeError', message: /temprature.*temperature/s });
+    assert.throws(() => createWaterSlab({ ...BOX, ionScale: 1 }), /was removed/);
+    assert.throws(() => createElectrodeSlab({ ...BOX, temprature: 350 }), /temprature/);
+    const slab = createWaterSlab({
+        ...BOX, dt: 2, maxSpeed: 0.2, healSteps: 50, electrodeMode: 'anchored', chargeMode: 'potential', potential: 0,
+        temperature: 300, cursorCharge: 0, cursorCutoff: 12, forceField: { pairs: { ...WATER_SLAB_FF.pairs } }, window: 10, start: null,
+    });
+    assert.ok(slab.store.count > 0);
 });
