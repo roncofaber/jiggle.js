@@ -3,6 +3,8 @@
 ## [Unreleased]
 
 ### Added
+- `createSystem(input)` builds a `Simulation` from one LAMMPS-style input (`units`, `box`, `boundary`, `timestep`, `forceField`, `atoms`, `pair`, `neighbor`, `velocity`, `fixes`, `seed`); unknown keys throw.
+- `Simulation.energy()` returns `{ kinetic, potential, total }` in kcal/mol.
 - `KCAL_PER_VOLT` (23.0605 kcal/(mol e) per volt).
 - `createElectrodeSlab({ forceField })` takes the same shape as the water slab's, and `ELECTRODE_FF.pairs` (empty); the scene's masses, charges and Lennard-Jones terms come from the resolved `scene.forceField`.
 - Water slab states are version 3 and store the resolved `forceField`; a start must equal the scene's, and the error names the first difference. Version 2 starts still load on the charge check.

@@ -123,8 +123,11 @@ export class Simulation {
     degreesOfFreedom(): number;
     /** In K, from KE = dof kBT / 2. */
     temperature(): number;
+    /** In amu Å²/fs², the integrator's internal units; use energy() for kcal/mol. */
     kineticEnergy(): number;
-    initVelocities(temperature: number): this;
+    /** Kinetic, potential (every enabled force with potentialEnergy) and total energy in kcal/mol. */
+    energy(): { kinetic: number; potential: number; total: number };
+    initVelocities(temperature: number, rng?: Rng): this;
     readonly particleCount: number;
 }
 
@@ -445,6 +448,34 @@ export interface WaterSlabScene {
 }
 
 export function createWaterSlab(options: WaterSlabOptions): WaterSlabScene;
+
+export interface SystemSpecies { mass: number; q?: number; epsilon: number; sigma: number }
+export interface SystemAtom { species: string; x: number; y: number; vx?: number; vy?: number }
+export type SystemFix =
+    | { style: 'langevin' | 'nvt' | 'temp/berendsen'; temperature: number; damp: number }
+    | { style: 'andersen'; temperature: number; nu: number };
+export interface SystemInput {
+    units?: 'real';
+    box: { width: number; height: number };
+    /** x then y: 'p p' periodic, 'f p' walls in x, 'f f' walls on all sides; walls reflect. Default 'p p'. */
+    boundary?: 'p p' | 'f p' | 'f f' | PeriodicBoundary | SlabBoundary | ReflectiveBoundary | AbsorbingBoundary;
+    /** fs; default 1. */
+    timestep?: number;
+    /** Species entries plus `pairs`, cross terms keyed 'A-B' in either order, or 'mix'. */
+    forceField: { [species: string]: SystemSpecies } & { pairs?: { [pair: string]: { epsilon: number; sigma: number } | 'mix' } };
+    /** Counts per species on a jittered grid, or explicit atoms. */
+    atoms: { [species: string]: number } | SystemAtom[];
+    /** Required; null for no pair force (not allowed with charged species). Cutoffs in Å. */
+    pair: { style: 'lj/cut'; cutoff: number }
+        | { style: 'lj/cut/coul/dsf'; cutoff: number; coulCutoff?: number; alpha?: number }
+        | null;
+    neighbor?: { skin?: number };
+    velocity?: { temperature: number; seed?: number };
+    fixes?: SystemFix[];
+    seed?: number;
+}
+/** Builds a Simulation from a LAMMPS-style input in real units. Unknown keys throw. */
+export function createSystem(input: SystemInput): Simulation;
 
 export const AU_ION_3D: { Na: { epsilon: number; sigma: number }; Cl: { epsilon: number; sigma: number } };
 export const AU_ION_2D: { Na: { epsilon: number; sigma: number }; Cl: { epsilon: number; sigma: number } };

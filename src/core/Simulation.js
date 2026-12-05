@@ -3,6 +3,7 @@ import { PeriodicBoundary }  from '../boundaries/PeriodicBoundary.js';
 import { FORCE_CONV, KB }    from '../utils/units.js';
 import { createRng }         from '../utils/random.js';
 import { rejectUnknown }     from '../utils/validate.js';
+import { jitteredGrid }      from '../utils/placement.js';
 
 const SIM_OPTIONS = ['count', 'width', 'height', 'boundary', 'maxSpeed', 'dt', 'rng'];
 const MIXTURE_OPTIONS = ['width', 'height', 'boundary', 'dt', 'maxSpeed', 'rng'];
@@ -49,25 +50,7 @@ export class Simulation {
         const random = sim.rng.random;
         const total = groups.reduce((s, g) => s + g.count, 0);
 
-        // Jittered grid - prevents LJ blowup from overlapping random starts
-        const cols  = Math.ceil(Math.sqrt(total * width / height));
-        const rows  = Math.ceil(total / cols);
-        const cellW = width  / cols;
-        const cellH = height / rows;
-        const positions = [];
-        for (let r = 0; r < rows; r++) {
-            for (let c = 0; c < cols; c++) {
-                if (positions.length >= total) break;
-                positions.push([
-                    (c + 0.5 + (random() - 0.5) * 0.6) * cellW,
-                    (r + 0.5 + (random() - 0.5) * 0.6) * cellH,
-                ]);
-            }
-        }
-        for (let i = positions.length - 1; i > 0; i--) {
-            const j = Math.floor(random() * (i + 1));
-            [positions[i], positions[j]] = [positions[j], positions[i]];
-        }
+        const positions = jitteredGrid(total, width, height, random);
 
         let idx = 0;
         for (const { species, count, radius, radiusMin, radiusMax, radiusSampler, mass = 1.0 } of groups) {
@@ -174,6 +157,7 @@ export class Simulation {
 
     get particleCount() { return this.store.count; }
 
+    // In amu Å²/fs², the integrator's internal units; energy() gives kcal/mol.
     kineticEnergy() {
         const { vx, vy, mass, fixed, count } = this.store;
         let ke = 0;
@@ -182,6 +166,20 @@ export class Simulation {
             ke += 0.5 * mass[i] * (vx[i] * vx[i] + vy[i] * vy[i]);
         }
         return ke;
+    }
+
+    // Kinetic, potential and total energy in kcal/mol. The potential sums every enabled force that has a
+    // potentialEnergy(store, sim); thermostat reservoirs are not included.
+    energy() {
+        const kinetic = this.kineticEnergy() / FORCE_CONV;
+        let potential = 0;
+        for (const force of this.forces) {
+            if (force.enabled === false || typeof force.potentialEnergy !== 'function') continue;
+            const u = force.potentialEnergy(this.store, this);
+            if (typeof u === 'number') potential += u;
+            else for (const v of Object.values(u)) if (typeof v === 'number') potential += v;
+        }
+        return { kinetic, potential, total: kinetic + potential };
     }
 
     // Two per free particle, less the two of the total momentum, which is conserved only in a fully periodic
@@ -204,14 +202,14 @@ export class Simulation {
     // Assign velocities from the Maxwell-Boltzmann distribution at `temperature` K.
     // Each component drawn from N(0, √(kBT/m)).  COM velocity is zeroed afterward
     // so the system starts with no bulk drift.
-    initVelocities(temperature) {
+    initVelocities(temperature, rng = this.rng) {
         const { vx, vy, mass, fixed, count } = this.store;
         const kBT = KB * temperature * FORCE_CONV; // amu·(Å/fs)²
         for (let i = 0; i < count; i++) {
             if (fixed[i]) { vx[i] = 0; vy[i] = 0; continue; }
             const sig = Math.sqrt(kBT / mass[i]);
-            vx[i] = sig * this.rng.gaussian();
-            vy[i] = sig * this.rng.gaussian();
+            vx[i] = sig * rng.gaussian();
+            vy[i] = sig * rng.gaussian();
         }
         // subtract COM velocity
         let px = 0, py = 0, M = 0;

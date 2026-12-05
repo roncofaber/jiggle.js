@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     Simulation, ParticleStore, CellGrid, LJForce, ThermalForce, BerendsenForce,
-    NoseHooverForce, PeriodicBoundary, SlabBoundary, MouseForce, MorseForce, KB, FORCE_CONV,
+    NoseHooverForce, createSystem, PeriodicBoundary, SlabBoundary, MouseForce, MorseForce, KB, FORCE_CONV,
 } from '../src/index.js';
 
 const originalRandom = Math.random;
@@ -446,4 +446,38 @@ test('Simulation starts empty and rejects unknown options and species fields', (
     assert.throws(() => new LJForce({ cutof: 5 }), /cutof/);
     assert.throws(() => new MorseForce({ species: { A: { De: 1, re: 3, a: 1, b: 2 } } }), /b/);
     assert.doesNotThrow(() => new LJForce({ species: { A: { epsilon: 1, sigma: 3, mass: 2, q: 1, radius: 1 } } }));
+});
+
+const ARGON = { Ar: { mass: 39.95, epsilon: 0.238, sigma: 3.4 } };
+const argon = extra => createSystem({
+    box: { width: 60, height: 60 }, forceField: ARGON, atoms: { Ar: 100 },
+    pair: { style: 'lj/cut', cutoff: 8.5 }, velocity: { temperature: 120, seed: 1 }, timestep: 2, ...extra,
+});
+
+test('createSystem: argon starts at the target temperature and conserves energy in NVE', () => {
+    const sim = argon();
+    assert.equal(sim.particleCount, 100);
+    assert.equal(sim.store.mass[0], 39.95);
+    assert.ok(Math.abs(sim.temperature() / 120 - 1) < 1e-9);
+    const e0 = sim.energy().total;
+    for (let i = 0; i < 500; i++) sim.step();
+    assert.ok(Math.abs(sim.energy().total / e0 - 1) < 1e-3);
+});
+
+test('createSystem: an explicit cross term in forceField.pairs changes the potential energy', () => {
+    const build = pairs => createSystem({
+        box: { width: 40, height: 40 }, seed: 4,
+        forceField: { A: { mass: 20, epsilon: 0.2, sigma: 3 }, B: { mass: 30, epsilon: 0.3, sigma: 3.4 }, ...(pairs && { pairs }) },
+        atoms: { A: 20, B: 20 }, pair: { style: 'lj/cut', cutoff: 8 },
+    }).energy().potential;
+    assert.notEqual(build({ 'A-B': { epsilon: 0.6, sigma: 3.2 } }), build());
+});
+
+test('createSystem: rejects charges without Coulomb, unknown styles and unknown keys', () => {
+    const ff = { Na: { mass: 23, q: 1, epsilon: 0.1, sigma: 2.4 } };
+    const base = { box: { width: 30, height: 30 }, forceField: ff, atoms: { Na: 4 } };
+    assert.throws(() => createSystem({ ...base, pair: { style: 'lj/cut', cutoff: 8 } }), /charge/);
+    assert.throws(() => createSystem({ ...base, pair: { style: 'morse', cutoff: 8 } }), /lj\/cut\/coul\/dsf/);
+    assert.throws(() => createSystem({ ...base, pair: { style: 'lj/cut/coul/dsf', cutoff: 8 }, fixes: [{ style: 'shake' }] }), /langevin/);
+    assert.throws(() => createSystem({ ...base, pair: null, forceField: ARGON, atoms: { Ar: 1 }, temp: 1 }), /temp/);
 });

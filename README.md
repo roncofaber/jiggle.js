@@ -74,7 +74,8 @@ const grid = Simulation.fromGrid(6, 4, { spacing: 30, particleRadius: 2 });
 | `sim.temperature()` | Instantaneous temperature in K, `2 KE / (dof kB)` |
 | `sim.degreesOfFreedom()` | Two per free particle, less two when the box is periodic in x and y and nothing is fixed (the conserved total momentum) |
 | `sim.initVelocities(temperature)` | Chainable Maxwell-Boltzmann velocity initialization in K |
-| `sim.kineticEnergy()` | Total kinetic energy |
+| `sim.kineticEnergy()` | Total kinetic energy in amu Å²/fs² |
+| `sim.energy()` | `{ kinetic, potential, total }` in kcal/mol |
 | `sim.particleCount` | Live particle count |
 | `sim.store` | Structure-of-arrays backing store |
 | `sim.zeroCOMVelocity` | Subtract COM drift each step (off by default; meaningless with periodic boundaries) |
@@ -108,6 +109,53 @@ in Å/fs.
 | `charge` | Charge in e |
 | `fixed` | `1` for a fixed particle, otherwise `0` |
 | `species` | String label (default `'default'`) |
+
+## Building a system
+
+`createSystem` reads like a LAMMPS input in `real` units (Å, fs, amu, kcal/mol, e) and returns a `Simulation`. Unknown keys throw and name the accepted ones.
+
+```js
+import { createSystem } from 'jiggle.js';
+
+const sim = createSystem({
+    units: 'real',
+    box: { width: 60, height: 60 },
+    boundary: 'p p',                       // x then y: 'p p', 'f p' or 'f f'; non-periodic sides reflect
+    timestep: 2,                           // fs
+    forceField: { Ar: { mass: 39.95, q: 0, epsilon: 0.238, sigma: 3.4 } },
+    atoms: { Ar: 100 },                    // counts on a jittered grid; or [{ species, x, y, vx?, vy? }]
+    pair: { style: 'lj/cut', cutoff: 8.5 },
+    neighbor: { skin: 1 },
+    velocity: { temperature: 120, seed: 1 },
+    fixes: [{ style: 'langevin', temperature: 120, damp: 100 }],   // damp in fs; omit for NVE
+    seed: 1,
+});
+for (let i = 0; i < 1000; i++) sim.step();
+const { kinetic, potential, total } = sim.energy();   // kcal/mol
+```
+
+A binary mixture with an explicit Ar-Kr cross term in place of Lorentz-Berthelot, run with the Nose-Hoover chain:
+
+```js
+const mix = createSystem({
+    box: { width: 80, height: 80 },
+    timestep: 2,
+    forceField: {
+        Ar: { mass: 39.95, epsilon: 0.238, sigma: 3.40 },
+        Kr: { mass: 83.80, epsilon: 0.325, sigma: 3.65 },
+        pairs: { 'Ar-Kr': { epsilon: 0.28, sigma: 3.5 } },
+    },
+    atoms: { Ar: 120, Kr: 120 },
+    pair: { style: 'lj/cut', cutoff: 10 },
+    velocity: { temperature: 100, seed: 2 },
+    fixes: [{ style: 'nvt', temperature: 100, damp: 200 }],
+});
+```
+
+- `pair`: `lj/cut` (`cutoff`) or `lj/cut/coul/dsf` (`cutoff`, `coulCutoff`, `alpha`: damped shifted force Coulomb for charged species, which `lj/cut` rejects); `null` for no pair force.
+- `fixes`: `langevin` (`temperature`, `damp`), `nvt` (Nose-Hoover chain, `damp` is tau), `temp/berendsen`, `andersen` (`temperature`, `nu` in 1/fs).
+- `velocity` draws Maxwell-Boltzmann velocities, zeroes the total momentum and rescales so `sim.temperature()` equals the target.
+- `sim.energy()` returns `{ kinetic, potential, total }` in kcal/mol, the potential summed over the enabled forces that have one; `sim.kineticEnergy()` stays in the internal amu Å²/fs².
 
 ## SimulationClock
 
