@@ -1,3 +1,4 @@
+import { COULOMB_K } from '../utils/units.js';
 export function erfc(x) {
     if (x < 0) return 2 - erfc(-x);
     if (x < 2.5) {
@@ -15,7 +16,6 @@ export function erfc(x) {
     return Math.exp(-x * x) / Math.sqrt(Math.PI) / (x + f);
 }
 
-export const COULOMB_K = 332.0637;
 
 // Damped shifted force 1/r Coulomb (Fennell and Gezelter, J. Chem. Phys. 124, 234104, 2006):
 // U(r) = C [erfc(a r)/r - erfc(a rc)/rc + F(rc) (r - rc)], zero energy and force at rc.

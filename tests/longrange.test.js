@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EwaldKernel } from '../src/pair/EwaldKernel.js';
-import { erfc, COULOMB_K } from '../src/pair/DSFKernel.js';
+import { erfc } from '../src/pair/DSFKernel.js';
+import { COULOMB_K } from '../src/utils/units.js';
 import { EwaldForce } from '../src/kspace/EwaldForce.js';
 import { CoulombPairForce } from '../src/pair/CoulombPairForce.js';
 import { PPPMForce } from '../src/kspace/PPPMForce.js';

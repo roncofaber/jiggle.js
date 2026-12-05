@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
     Simulation, ParticleStore, CellGrid, LJForce, ThermalForce, BerendsenForce,
     NoseHooverForce, createSystem, PeriodicBoundary, SlabBoundary, MouseForce, MorseForce, KB, FORCE_CONV,
+    createUnits, UNIT_STYLES, COULOMB_K, KCAL_PER_VOLT,
 } from '../src/index.js';
 
 const originalRandom = Math.random;
@@ -490,4 +491,18 @@ test('createSystem inputs: a top-level seed fixes the velocities, and cutoffs an
     assert.deepEqual([...createSystem(input()).store.vx.subarray(0, 40)], [...createSystem(input()).store.vx.subarray(0, 40)]);
     assert.throws(() => createSystem(input({ pair: { style: 'lj/cut', cutoff: 20 } })), /half/);
     assert.throws(() => createSystem(input({ forceField: { ...input().forceField, pairs: { 'Ar-Kr': { epsilon: 0.3, sigma: 3.5, sgima: 9 } } } })), /sgima/);
+});
+
+test('createUnits: metal and lj convert to the internal real units and back', () => {
+    assert.equal(createUnits('metal').toInternal('time', 1), 1000);
+    assert.equal(createUnits('metal').toInternal('energy', 1), KCAL_PER_VOLT);
+    assert.equal(createUnits('lj').toInternal('temperature', 1), 1 / KB);
+    assert.equal(createUnits('lj').toInternal('charge', 1), 1 / Math.sqrt(COULOMB_K));
+    for (const style of Object.keys(UNIT_STYLES)) {
+        const u = createUnits(style);
+        for (const dim of ['length', 'time', 'mass', 'energy', 'charge', 'temperature', 'velocity', 'force', 'inverseLength', 'frequency'])
+            assert.ok(Math.abs(u.toUser(dim, u.toInternal(dim, 3.7)) / 3.7 - 1) < 1e-14, `${style} ${dim}`);
+    }
+    assert.throws(() => createUnits('cgs'), /real, metal, lj/);
+    assert.throws(() => createUnits('real').toInternal('pressure', 1), /length/);
 });

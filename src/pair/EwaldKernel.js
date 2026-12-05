@@ -1,4 +1,5 @@
-import { erfc, COULOMB_K } from './DSFKernel.js';
+import { erfc } from './DSFKernel.js';
+import { COULOMB_K } from '../utils/units.js';
 
 const SQRT_PI = Math.sqrt(Math.PI);
 

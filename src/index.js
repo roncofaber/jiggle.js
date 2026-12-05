@@ -45,7 +45,7 @@ export { createWaterSlab }    from './scenes/waterSlab.js';
 export { relaxGoldSlab }      from './scenes/gold.js';
 export { createSystem } from './scenes/system.js';
 export { ELECTRODE_FF, TIP3P, AU_ION_2D, AU_ION_3D, WATER_SLAB_FF } from './forcefields.js';
-export { KB, FORCE_CONV, KCAL_PER_VOLT }    from './utils/units.js';
+export { KB, FORCE_CONV, KCAL_PER_VOLT, COULOMB_K, UNIT_STYLES, createUnits } from './utils/units.js';
 export { mount }              from './mount/mount.js';
 export { layout as waterSlabLayout } from './mount/scenes/waterSlab.js';
 import './mount/host.js';
