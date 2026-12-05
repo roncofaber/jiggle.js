@@ -1,6 +1,6 @@
 {
   "name": "jiggle.js",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Composable 2D particle physics for canvas",
   "type": "module",
   "main": "dist/jiggle.umd.js",

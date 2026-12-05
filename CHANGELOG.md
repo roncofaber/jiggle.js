@@ -1,9 +1,25 @@
 # Changelog
 
-## [Unreleased]
+## [0.10.0]
+
+### Removed
+- `createWaterSlab` options `ionScale`, `waterScale`, `ionMassScale` and `auIon`; they throw and name `forceField`.
+
+### Changed
+- The water slab's ions default to ±0.48 e (were ±0.6), 0.8 of the water's charge scale, which stops NaCl clustering at 2.5 mol/kg.
+- Stored states are format version 2 and record the charges they were made with; version 1 starts are refused.
+
+### Added
+- `createWaterSlab` option `forceField`: explicit charges, masses, Lennard-Jones terms and cross terms per species, defaulting to the exported `WATER_SLAB_FF`; `scene.forceField` holds the resolved model.
+- `relaxGoldSlab` option `gold` for the gold Lennard-Jones terms.
 
 ### Fixed
 - Under `'ewald'` and `'pppm'` the cursor's real-space pairs take the minimum image in x, so it reaches sites across the x boundary.
+
+### Upgrade notes
+- Replace `ionScale`, `waterScale` and `ionMassScale` with charges and masses in `forceField` (`{ Na: { ...WATER_SLAB_FF.Na, q: 0.6 }, Cl: { ...WATER_SLAB_FF.Cl, q: -0.6 } }` restores the old ions).
+- Replace `auIon: { Na, Cl }` with `forceField: { pairs: { 'Au-Na': Na, 'Au-Cl': Cl } }`, and `auIon: null` with `pairs: {}`.
+- Regenerate stored starts with `exportState()`.
 
 ## [0.9.0]
 
