@@ -12,7 +12,7 @@ function fakeContext() {
             if (key in target) return target[key];
             if (key === 'calls') return calls;
             if (key === 'createRadialGradient' || key === 'createLinearGradient') return () => ({ addColorStop() {} });
-            return (...args) => calls.push({ name: key, args, alpha: target.globalAlpha, fill: target.fillStyle });
+            return (...args) => calls.push({ name: key, args, alpha: target.globalAlpha, fill: target.fillStyle, lineWidth: target.lineWidth });
         },
         set(target, key, value) { target[key] = value; return true; },
     });
@@ -90,4 +90,16 @@ test('each species is drawn from the scene index lists', () => {
     sc.indices = { ...sc.indices, Na: Int32Array.from([...sc.indices.Na, moved]), Cl: sc.indices.Cl.slice(1) };
     const after = blitsPerSprite();
     assert.ok(after.Na > before.Na && after.Cl < before.Cl, `Na ${before.Na} -> ${after.Na}, Cl ${before.Cl} -> ${after.Cl}`);
+});
+
+test('with a reference scale, stroke widths follow the zoom down to a 1 px floor', () => {
+    const strokes = (scale, sizes) => {
+        const contexts = [];
+        const make = size => ({ width: size, height: size, getContext: () => { const g = fakeContext(); contexts.push(g); return g; } });
+        createWaterSlabRenderer(fakeContext(), scene(), { scale, makeCanvas: make, sizes });
+        return new Set(contexts.flatMap(g => g.calls.filter(c => c.name === 'stroke').map(c => c.lineWidth)));
+    };
+    assert.deepEqual(strokes(8, { line: 1.5, lineGlyph: 2, referenceScale: 4 }), new Set([3, 4]));
+    assert.deepEqual(strokes(2, { line: 1.5, lineGlyph: 2, referenceScale: 4 }), new Set([1]));
+    assert.deepEqual(strokes(2, { line: 1.5, lineGlyph: 2 }), new Set([1.5, 2]));
 });

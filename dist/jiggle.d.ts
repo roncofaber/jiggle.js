@@ -1039,6 +1039,8 @@ export interface WaterSlabSizes {
     wobble: number;
     /** Spacing of 45 degree hatching over the gold, in CSS px; 0 draws none. */
     hatch: number;
+    /** px/Å at which line, lineGlyph, shadow, wobble and hatch hold; they then follow the drawing scale (lines at least 1 px, hatch spacing at least 2 px). 0 keeps them fixed. */
+    referenceScale: number;
 }
 
 export const WATER_SLAB_THEME: WaterSlabTheme;
