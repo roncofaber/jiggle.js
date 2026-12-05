@@ -16,7 +16,6 @@ import { TIP3P, WATER_SLAB_FF } from '../forcefields.js';
 import { ljMix, normalizePairs } from '../utils/mixingRules.js';
 import { KB, FORCE_CONV }     from '../utils/units.js';
 import { createRng }          from '../utils/random.js';
-import { rejectUnknown }      from '../utils/validate.js';
 import { yAveragedKernel, potentialProfile as convolve } from '../analysis/potential.js';
 
 const WATER_SLAB_OPTIONS = [
@@ -259,7 +258,7 @@ export function createWaterSlab({
     for (const k of ['ionScale', 'waterScale', 'ionMassScale', 'auIon']) {
         if (k in rest) throw new RangeError(`${k} was removed: set charges, masses and cross terms in forceField`);
     }
-    rejectUnknown('createWaterSlab', rest, WATER_SLAB_OPTIONS);
+    for (const k of Object.keys(rest)) throw new RangeError(`createWaterSlab: unknown option '${k}'; accepted: ${WATER_SLAB_OPTIONS.join(', ')}`);
     const ff = resolveForceField(givenForceField);
     const LJ_TYPES = [ff.Au, ff.Na, ff.Cl, { epsilon: ff.water.epsilon, sigma: ff.water.sigma }];
     const charges = { Na: ff.Na.q, Cl: ff.Cl.q, O: ff.water.qO };
