@@ -3762,7 +3762,7 @@
 
     const WATER_SLAB_SIZES = {
         line: 1.5, lineGlyph: 2, oScale: 0.6, clScale: 0.8, hRadius: 0.5, waterAlpha: 0.6, cursorScale: 0.6, haloScale: 2.8,
-        profileAlpha: 0.3, pad: 8, dash: 4, guideLine: 1, profWater: 1.5, profIon: 2.5,
+        profileAlpha: 0.3, pad: 8, dash: 4, guideLine: 1, profWater: 1.5, profIon: 2.5, shadow: 0, wobble: 0, hatch: 0,
     };
 
     const HALO_FRACTION = 0.35;
@@ -3772,6 +3772,21 @@
     const HALO_RES = 0.5; // halo sprites are rasterized at this fraction of the canvas resolution: a radial fade loses nothing
     const PROFILE_YMAX = 4; // relative to the bulk
     const PROFILE_INSET = 1.5; // Å from each electrode surface
+    const WOBBLE_POINTS = 24;
+    const WOBBLE_VARIANTS = 4;
+
+    // A smooth closed jitter: three low harmonics with seeded phases, scaled so the largest excursion is `amp`.
+    function wobbleRadii(amp, seed) {
+        let s = seed * 2654435761 >>> 0;
+        const rand = () => { s = (Math.imul(1664525, s) + 1013904223) >>> 0; return s / 0x100000000; };
+        const waves = [2, 3, 5].map(k => [k, rand() * 2 * Math.PI, 0.5 + rand()]);
+        const raw = Array.from({ length: WOBBLE_POINTS }, (_, j) => {
+            const t = 2 * Math.PI * j / WOBBLE_POINTS;
+            return waves.reduce((a, [k, phase, w]) => a + w * Math.sin(k * t + phase), 0);
+        });
+        const peak = Math.max(...raw.map(Math.abs)) || 1;
+        return raw.map(v => amp * v / peak);
+    }
 
     const defaultMakeCanvas = size => {
         if (typeof OffscreenCanvas === 'function') return new OffscreenCanvas(size, size);
@@ -3783,24 +3798,49 @@
     // Draws a createWaterSlab scene: sprites per species, gold charge halos, periodic copies across y, the cursor probe,
     // and, on an optional second context, the concentration profiles relative to the middle of the cell.
     function createWaterSlabRenderer(ctx, scene, { theme = {}, sizes = {}, dpr = 1, scale, profiles = null, makeCanvas = defaultMakeCanvas } = {}) {
-        const COL = { ...WATER_SLAB_THEME, ...theme };
-        const N = { ...WATER_SLAB_SIZES, ...sizes };
+        let COL, N;
+        const setLook = look => { COL = { ...WATER_SLAB_THEME, ...look.theme }; N = { ...WATER_SLAB_SIZES, ...look.sizes }; };
+        setLook({ theme, sizes });
         const H = scene.sim.height, W = scene.sim.width;
         let sprites = null, haloMax = 0;
 
         const ions = sp => Int32Array.from({ length: scene.nIon }, (_, k) => scene.nAu + k).filter(i => scene.store.species[i] === sp);
         const slots = { Au: Int32Array.from({ length: scene.nAu }, (_, k) => k), Na: ions('Na'), Cl: ions('Cl'), O: scene.water.o, H: scene.water.h };
 
-        function makeSprite(fill, rPx, { glyph = null, alpha = 1 } = {}) {
-            const size = Math.ceil((2 * rPx + 4) * dpr);
+        function makeSprite(fill, rPx, { glyph = null, alpha = 1, hatch = false, seed = 0 } = {}) {
+            const sh = N.shadow, size = Math.ceil((2 * (rPx + N.wobble + sh) + 4) * dpr);
             const c = makeCanvas(size);
             const g = c.getContext('2d');
             g.scale(dpr, dpr);
             const mid = size / dpr / 2;
-            g.beginPath(); g.arc(mid, mid, rPx, 0, Math.PI * 2);
+            const radii = N.wobble > 0 ? wobbleRadii(N.wobble, seed) : null;
+            const outline = (dx = 0) => {
+                g.beginPath();
+                if (!radii) { g.arc(mid + dx, mid + dx, rPx, 0, Math.PI * 2); return; }
+                radii.forEach((d, j) => {
+                    const t = 2 * Math.PI * j / WOBBLE_POINTS, x = mid + dx + (rPx + d) * Math.cos(t), y = mid + dx + (rPx + d) * Math.sin(t);
+                    j ? g.lineTo(x, y) : g.moveTo(x, y);
+                });
+                g.closePath();
+            };
+            // The shadow is cut out under the disc so a translucent fill does not show it through.
+            if (sh > 0) {
+                outline(sh); g.fillStyle = COL.line; g.fill();
+                g.globalCompositeOperation = 'destination-out';
+                outline(); g.fill();
+                g.globalCompositeOperation = 'source-over';
+            }
+            outline();
             g.globalAlpha = alpha; g.fillStyle = fill; g.fill();
             g.globalAlpha = 1;
-            g.lineWidth = N.line; g.strokeStyle = COL.line; g.stroke();
+            if (hatch && N.hatch > 0) {
+                g.save(); g.clip();
+                g.lineWidth = 1; g.strokeStyle = COL.line; g.beginPath();
+                for (let k = -2 * rPx; k <= 2 * rPx; k += N.hatch * Math.SQRT2) { g.moveTo(mid + k - rPx, mid + rPx); g.lineTo(mid + k + rPx, mid - rPx); }
+                g.stroke(); g.restore();
+                outline();
+            }
+            g.lineWidth = N.line; g.strokeStyle = COL.line; g.lineJoin = 'round'; g.stroke();
             if (glyph) {
                 const a = rPx * 0.45;
                 g.lineWidth = N.lineGlyph; g.lineCap = 'round';
@@ -3809,6 +3849,12 @@
                 g.stroke();
             }
             return { c, half: size / dpr / 2 };
+        }
+
+        // Wobbly outlines come in a few variants, picked by particle index so neighbours do not wobble alike.
+        function variants(seed, fill, rPx, opts) {
+            const n = N.wobble > 0 ? WOBBLE_VARIANTS : 1;
+            return Array.from({ length: n }, (_, k) => makeSprite(fill, rPx, { ...opts, seed: seed * WOBBLE_VARIANTS + k }));
         }
 
         function makeHalo(fill, rPx) {
@@ -3831,11 +3877,11 @@
             const ff = scene.forceField ?? WATER_SLAB_FF, r = sp => ff[sp].sigma / 2 * scale;
             const probeR = scene.cursor.sigma / 2 * scale * N.cursorScale;
             sprites = {
-                Na: makeSprite(COL.Na, r('Na'), { glyph: '+' }),
-                Cl: makeSprite(COL.Cl, r('Cl') * N.clScale, { glyph: '-' }),
-                O: makeSprite(COL.water, ff.water.sigma / 2 * scale * N.oScale, { alpha: N.waterAlpha }),
-                H: makeSprite(COL.h, N.hRadius * scale),
-                Au: makeSprite(COL.Au, r('Au') - 0.5),
+                Na: variants(1, COL.Na, r('Na'), { glyph: '+' }),
+                Cl: variants(2, COL.Cl, r('Cl') * N.clScale, { glyph: '-' }),
+                O: variants(3, COL.water, ff.water.sigma / 2 * scale * N.oScale, { alpha: N.waterAlpha }),
+                H: variants(4, COL.h, N.hRadius * scale),
+                Au: variants(5, COL.Au, r('Au') - 0.5, { hatch: true }),
                 probe: { '+': makeSprite(COL.probe, probeR, { glyph: '+' }), '-': makeSprite(COL.probe, probeR, { glyph: '-' }), 0: makeSprite(COL.probe, probeR) },
                 haloP: makeHalo(COL.chargePos, r('Au') * N.haloScale),
                 haloM: makeHalo(COL.chargeNeg, r('Au') * N.haloScale),
@@ -3846,9 +3892,9 @@
         const blitHalo = (s, xA, yA) => ctx.drawImage(s.c, (xA * scale - s.half) * dpr, (yA * scale - s.half) * dpr, s.px, s.px);
 
         function drawSpecies(sp) {
-            const s = scene.store, spr = sprites[sp], idx = slots[sp], rr = spr.half / scale;
+            const s = scene.store, set = sprites[sp], n = set.length, idx = slots[sp], rr = set[0].half / scale;
             for (let k = 0; k < idx.length; k++) {
-                const i = idx[k];
+                const i = idx[k], spr = set[i % n];
                 blit(spr, s.x[i], s.y[i]);
                 if (s.y[i] < rr) blit(spr, s.x[i], s.y[i] + H);
                 if (s.y[i] > H - rr) blit(spr, s.x[i], s.y[i] - H);
@@ -3908,8 +3954,8 @@
             profiles.setLineDash([]);
             const series = [
                 [scene.profiles.water, 'W', COL.waterLine, N.profWater],
-                [scene.profiles.ions, 'Na', COL.Na, N.profIon],
-                [scene.profiles.ions, 'Cl', COL.Cl, N.profIon],
+                [scene.profiles.ions, 'Na', COL.NaLine ?? COL.Na, N.profIon],
+                [scene.profiles.ions, 'Cl', COL.ClLine ?? COL.Cl, N.profIon],
             ];
             for (const [prof, group, col, lw] of series) {
                 const raw = prof.mean(group), bin = prof.bin, bulk = bulkMean(raw, bin);
@@ -3932,6 +3978,10 @@
             drawProfiles,
             resize(next) {
                 ({ dpr = dpr, scale = scale } = next);
+                makeSprites();
+            },
+            setTheme(look = {}) {
+                setLook(look);
                 makeSprites();
             },
         };
@@ -5535,7 +5585,7 @@
         // The latest call per method and setting; while a build is pending, calls are only recorded here and the new scene gets them.
         let memory = { calls: {}, set: {} }, pending = false;
         const lateCalls = new Set();
-        let speed = 600, budgetMs = 20, probePx = null, dirty = true, profilesReady = true, lateView = null;
+        let speed = 600, budgetMs = 20, probePx = null, dirty = true, profilesReady = true, lateView = null, look = {};
         let everyFs = 0, nextObs = Infinity;
         let lastFrame = 0, lastProfiles = -Infinity, sinceDraw = 0;
         const stats = { t0: 0, frames: 0, fs0: 0, physMs: 0, drawMs: 0 };
@@ -5670,6 +5720,7 @@
             pending = true;
             lateCalls.clear();
             lateView = null;
+            look = msg.renderer ?? {};
             const given = Object.fromEntries(Object.entries({ speed: msg.speed, budgetMs: msg.budgetMs }).filter(([, v]) => v !== undefined));
             memory = { calls: { ...msg.replay?.calls }, set: { ...given, ...msg.replay?.set } };
             try {
@@ -5683,7 +5734,7 @@
                 budgetMs = memory.set.budgetMs ?? budgetMs;
                 setSpeed(memory.set.speed ?? speed);
                 size(msg.view, scene.layout);
-                renderer = scene.renderer(ctx, extraCtx, msg.renderer ?? {});
+                renderer = scene.renderer(ctx, extraCtx, look);
                 post({ type: 'layout', ...scene.layout });
                 if (scene.fresh) {
                     if (reduced) {
@@ -5744,6 +5795,11 @@
             case 'view':
                 if (pending || !scene) lateView = msg.view;
                 else applyView(msg.view);
+                break;
+            case 'theme':
+                look = { ...look, theme: msg.theme, sizes: msg.sizes };
+                renderer?.setTheme?.(look);
+                if (!pending && scene) { renderer.draw({ elapsedMs: 0 }); renderer.drawProfiles({ ready: profilesReady }); }
                 break;
             case 'observe':
                 everyFs = msg.everyFs || 0;
@@ -6101,6 +6157,10 @@
             probe: live((x, y) => queueProbe(x == null ? { x: null } : { x, y })),
             pause: live(() => { paused = true; sendRun(); }),
             resume: live(() => { paused = false; sendRun(); }),
+            setTheme: live(({ theme, sizes } = {}) => {
+                rendererData = { ...rendererData, theme, sizes };
+                send({ type: 'theme', theme, sizes });
+            }),
             rebuild: live(({ options: o, renderer: r } = {}) => {
                 if (o) opts = { ...opts, ...o, ...(typeof o.start === 'string' ? { start: resolve(o.start) } : {}) };
                 if (r) rendererData = r;
