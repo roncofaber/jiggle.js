@@ -27,7 +27,7 @@ export function createEngine({
     // The latest call per method and setting; while a build is pending, calls are only recorded here and the new scene gets them.
     let memory = { calls: {}, set: {} }, pending = false;
     const lateCalls = new Set();
-    let speed = 600, budgetMs = 20, probePx = null, dirty = true, profilesReady = true, lateView = null;
+    let speed = 600, budgetMs = 20, probePx = null, dirty = true, profilesReady = true, lateView = null, look = {};
     let everyFs = 0, nextObs = Infinity;
     let lastFrame = 0, lastProfiles = -Infinity, sinceDraw = 0;
     const stats = { t0: 0, frames: 0, fs0: 0, physMs: 0, drawMs: 0 };
@@ -162,6 +162,7 @@ export function createEngine({
         pending = true;
         lateCalls.clear();
         lateView = null;
+        look = msg.renderer ?? {};
         const given = Object.fromEntries(Object.entries({ speed: msg.speed, budgetMs: msg.budgetMs }).filter(([, v]) => v !== undefined));
         memory = { calls: { ...msg.replay?.calls }, set: { ...given, ...msg.replay?.set } };
         try {
@@ -175,7 +176,7 @@ export function createEngine({
             budgetMs = memory.set.budgetMs ?? budgetMs;
             setSpeed(memory.set.speed ?? speed);
             size(msg.view, scene.layout);
-            renderer = scene.renderer(ctx, extraCtx, msg.renderer ?? {});
+            renderer = scene.renderer(ctx, extraCtx, look);
             post({ type: 'layout', ...scene.layout });
             if (scene.fresh) {
                 if (reduced) {
@@ -236,6 +237,11 @@ export function createEngine({
         case 'view':
             if (pending || !scene) lateView = msg.view;
             else applyView(msg.view);
+            break;
+        case 'theme':
+            look = { ...look, theme: msg.theme, sizes: msg.sizes };
+            renderer?.setTheme?.(look);
+            if (!pending && scene) { renderer.draw({ elapsedMs: 0 }); renderer.drawProfiles({ ready: profilesReady }); }
             break;
         case 'observe':
             everyFs = msg.everyFs || 0;

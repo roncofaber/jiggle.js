@@ -62,3 +62,16 @@ test('with no theme the background is the default theme colour', () => {
     const fill = ctx.calls.find(c => c.name === 'fillRect');
     assert.equal(fill.fill, WATER_SLAB_THEME.bg);
 });
+
+test('setTheme restyles the next draw, and a wobble gives each species several outline variants', () => {
+    const ctx = fakeContext();
+    const r = createWaterSlabRenderer(ctx, scene(), { scale: SCALE, makeCanvas });
+    const sprites = () => new Set(spriteBlits(ctx).map(c => c.args[0])).size;
+    r.draw();
+    const plain = sprites();
+    ctx.calls.length = 0;
+    r.setTheme({ theme: { bg: '#FFFFFF' }, sizes: { wobble: 0.6 } });
+    r.draw();
+    assert.equal(ctx.calls.find(c => c.name === 'fillRect').fill, '#FFFFFF');
+    assert.ok(sprites() >= 3 * plain, `${sprites()} sprites with wobble, ${plain} without`);
+});

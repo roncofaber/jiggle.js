@@ -190,3 +190,18 @@ test('a change of device pixel ratio resizes the canvas without rebuilding', asy
     assert.deepEqual([canvas.width, globalThis.__sceneCalls], [400, [['build', 200]]]);
     sim.destroy();
 });
+
+test('setTheme restyles the renderer being built, the running one, and the one after a resize', async () => {
+    globalThis.__sceneCalls = [];
+    globalThis.__looks = [];
+    const { page, canvas } = fakePage(200);
+    const sim = mount(canvas, { scene: FIXTURE, worker: false, renderer: { theme: { bg: 'a' } } });
+    sim.setTheme({ theme: { bg: 'b' } });
+    await once(sim, 'ready');
+    sim.setTheme({ theme: { bg: 'c' }, sizes: { shadow: 2 } });
+    page.width = 300;
+    page.resize();
+    await once(sim, 'ready');
+    assert.deepEqual(globalThis.__looks, [['new', 'b'], ['set', 'c'], ['new', 'c']]);
+    sim.destroy();
+});

@@ -926,11 +926,19 @@ export class CanvasRenderer {
 export interface WaterSlabTheme {
     bg: string; line: string; water: string; h: string; Na: string; Cl: string; Au: string;
     probe: string; chargePos: string; chargeNeg: string; guide: string; waterLine: string;
+    /** Profile line colours; unset, the atoms' fill colours. */
+    NaLine?: string; ClLine?: string;
 }
 
 export interface WaterSlabSizes {
     line: number; lineGlyph: number; oScale: number; clScale: number; hRadius: number; waterAlpha: number; cursorScale: number;
     haloScale: number; profileAlpha: number; pad: number; dash: number; guideLine: number; profWater: number; profIon: number;
+    /** Offset of a hard shadow in the outline colour, in CSS px; 0 draws none. */
+    shadow: number;
+    /** Amplitude of a hand-drawn jitter on the outlines, in CSS px; 0 draws circles. */
+    wobble: number;
+    /** Spacing of 45 degree hatching over the gold, in CSS px; 0 draws none. */
+    hatch: number;
 }
 
 export const WATER_SLAB_THEME: WaterSlabTheme;
@@ -955,6 +963,8 @@ export interface WaterSlabRenderer {
     draw(options?: { elapsedMs?: number }): void;
     drawProfiles(options?: { ready?: boolean }): void;
     resize(options: { dpr?: number; scale?: number }): void;
+    /** Replaces the theme and sizes (each over the defaults) and rebuilds the sprites; the next draw uses them. */
+    setTheme(look: { theme?: Partial<WaterSlabTheme>; sizes?: Partial<WaterSlabSizes> }): void;
 }
 
 export function createWaterSlabRenderer(ctx: Context2D, scene: WaterSlabScene, options: WaterSlabRendererOptions): WaterSlabRenderer;
@@ -1030,6 +1040,8 @@ export interface MountHandle {
     pause(): void;
     resume(): void;
     rebuild(options?: { options?: object; renderer?: object }): void;
+    /** Restyles the running scene without restarting it: `theme` and `sizes` replace the renderer's, and are kept for later rebuilds. */
+    setTheme(look: { theme?: object; sizes?: object }): void;
     destroy(): void;
 }
 
