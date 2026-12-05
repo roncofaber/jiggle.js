@@ -1,4 +1,4 @@
-import { ELECTRODE_FF, TIP3P } from '../forcefields.js';
+import { WATER_SLAB_FF } from '../forcefields.js';
 
 export const WATER_SLAB_THEME = {
     bg: '#1E2A44', line: '#111111', water: '#EE5D50', h: '#FFFFFF', Na: '#9B5DE0', Cl: '#3DBE5A', Au: '#F2C230',
@@ -73,12 +73,12 @@ export function createWaterSlabRenderer(ctx, scene, { theme = {}, sizes = {}, dp
     }
 
     function makeSprites() {
-        const r = sp => ELECTRODE_FF[sp].sigma / 2 * scale;
+        const ff = scene.forceField ?? WATER_SLAB_FF, r = sp => ff[sp].sigma / 2 * scale;
         const probeR = scene.cursor.sigma / 2 * scale * N.cursorScale;
         sprites = {
             Na: makeSprite(COL.Na, r('Na'), { glyph: '+' }),
             Cl: makeSprite(COL.Cl, r('Cl') * N.clScale, { glyph: '-' }),
-            O: makeSprite(COL.water, TIP3P.O.sigma / 2 * scale * N.oScale, { alpha: N.waterAlpha }),
+            O: makeSprite(COL.water, ff.water.sigma / 2 * scale * N.oScale, { alpha: N.waterAlpha }),
             H: makeSprite(COL.h, N.hRadius * scale),
             Au: makeSprite(COL.Au, r('Au') - 0.5),
             probe: { '+': makeSprite(COL.probe, probeR, { glyph: '+' }), '-': makeSprite(COL.probe, probeR, { glyph: '-' }), 0: makeSprite(COL.probe, probeR) },

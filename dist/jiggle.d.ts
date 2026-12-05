@@ -277,9 +277,8 @@ export interface WaterSlabOptions {
     maxSpeed?: number;
     waterDensity?: number;
     pairsPerWater?: number;
-    waterScale?: number;
-    ionScale?: number;
-    ionMassScale?: number;
+    /** Charges, masses and Lennard-Jones terms; entries given replace those of WATER_SLAB_FF whole. */
+    forceField?: Partial<WaterSlabForceField>;
     coulombCutoff?: number;
     /** DSF damping in 1/Å (default 0.2). */
     coulombAlpha?: number;
@@ -322,8 +321,6 @@ export interface WaterSlabOptions {
     cursorGrowSteps?: number;
     start?: WaterSlabState | null;
     healSteps?: number | null;
-    /** Explicit gold-ion Lennard-Jones terms (default AU_ION_2D); null uses Lorentz-Berthelot mixing. */
-    auIon?: { Na: { epsilon: number; sigma: number }; Cl: { epsilon: number; sigma: number } } | null;
     /** Seed of all the scene's randomness; omitted, a random one. */
     seed?: number;
 }
@@ -334,8 +331,8 @@ export interface WaterSlabState {
     height: number;
     latticeA: number;
     auLayers: number;
-    waterScale: number;
-    ionScale: number;
+    /** Charges in e of Na, Cl and water O the start was made with. */
+    charges: { Na: number; Cl: number; O: number };
     electrodeMode: ElectrodeMode;
     /** Flat triples: centre of mass x, y and angle of each water. */
     water: number[];
@@ -375,6 +372,8 @@ export interface WaterSlabScene {
     sim: Simulation;
     store: ParticleStore;
     coulomb: DSFKernel | EwaldKernel;
+    /** The resolved force field. */
+    forceField: WaterSlabForceField;
     pairs: PackedPairForce;
     cpm: ConstantPotential | null;
     thermostat: ThermalForce;
@@ -425,8 +424,23 @@ export function createWaterSlab(options: WaterSlabOptions): WaterSlabScene;
 export const AU_ION_3D: { Na: { epsilon: number; sigma: number }; Cl: { epsilon: number; sigma: number } };
 export const AU_ION_2D: { Na: { epsilon: number; sigma: number }; Cl: { epsilon: number; sigma: number } };
 
+export interface LJParams { epsilon: number; sigma: number }
+/** The water slab's model: explicit values in kcal/mol, Å, amu and e. */
+export interface WaterSlabForceField {
+    Au: LJParams & { mass: number };
+    /** Cl.q must be -Na.q. */
+    Na: LJParams & { mass: number; q: number };
+    Cl: LJParams & { mass: number; q: number };
+    /** Rigid TIP3P geometry and masses; qH = -qO / 2; Lennard-Jones on O. */
+    water: LJParams & { qO: number };
+    /** Explicit cross terms keyed 'A-B' over sites Au, Na, Cl, O; others mix by Lorentz-Berthelot. */
+    pairs: Record<string, LJParams>;
+}
+/** Default water slab model: Joung-Cheatham ions at +-0.48, water O -0.498, gold-ion terms AU_ION_2D. */
+export const WATER_SLAB_FF: WaterSlabForceField;
+
 /** Relaxed bare gold slab: row spacing (optimised when spacing is null), gaps between consecutive layers, energy per atom. */
-export function relaxGoldSlab(options?: { auLayers?: number; ljCutoff?: number; spacing?: number | null }): { spacing: number; gaps: number[]; energy: number };
+export function relaxGoldSlab(options?: { auLayers?: number; ljCutoff?: number; spacing?: number | null; gold?: LJParams }): { spacing: number; gaps: number[]; energy: number };
 
 export interface DSFKernelOptions {
     cutoff?: number;

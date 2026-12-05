@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createWaterSlab, relaxGoldSlab, TIP3P, KB } from '../src/index.js';
+import { createWaterSlab, relaxGoldSlab, TIP3P, KB, WATER_SLAB_FF } from '../src/index.js';
 import { erfc } from '../src/forces/DSFKernel.js';
 import { ljMix } from '../src/utils/mixingRules.js';
 import { ELECTRODE_FF } from '../src/forcefields.js';
@@ -147,13 +147,27 @@ test('constant potential with water: equipotential, neutral, inactive gold exact
     assertEquipotential(scene);
 });
 
+test('the force field sets the charges and masses of each species', () => {
+    const ff = { Na: { ...WATER_SLAB_FF.Na, q: 0.3, mass: 30 }, Cl: { ...WATER_SLAB_FF.Cl, q: -0.3 }, water: { ...WATER_SLAB_FF.water, qO: -0.7 } };
+    for (const [forceField, q] of [[undefined, { Na: 0.48, Cl: -0.48, O: -0.498 }], [ff, { Na: 0.3, Cl: -0.3, O: -0.7 }]]) {
+        const { store } = createWaterSlab({ ...BOX, forceField });
+        const first = sp => { for (let i = 0; i < store.count; i++) if (store.species[i] === sp) return i; };
+        for (const sp of ['Na', 'Cl', 'O']) assert.ok(Math.abs(store.charge[first(sp)] - q[sp]) < 1e-6, `${sp} ${store.charge[first(sp)]}`);
+        assert.ok(Math.abs(store.charge[first('H')] + q.O / 2) < 1e-6);
+        assert.ok(Math.abs(store.mass[first('Na')] - (forceField ? 30 : WATER_SLAB_FF.Na.mass)) < 1e-5);
+    }
+});
+
 test('options are validated', () => {
     for (const bad of [
         { cursorSigma: 0 }, { cursorSigma: 14 }, { cursorCutoff: 0 }, { cursorGrowSteps: -1 },
         { cursorEpsilon: -1 }, { cursorCharge: NaN },
         { chargeMode: 'bogus' }, { cpmSites: 'some' }, { electrodeMode: 'loose' },
         { coulombCutoff: 0 }, { coulombCutoff: -6 }, { ljCutoff: 0 }, { dt: 0 }, { dt: -3 }, { dt: NaN },
-        { cpmEvery: 0 }, { ionMassScale: 0 }, { height: 20 },
+        { cpmEvery: 0 }, { height: 20 },
+        { forceField: { Na: { ...WATER_SLAB_FF.Na, q: 0.5 } } }, { forceField: { Na: { ...WATER_SLAB_FF.Na, mass: 0 } } },
+        { forceField: { K: WATER_SLAB_FF.Na } }, { forceField: { water: { qO: -0.5 } } }, { forceField: { pairs: { 'Au-K': { epsilon: 1, sigma: 3 } } } },
+        { ionScale: 0.5 }, { waterScale: 0.6 }, { ionMassScale: 2 }, { auIon: null },
     ]) assert.throws(() => createWaterSlab({ ...BOX, ...bad }), RangeError, JSON.stringify(bad));
     assert.throws(() => createWaterSlab({ ...BOX }).setProbe({ x: NaN, y: 1 }), RangeError);
     assert.throws(() => createWaterSlab({ ...BOX }).setCharge(0.5), /chargeMode/);
@@ -219,15 +233,18 @@ test('a stored start reproduces the same box and survives a crop', () => {
 
 test('a start is rejected for a larger box or a different model', () => {
     const start = createWaterSlab({ width: 70, height: 34 }).exportState();
-    for (const bad of [{ width: 71 }, { height: 35 }, { waterScale: 0.8 }, { ionScale: 0.5 }, { latticeA: 3.0 }, { auLayers: 2 }]) {
+    const { Na, Cl, water } = WATER_SLAB_FF;
+    for (const bad of [{ width: 71 }, { height: 35 }, { latticeA: 3.0 }, { auLayers: 2 },
+        { forceField: { Na: { ...Na, q: 0.4 }, Cl: { ...Cl, q: -0.4 } } }, { forceField: { water: { ...water, qO: -0.6 } } }]) {
         assert.throws(() => createWaterSlab({ ...BOX, ...bad, start }), RangeError, JSON.stringify(bad));
     }
-    assert.throws(() => createWaterSlab({ ...BOX, start: { ...start, version: 2 } }), /version/);
+    assert.throws(() => createWaterSlab({ ...BOX, start: { ...start, version: 1 } }), /version/);
 });
 
 test('packed pair forces match an O(N^2) DSF and Lennard-Jones sum after list rebuilds', () => {
     const auIon = { Na: { epsilon: 0.05, sigma: 3.5 }, Cl: { epsilon: 2.0, sigma: 2.9 } };
-    const scene = relaxed({ chargeMode: 'uniform', charge: 0.3, shellEvery: 1, electrodeMode: 'frozen', auIon });
+    const forceField = { pairs: { 'Na-Au': auIon.Na, 'Au-Cl': auIon.Cl } };
+    const scene = relaxed({ chargeMode: 'uniform', charge: 0.3, shellEvery: 1, electrodeMode: 'frozen', forceField });
     const rebuilds = scene.pairs.rebuilds;
     for (let k = 0; k < 150; k++) scene.step();
     assert.ok(scene.pairs.rebuilds > rebuilds + 1);

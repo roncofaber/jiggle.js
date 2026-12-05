@@ -20,3 +20,16 @@ export const AU_ION_3D = { Na: { epsilon: 0.010, sigma: 3.735 }, Cl: { epsilon: 
 // that umbrella-sampled ion-gold free energies match the 3D profiles of AU_ION_3D, by the paper's first-order
 // Lennard-Jones correction; Na already matches with the 3D terms.
 export const AU_ION_2D = { Na: { epsilon: 0.010, sigma: 3.735 }, Cl: { epsilon: 5.50, sigma: 2.612 } };
+
+// The water slab's default model (createWaterSlab forceField): Joung-Cheatham ions and TIP3P water in 2D. The water
+// charges are 0.6 of TIP3P, which keeps the 2D liquid mobile; the ions carry 0.8 of the water's scale, as scaled-charge
+// models do in 3D (ions scaled, water kept), which holds ion pairing at 2.5 mol/kg near that of real NaCl solutions.
+// qH is -qO / 2; the water geometry and masses are TIP3P's. pairs are explicit cross terms between sites Au, Na, Cl
+// and O; the others mix by Lorentz-Berthelot.
+export const WATER_SLAB_FF = {
+    Au: { epsilon: ELECTRODE_FF.Au.epsilon, sigma: ELECTRODE_FF.Au.sigma, mass: ELECTRODE_FF.Au.mass },
+    Na: { epsilon: ELECTRODE_FF.Na.epsilon, sigma: ELECTRODE_FF.Na.sigma, mass: ELECTRODE_FF.Na.mass, q: 0.48 },
+    Cl: { epsilon: ELECTRODE_FF.Cl.epsilon, sigma: ELECTRODE_FF.Cl.sigma, mass: ELECTRODE_FF.Cl.mass, q: -0.48 },
+    water: { qO: -0.498, epsilon: TIP3P.O.epsilon, sigma: TIP3P.O.sigma },
+    pairs: { 'Au-Na': AU_ION_2D.Na, 'Au-Cl': AU_ION_2D.Cl },
+};

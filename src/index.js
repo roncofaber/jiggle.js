@@ -41,7 +41,7 @@ export { MeanSquaredDisplacement } from './analysis/msd.js';
 export { wham, harmonicRestraint } from './analysis/wham.js';
 export { createElectrodeSlab } from './scenes/electrodeSlab.js';
 export { createWaterSlab, relaxGoldSlab } from './scenes/waterSlab.js';
-export { ELECTRODE_FF, TIP3P, AU_ION_2D, AU_ION_3D } from './forcefields.js';
+export { ELECTRODE_FF, TIP3P, AU_ION_2D, AU_ION_3D, WATER_SLAB_FF } from './forcefields.js';
 export { KB, FORCE_CONV }    from './utils/units.js';
 export { mount }              from './mount/mount.js';
 export { layout as waterSlabLayout } from './mount/scenes/waterSlab.js';

@@ -12,15 +12,44 @@ import { ThermalForce }       from '../forces/ThermalForce.js';
 import { GroupRecenter }      from '../constraints/GroupRecenter.js';
 import { SlabBoundary }       from '../boundaries/SlabBoundary.js';
 import { RollingProfile }     from '../analysis/RollingProfile.js';
-import { ELECTRODE_FF, TIP3P, AU_ION_2D } from '../forcefields.js';
+import { TIP3P, WATER_SLAB_FF } from '../forcefields.js';
 import { ljMix }              from '../utils/mixingRules.js';
 import { KB, FORCE_CONV }     from '../utils/units.js';
 import { createRng }          from '../utils/random.js';
 import { yAveragedKernel, potentialProfile as convolve } from '../analysis/potential.js';
 
-const FF = { Au: ELECTRODE_FF.Au, Na: ELECTRODE_FF.Na, Cl: ELECTRODE_FF.Cl, O: TIP3P.O };
-const LJ_TYPES = [FF.Au, FF.Na, FF.Cl, FF.O];
 const LJ_INDEX = { Au: 0, Na: 1, Cl: 2, O: 3 };
+const FF_FIELDS = { Au: ['epsilon', 'sigma', 'mass'], Na: ['epsilon', 'sigma', 'mass', 'q'], Cl: ['epsilon', 'sigma', 'mass', 'q'], water: ['qO', 'epsilon', 'sigma'] };
+
+// The scene's force field: WATER_SLAB_FF with whole entries replaced by those given, checked.
+function resolveForceField(given = {}) {
+    if (!given || typeof given !== 'object') throw new RangeError('forceField must be an object');
+    const ff = { ...WATER_SLAB_FF, ...given };
+    for (const key of Object.keys(ff)) if (key !== 'pairs' && !FF_FIELDS[key]) throw new RangeError(`Unknown forceField entry: ${key}`);
+    for (const [key, fields] of Object.entries(FF_FIELDS)) {
+        const e = ff[key];
+        if (!e || typeof e !== 'object') throw new RangeError(`forceField.${key} must be an object`);
+        for (const f of Object.keys(e)) if (!fields.includes(f)) throw new RangeError(`Unknown field forceField.${key}.${f}`);
+        for (const f of fields) {
+            const v = e[f];
+            if (!Number.isFinite(v)) throw new RangeError(`forceField.${key}.${f} must be finite`);
+            if ((f === 'sigma' || f === 'mass') && v <= 0) throw new RangeError(`forceField.${key}.${f} must be positive`);
+            if (f === 'epsilon' && v < 0) throw new RangeError(`forceField.${key}.epsilon must be non-negative`);
+        }
+    }
+    // The liquid is kept neutral by matching ion counts.
+    if (ff.Cl.q !== -ff.Na.q) throw new RangeError('forceField Cl.q must be -Na.q');
+    const pairs = ff.pairs ?? {};
+    if (typeof pairs !== 'object') throw new RangeError('forceField.pairs must be an object');
+    for (const [key, p] of Object.entries(pairs)) {
+        const sites = key.split('-');
+        if (sites.length !== 2 || !sites.every(t => t in LJ_INDEX)) throw new RangeError(`forceField.pairs ${key} must join two of Au, Na, Cl, O`);
+        if (!p || !(p.sigma > 0) || !(p.epsilon >= 0) || !Number.isFinite(p.sigma) || !Number.isFinite(p.epsilon)) {
+            throw new RangeError(`forceField.pairs ${key} needs a finite positive sigma and a non-negative epsilon`);
+        }
+    }
+    return ff;
+}
 
 // Marsaglia and Tsang (2000), shape a >= 1.
 function randGamma(rng, a) {
@@ -66,13 +95,15 @@ const goldenMin = (f, lo, hi, tol = 1e-7) => {
 
 // Energy minimum of the bare gold slab with the scene's shifted-force Lennard-Jones: rows periodic
 // along y at `spacing` (optimised when null, as a cell relaxation) and layer gaps relaxed in x.
-export function relaxGoldSlab({ auLayers = 3, ljCutoff = 6, spacing = null } = {}) {
+export function relaxGoldSlab({ auLayers = 3, ljCutoff = 6, spacing = null, gold = WATER_SLAB_FF.Au } = {}) {
     positiveInt('auLayers', auLayers);
     positive('ljCutoff', ljCutoff);
     if (spacing !== null) positive('spacing', spacing);
-    const key = `${auLayers},${ljCutoff},${spacing}`;
+    const { epsilon, sigma } = gold;
+    positive('gold.sigma', sigma);
+    nonNegative('gold.epsilon', epsilon);
+    const key = `${auLayers},${ljCutoff},${spacing},${epsilon},${sigma}`;
     if (goldCache.has(key)) return goldCache.get(key);
-    const { epsilon, sigma } = FF.Au;
     const rc2 = ljCutoff * ljCutoff, s6 = sigma ** 6;
     const u = r2 => { const q = s6 / (r2 * r2 * r2); return 4 * epsilon * q * (q - 1); };
     const fcut = (48 * epsilon * s6 * s6) / rc2 ** 7 - (24 * epsilon * s6) / rc2 ** 4;
@@ -113,14 +144,17 @@ export function relaxGoldSlab({ auLayers = 3, ljCutoff = 6, spacing = null } = {
     return result;
 }
 
-const STATE_VERSION = 1;
+const STATE_VERSION = 2;
 const OVERLAP = 0.7;
 
 function validateStart(start, p) {
     if (!start || typeof start !== 'object') throw new TypeError('start must be an object from exportState()');
     if (start.version !== STATE_VERSION) throw new RangeError(`Unsupported start version: ${start.version}`);
-    for (const k of ['latticeA', 'auLayers', 'waterScale', 'ionScale']) {
+    for (const k of ['latticeA', 'auLayers']) {
         if (start[k] !== p[k]) throw new RangeError(`start was built with ${k} ${start[k]}, not ${p[k]}`);
+    }
+    for (const k of ['Na', 'Cl', 'O']) {
+        if (start.charges?.[k] !== p.charges[k]) throw new RangeError(`start was built with ${k} charge ${start.charges?.[k]}, not ${p.charges[k]}`);
     }
     if (!(start.width > 0 && start.height > 0)) throw new RangeError('start has no box');
     if (p.width > start.width || p.height > start.height) {
@@ -201,7 +235,7 @@ export function createWaterSlab({
     width, height,
     dt = 2.0, temperature = 300, thermostat: thermostatKind = 'csvr', tau = 100, gamma = 0.005, ionGamma = 0.01, maxSpeed = 0.05,
     waterDensity = 0.08, pairsPerWater = 1 / 22,
-    waterScale = 0.6, ionScale = 0.6, ionMassScale = 1,
+    forceField: givenForceField,
     coulomb: coulombKind = 'dsf', accuracy = 1e-5, pppmOrder = 5, pppmMesh = null,
     coulombCutoff = 6, coulombAlpha = 0.2, ljCutoff = 6, skin = 2.5, shellEvery = 2, thermostatEvery = 6,
     auLayers = 3, latticeA = null,
@@ -210,15 +244,22 @@ export function createWaterSlab({
     ionBin = 1.0, waterBin = 0.5, window = 900,
     selfRadius = 1.0,
     cursorSigma = 4.0, cursorEpsilon = 3.0, cursorCharge = 1, cursorCutoff = 8, cursorGrowSteps = 40,
-    start = null, healSteps = null, auIon = AU_ION_2D, seed,
+    start = null, healSteps = null, seed,
+    ...rest
 } = {}) {
+    for (const k of ['ionScale', 'waterScale', 'ionMassScale', 'auIon']) {
+        if (k in rest) throw new RangeError(`${k} was removed: set charges, masses and cross terms in forceField`);
+    }
+    const ff = resolveForceField(givenForceField);
+    const LJ_TYPES = [ff.Au, ff.Na, ff.Cl, { epsilon: ff.water.epsilon, sigma: ff.water.sigma }];
+    const charges = { Na: ff.Na.q, Cl: ff.Cl.q, O: ff.water.qO };
     const rng = createRng(seed);
     const randG = rng.gaussian;
-    for (const [name, v] of Object.entries({ width, height, dt, coulombCutoff, ljCutoff, maxSpeed, ionMassScale, cursorSigma, cursorCutoff })) positive(name, v);
+    for (const [name, v] of Object.entries({ width, height, dt, coulombCutoff, ljCutoff, maxSpeed, cursorSigma, cursorCutoff })) positive(name, v);
     positiveInt('auLayers', auLayers);
-    if (latticeA === null) latticeA = relaxGoldSlab({ auLayers: 2 * auLayers, ljCutoff }).spacing;
+    if (latticeA === null) latticeA = relaxGoldSlab({ auLayers: 2 * auLayers, ljCutoff, gold: ff.Au }).spacing;
     positive('latticeA', latticeA);
-    for (const [name, v] of Object.entries({ coulombAlpha, temperature, cursorEpsilon, gamma, ionGamma, waterDensity, pairsPerWater, waterScale, ionScale, skin })) nonNegative(name, v);
+    for (const [name, v] of Object.entries({ coulombAlpha, temperature, cursorEpsilon, gamma, ionGamma, waterDensity, pairsPerWater, skin })) nonNegative(name, v);
     for (const [name, v] of Object.entries({ auLayers, cpmEvery, shellEvery, thermostatEvery })) positiveInt(name, v);
     if (!['csvr', 'langevin'].includes(thermostatKind)) throw new RangeError(`Unknown thermostat: ${thermostatKind}`);
     positive('tau', tau);
@@ -235,19 +276,13 @@ export function createWaterSlab({
     if (!Number.isFinite(cursorCharge)) throw new RangeError('cursorCharge must be finite');
     positiveInt0('cursorGrowSteps', cursorGrowSteps);
     if (healSteps !== null) nonNegative('healSteps', healSteps);
-    const ljPairs = [];
-    if (auIon !== null) {
-        for (const ion of ['Na', 'Cl']) {
-            const p = auIon[ion];
-            if (!p) throw new RangeError(`auIon needs ${ion}`);
-            positive(`auIon.${ion}.sigma`, p.sigma);
-            nonNegative(`auIon.${ion}.epsilon`, p.epsilon);
-            ljPairs.push({ types: [LJ_INDEX.Au, LJ_INDEX[ion]], epsilon: p.epsilon, sigma: p.sigma });
-        }
-    }
+    const ljPairs = Object.entries(ff.pairs ?? {}).map(([key, p]) => {
+        const [a, b] = key.split('-');
+        return { types: [LJ_INDEX[a], LJ_INDEX[b]], epsilon: p.epsilon, sigma: p.sigma };
+    });
     const pairSigma = (a, b) => ljPairs.find(p => (p.types[0] === a && p.types[1] === b) || (p.types[0] === b && p.types[1] === a))?.sigma
         ?? 0.5 * (LJ_TYPES[a].sigma + LJ_TYPES[b].sigma);
-    if (start) validateStart(start, { width, height, latticeA, auLayers, waterScale, ionScale });
+    if (start) validateStart(start, { width, height, latticeA, auLayers, charges });
     if (height < 3 * (Math.max(coulombCutoff, ljCutoff) + skin)) {
         throw new RangeError('height must be at least 3 times (largest cutoff + skin)');
     }
@@ -256,7 +291,7 @@ export function createWaterSlab({
     const ySp = height / nRows;
     // The two electrodes are halves of one slab of 2 * auLayers layers that continues through the
     // x boundary, in ABAB stacking, so the back layers face each other across the relaxed central gap.
-    const { gaps } = relaxGoldSlab({ auLayers: 2 * auLayers, ljCutoff, spacing: ySp });
+    const { gaps } = relaxGoldSlab({ auLayers: 2 * auLayers, ljCutoff, spacing: ySp, gold: ff.Au });
     const layerX = [gaps[auLayers - 1] / 2];
     for (let k = 0; k < auLayers - 1; k++) layerX.push(layerX[k] + gaps[auLayers + k]);
     const surfGap = gaps[2 * auLayers - 2];
@@ -274,7 +309,7 @@ export function createWaterSlab({
         for (let row = 0; row < nRows; row++) {
             const i = store.add({
                 x: xpos, y: (row + shift) * ySp,
-                mass: FF.Au.mass, species: 'Au', radius: FF.Au.sigma / 2, charge: 0, fixed: false,
+                mass: ff.Au.mass, species: 'Au', radius: ff.Au.sigma / 2, charge: 0, fixed: false,
             });
             electrodes[side].push(i);
             if (layer === 0) (side === 'left' ? backL : backR).push(i);
@@ -316,8 +351,8 @@ export function createWaterSlab({
     const nW = waterPos.length;
     for (const { kind, x: ix, y: iy } of ionList) {
         store.add({
-            x: ix, y: iy, mass: FF[kind].mass * ionMassScale, species: kind, radius: FF[kind].sigma / 2,
-            charge: FF[kind].q * ionScale, fixed: false,
+            x: ix, y: iy, mass: ff[kind].mass, species: kind, radius: ff[kind].sigma / 2,
+            charge: ff[kind].q, fixed: false,
         });
     }
     const nIon = store.count - nAu;
@@ -328,7 +363,7 @@ export function createWaterSlab({
     const nPoint = store.count;
 
     const { rOH, angle, mO, mH } = TIP3P;
-    const qO = TIP3P.qO * waterScale, qH = TIP3P.qH * waterScale;
+    const qO = ff.water.qO, qH = -qO / 2;
     const M = mO + 2 * mH;
     const hx = rOH * Math.cos(angle / 2), hy = rOH * Math.sin(angle / 2);
     const com = 2 * mH * hx / M;
@@ -337,7 +372,7 @@ export function createWaterSlab({
 
     const oIndex = new Int32Array(nW), hIndex = new Int32Array(2 * nW);
     for (let b = 0; b < nW; b++) {
-        oIndex[b] = store.add({ x: 0, y: 0, mass: mO, species: 'O', radius: FF.O.sigma / 2, charge: qO, fixed: true });
+        oIndex[b] = store.add({ x: 0, y: 0, mass: mO, species: 'O', radius: ff.water.sigma / 2, charge: qO, fixed: true });
     }
     for (let b = 0; b < nW; b++) {
         for (let k = 0; k < 2; k++) {
@@ -900,11 +935,11 @@ export function createWaterSlab({
             water.push(round(bx[b]), roundY(by[b]), round(((th[b] % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI)));
         }
         for (let i = nAu; i < nAu + nIon; i++) { ionSpecies.push(store.species[i]); ions.push(round(x[i]), roundY(y[i])); }
-        return { version: STATE_VERSION, width, height, latticeA, auLayers, waterScale, ionScale, electrodeMode, water, ions, ionSpecies };
+        return { version: STATE_VERSION, width, height, latticeA, auLayers, charges, electrodeMode, water, ions, ionSpecies };
     };
 
     return {
-        sim, store, coulomb, pairs, cpm, thermostat, profiles, stats, state,
+        sim, store, coulomb, pairs, cpm, thermostat, profiles, stats, state, forceField: ff,
         water: body, electrodes, cursor: {
             index: cur, sigma: cursorSigma,
             get active() { return cursorState.on; },
