@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+- `PPPMForce` computes each charge's stencil once per pass, transforms both field components together and sums `madelung` directly: about 1.5 times faster in the hero box (3.5 to 2.2 ms/step at cutoff 10, accuracy 1e-4) and no second pair table at setup.
+
 ## [0.10.0]
 
 ### Removed

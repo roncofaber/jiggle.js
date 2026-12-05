@@ -1852,6 +1852,7 @@ class PPPMForce {
         const W = sim.width, H = sim.height;
         this._W = W; this._H = H; this._area = W * H;
         this._table = null;
+        this._madelung = null;
         let mx, my;
         if (this.mesh) {
             [mx, my] = this.mesh;
@@ -1870,9 +1871,7 @@ class PPPMForce {
         }
         const N = mx * my;
         this._re = new Float64Array(N); this._im = new Float64Array(N);
-        this._ex = new Float64Array(N); this._exi = new Float64Array(N);
-        this._ey = new Float64Array(N); this._eyi = new Float64Array(N);
-        this._wx = new Float64Array(this.order); this._wy = new Float64Array(this.order);
+        this._fr = new Float64Array(N); this._fi = new Float64Array(N);
     }
 
     // Optimal influence function G(k) and the RMS force error estimate: sqrt(Q) per unit charge pair times sum q^2 / sqrt(N).
@@ -1906,81 +1905,100 @@ class PPPMForce {
         this.estimatedError = Math.sqrt(Math.max(0, Q)) * this._qScale / C;
     }
 
-    // Cardinal B-spline weights M_P(f + j), j = 0..P-1, raised from order 2 by the Cox-de Boor recurrence.
-    _weights(u, w) {
-        const P = this.order, f = u - Math.floor(u);
-        w[0] = f; w[1] = 1 - f;
+    // Cardinal B-spline weights M_P(f + j), j = 0..P-1, written at w[o..], raised from order 2 by the Cox-de Boor recurrence.
+    _weights(f, w, o) {
+        const P = this.order;
+        w[o] = f; w[o + 1] = 1 - f;
         for (let k = 2; k < P; k++) {
-            w[k] = 0;
-            for (let j = k; j >= 0; j--) w[j] = ((f + j) * w[j] + (k + 1 - f - j) * (j > 0 ? w[j - 1] : 0)) / k;
+            w[o + k] = 0;
+            for (let j = k; j >= 0; j--) w[o + j] = ((f + j) * w[o + j] + (k + 1 - f - j) * (j > 0 ? w[o + j - 1] : 0)) / k;
         }
     }
 
-    // Visits the P x P mesh points of a charge at (x, y): cb(index, weight).
-    _stencil(x, y, cb) {
-        const { mx, my, hx, hy, order: P, _wx: wx, _wy: wy } = this;
-        const u = x / hx, v = y / hy, gu = Math.floor(u), gv = Math.floor(v);
-        this._weights(u, wx); this._weights(v, wy);
+    // Stencil of charge slot n at (px, py): its P mesh rows (as offsets) and columns and their weights.
+    _place(n, px, py) {
+        const { mx, my, hx, hy, order: P } = this, o = n * P;
+        const u = px / hx, v = py / hy, gu = Math.floor(u), gv = Math.floor(v);
+        this._weights(u - gu, this._wx, o);
+        this._weights(v - gv, this._wy, o);
         for (let a = 0; a < P; a++) {
             let gx = (gu - a) % mx; if (gx < 0) gx += mx;
-            for (let b = 0; b < P; b++) {
-                let gy = (gv - b) % my; if (gy < 0) gy += my;
-                cb(gx * my + gy, wx[a] * wy[b]);
-            }
+            let gy = (gv - a) % my; if (gy < 0) gy += my;
+            this._gx[o + a] = gx * my;
+            this._gy[o + a] = gy;
         }
     }
 
-    // Mesh charge of the charged particles not skipped, plus the probe, transformed in place; returns their total charge.
-    _spread(store, skip = null) {
-        const re = this._re.fill(0), im = this._im.fill(0);
-        const { x, y, charge, count } = store;
-        let Q = 0;
-        const add = (px, py, q) => { Q += q; this._stencil(px, py, (k, w) => { re[k] += q * w; }); };
-        for (let i = 0; i < count; i++) if (charge[i] !== 0 && !(skip && skip[i])) add(x[i], y[i], charge[i]);
+    // Stencils of the charged particles not skipped, then the probe (index -1), once per pass; returns their number.
+    _prepare(store, skip = null) {
+        const { x, y, charge, count } = store, P = this.order, cap = count + 1;
+        if (!this._q || this._q.length < cap) {
+            this._idx = new Int32Array(cap); this._q = new Float64Array(cap);
+            this._gx = new Int32Array(cap * P); this._gy = new Int32Array(cap * P);
+            this._wx = new Float64Array(cap * P); this._wy = new Float64Array(cap * P);
+        }
+        let n = 0;
+        for (let i = 0; i < count; i++) {
+            if (charge[i] === 0 || (skip && skip[i])) continue;
+            this._idx[n] = i; this._q[n] = charge[i]; this._place(n++, x[i], y[i]);
+        }
         const p = this.kernel.probe;
-        if (p && p.q) add(p.x, p.y, p.q);
+        if (p && p.q) { this._idx[n] = -1; this._q[n] = p.q; this._place(n++, p.x, p.y); }
+        return n;
+    }
+
+    // Mesh charge of the n prepared charges, transformed in place; returns their total charge.
+    _spread(n) {
+        const re = this._re.fill(0), im = this._im.fill(0), P = this.order;
+        const { _gx: gx, _gy: gy, _wx: wx, _wy: wy, _q: qs } = this;
+        let Q = 0;
+        for (let c = 0; c < n; c++) {
+            const q = qs[c], o = c * P;
+            Q += q;
+            for (let a = 0; a < P; a++) {
+                const row = gx[o + a], qa = q * wx[o + a];
+                for (let b = 0; b < P; b++) re[row + gy[o + b]] += qa * wy[o + b];
+            }
+        }
         fft2d(re, im, this.mx, this.my);
         return Q;
     }
 
-    _interpolate(px, py, grid) {
-        let v = 0;
-        this._stencil(px, py, (k, w) => { v += w * grid[k]; });
-        return v;
-    }
-
     apply(store, sim) {
         this.setup(sim, store);
-        this._spread(store);
-        const { mx, my, G, _re: re, _im: im, _ex: ex, _exi: exi, _ey: ey, _eyi: eyi, _W: W, _H: H } = this, N = mx * my;
+        const n = this._prepare(store);
+        this._spread(n);
+        const { mx, my, G, _re: re, _im: im, _fr: fr, _fi: fi, _W: W, _H: H } = this, N = mx * my, P = this.order;
+        // E(k) = -i k G rho(k); both field components are real, so Ex + i Ey goes through one inverse transform.
         for (let i = 0; i < mx; i++) {
             const kx = TWO_PI * signed(i, mx) / W;
             for (let j = 0; j < my; j++) {
                 const k = i * my + j, ky = TWO_PI * signed(j, my) / H, g = G[k] * N;
-                // E(k) = -i k G rho(k)
-                ex[k] = kx * g * im[k]; exi[k] = -kx * g * re[k];
-                ey[k] = ky * g * im[k]; eyi[k] = -ky * g * re[k];
+                fr[k] = g * (kx * im[k] + ky * re[k]);
+                fi[k] = g * (ky * im[k] - kx * re[k]);
             }
         }
-        fft2d(ex, exi, mx, my, true);
-        fft2d(ey, eyi, mx, my, true);
-        const { x, y, charge, count, fx, fy } = store;
-        for (let i = 0; i < count; i++) {
-            const q = charge[i];
-            if (q === 0) continue;
-            fx[i] += q * this._interpolate(x[i], y[i], ex);
-            fy[i] += q * this._interpolate(x[i], y[i], ey);
-        }
-        const p = this.kernel.probe;
-        if (p && p.q) {
-            p.fx = (p.fx ?? 0) + p.q * this._interpolate(p.x, p.y, ex);
-            p.fy = (p.fy ?? 0) + p.q * this._interpolate(p.x, p.y, ey);
+        fft2d(fr, fi, mx, my, true);
+        const { fx, fy } = store, { _gx: gx, _gy: gy, _wx: wx, _wy: wy, _q: qs, _idx: idx } = this, p = this.kernel.probe;
+        for (let c = 0; c < n; c++) {
+            const o = c * P;
+            let ex = 0, ey = 0;
+            for (let a = 0; a < P; a++) {
+                const row = gx[o + a], wa = wx[o + a];
+                for (let b = 0; b < P; b++) {
+                    const k = row + gy[o + b], w = wa * wy[o + b];
+                    ex += w * fr[k]; ey += w * fi[k];
+                }
+            }
+            const q = qs[c], i = idx[c];
+            if (i >= 0) { fx[i] += q * ex; fy[i] += q * ey; }
+            else { p.fx = (p.fx ?? 0) + q * ex; p.fy = (p.fy ?? 0) + q * ey; }
         }
     }
 
     potentialEnergy(store, sim) {
         this.setup(sim, store);
-        const Q = this._spread(store), { G, _re: re, _im: im } = this;
+        const Q = this._spread(this._prepare(store)), { G, _re: re, _im: im } = this;
         let reciprocal = 0;
         for (let k = 0; k < G.length; k++) reciprocal += G[k] * (re[k] * re[k] + im[k] * im[k]);
         reciprocal *= 0.5;
@@ -1995,12 +2013,17 @@ class PPPMForce {
 
     potentialAt(store, sim, sites, out, skip) {
         this.setup(sim, store);
-        const Q = this._spread(store, skip), { mx, my, G, _re: re, _im: im } = this, N = mx * my;
+        const Q = this._spread(this._prepare(store, skip)), { mx, my, G, _re: re, _im: im } = this, N = mx * my, P = this.order;
         for (let k = 0; k < N; k++) { const g = G[k] * N; re[k] *= g; im[k] *= g; }
         fft2d(re, im, mx, my, true);
         const { alpha, C } = this.kernel, bg = -2 * C * Math.sqrt(Math.PI) * Q / (this._area * alpha);
-        const { x, y } = store;
-        for (let a = 0; a < sites.length; a++) out[a] = this._interpolate(x[sites[a]], y[sites[a]], re) + bg;
+        const { x, y } = store, { _gx: gx, _gy: gy, _wx: wx, _wy: wy } = this;
+        for (let a = 0; a < sites.length; a++) {
+            this._place(0, x[sites[a]], y[sites[a]]);
+            let v = 0;
+            for (let i = 0; i < P; i++) for (let j = 0; j < P; j++) v += wx[i] * wy[j] * re[gx[i] + gy[j]];
+            out[a] = v + bg;
+        }
     }
 
     _pairTable() {
@@ -2011,7 +2034,22 @@ class PPPMForce {
     // Reciprocal pair potential (exact, from a table); setup(sim) must have run.
     pairPotential(dx, dy) { return this._pairTable().at(dx, dy); }
 
-    get madelung() { return this.pairPotential(0, 0) - 2 * this.kernel.C * this.kernel.alpha / Math.sqrt(Math.PI); }
+    // Reciprocal pair potential at zero separation, by direct k-sum, less 2 C alpha / sqrt(pi); setup(sim) must have run.
+    get madelung() {
+        if (this._madelung === null) {
+            const { alpha, C } = this.kernel, W = this._W, H = this._H, kmax = kCutoff(alpha, 1e-14);
+            const mmax = Math.floor(kmax * W / TWO_PI), nmax = Math.floor(kmax * H / TWO_PI);
+            let v = 0;
+            for (let m = -mmax; m <= mmax; m++) {
+                for (let n = -nmax; n <= nmax; n++) {
+                    const kx = TWO_PI * m / W, ky = TWO_PI * n / H;
+                    if ((m || n) && kx * kx + ky * ky <= kmax * kmax) v += greens(kx, ky, alpha, C, this._area);
+                }
+            }
+            this._madelung = v - 2 * C * alpha / Math.sqrt(Math.PI);
+        }
+        return this._madelung;
+    }
 }
 
 // Real-space Coulomb pairs within kernel.rc for any Simulation, through a cell list and the boundary's minimum
