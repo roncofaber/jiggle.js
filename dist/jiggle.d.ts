@@ -228,10 +228,11 @@ export const UNIT_STYLES: { [style in UnitStyle]: { length: number; time: number
 export interface Units {
     readonly style: UnitStyle;
     /** From the style to the internal real units. */
-    toInternal(dimension: UnitDimension, value: number): number;
+    /** dimension: a name or an expression such as 'energy/length^2'. */
+    toInternal(dimension: UnitDimension | string, value: number): number;
     /** From the internal real units to the style. */
-    toUser(dimension: UnitDimension, value: number): number;
-    label(dimension: UnitDimension): string;
+    toUser(dimension: UnitDimension | string, value: number): number;
+    label(dimension: UnitDimension | string): string;
 }
 /** A converter between a units style and the internal real units; an unknown style or dimension throws. */
 export function createUnits(style?: UnitStyle): Units;
@@ -489,6 +490,7 @@ export type SystemFix =
     | { style: 'langevin' | 'nvt' | 'temp/berendsen'; temperature: number; damp: number }
     | { style: 'andersen'; temperature: number; nu: number }
     | { style: string; [key: string]: unknown };
+export interface SystemTermTypes { [type: string]: { [coefficient: string]: number } }
 export interface SystemInput {
     /** Units style of every dimensioned input value; default 'real'. */
     units?: UnitStyle;
@@ -497,15 +499,28 @@ export interface SystemInput {
     boundary?: 'p p' | 'f p' | 'f f' | PeriodicBoundary | SlabBoundary | ReflectiveBoundary | AbsorbingBoundary;
     /** In the units style's time (fs for real); default 1 fs. */
     timestep?: number;
-    /** Species entries plus `pairs`, cross terms keyed 'A-B' in either order, or 'mix'. */
-    forceField: { pairs?: { [pair: string]: { [coefficient: string]: number } | 'mix' }; [species: string]: SystemSpecies | { [pair: string]: { [coefficient: string]: number } | 'mix' } | undefined };
+    /** Species entries, `pairs` (cross terms keyed 'A-B' in either order, or 'mix'), and `bonds` and `angles` (coefficients per bond or angle type). */
+    forceField: { pairs?: { [pair: string]: { [coefficient: string]: number } | 'mix' }; bonds?: SystemTermTypes; angles?: SystemTermTypes; [species: string]: SystemSpecies | { [key: string]: { [coefficient: string]: number } | 'mix' } | undefined };
     /** Counts per species on a jittered grid, or explicit atoms. */
     atoms: { [species: string]: number } | SystemAtom[];
     /** Required; null for no pair force (not allowed with charged species). Cutoffs in the style's length. */
     pair: { style: 'lj/cut'; cutoff: number }
         | { style: 'lj/cut/coul/dsf'; cutoff: number; coulCutoff?: number; alpha?: number }
+        | { style: 'buck' | 'soft' | 'morse'; cutoff: number }
+        | { style: 'yukawa'; kappa: number; cutoff: number }
+        | { style: 'wca' }
         | { style: string; [key: string]: unknown }
         | null;
+    /** Bond style (built-ins 'harmonic' and 'fene'); needed when bonds are given. */
+    bond?: { style: string; [key: string]: unknown };
+    /** Angle style (built-in 'harmonic'); needed when angles are given. */
+    angle?: { style: string; [key: string]: unknown };
+    /** [type, i, j] with indices into the atoms array, which must then be explicit. */
+    bonds?: [string, number, number][];
+    /** [type, i, j, k] with j the vertex. */
+    angles?: [string, number, number, number][];
+    /** Weights of 1-2, 1-3 and 1-4 pairs along the bonds, as LAMMPS special_bonds; default [0, 0, 0] each. */
+    special?: { lj?: [number, number, number]; coul?: [number, number, number] };
     /** Verlet list skin in the style's length; default 0. */
     neighbor?: { skin?: number };
     velocity?: { temperature: number; seed?: number };
@@ -518,6 +533,8 @@ export function createSystem(input: SystemInput): Simulation;
 /** A force createSystem can add: apply adds kcal/(mol Å) to store.fx and store.fy; potentialEnergy is in kcal/mol. */
 export interface SystemForce {
     apply(store: ParticleStore, sim: Simulation, context?: unknown): void;
+    /** Needed on pair forces when bonds give special pairs whose weights are not all 1. */
+    setSpecial?(special: SpecialPairs, weights: { lj: number[]; coul: number[] }): unknown;
     potentialEnergy?(store: ParticleStore, sim: Simulation): number | { [term: string]: number };
     enabled?: boolean;
 }
@@ -533,22 +550,42 @@ export interface PairStyleContext {
 }
 export interface PairStyle {
     /** The pair command's keys (style implied) and their dimensions. */
-    keys?: { [key: string]: UnitDimension | null };
+    keys?: { [key: string]: UnitDimension | string | null };
     /** Per-species coefficients, also accepted in forceField.pairs entries. */
-    species?: { [coefficient: string]: UnitDimension | null };
+    species?: { [coefficient: string]: UnitDimension | string | null };
     /** Whether the style handles charges; charged species need one that does. */
     coulomb?: boolean;
     /** params: the pair input without style, in internal real units. */
     make(params: { [key: string]: unknown }, context: PairStyleContext): SystemForce | SystemForce[];
 }
 export interface FixStyle {
-    keys?: { [key: string]: UnitDimension | null };
+    keys?: { [key: string]: UnitDimension | string | null };
     make(params: { [key: string]: unknown }, context: { sim: Simulation; rng: Rng; style: string }): SystemForce;
 }
 /** Adds a pair style createSystem can use by name; a registered name throws unless replace is true. */
 export function registerPairStyle(name: string, style: PairStyle, options?: { replace?: boolean }): void;
 /** Adds a fix style createSystem can use by name; a registered name throws unless replace is true. */
 export function registerFixStyle(name: string, style: FixStyle, options?: { replace?: boolean }): void;
+export interface BondEntry { type: string; i: number; j: number; [coefficient: string]: number | string }
+export interface AngleEntry { type: string; i: number; j: number; k: number; [coefficient: string]: number | string }
+export interface BondStyle {
+    /** The bond command's keys (style implied) and their dimensions. */
+    keys?: { [key: string]: UnitDimension | string | null };
+    /** Per-type coefficients, given in forceField.bonds, and their dimensions. */
+    coeffs?: { [coefficient: string]: UnitDimension | string | null };
+    /** bonds: every bond with its type's coefficients, in internal real units. */
+    make(params: { [key: string]: unknown }, context: { sim: Simulation; types: SystemTermTypes; bonds: BondEntry[] }): SystemForce;
+}
+export interface AngleStyle {
+    keys?: { [key: string]: UnitDimension | string | null };
+    /** Per-type coefficients, given in forceField.angles. */
+    coeffs?: { [coefficient: string]: UnitDimension | string | null };
+    make(params: { [key: string]: unknown }, context: { sim: Simulation; types: SystemTermTypes; angles: AngleEntry[] }): SystemForce;
+}
+/** Adds a bond style createSystem can use by name; a registered name throws unless replace is true. */
+export function registerBondStyle(name: string, style: BondStyle, options?: { replace?: boolean }): void;
+/** Adds an angle style createSystem can use by name; a registered name throws unless replace is true. */
+export function registerAngleStyle(name: string, style: AngleStyle, options?: { replace?: boolean }): void;
 
 export const AU_ION_3D: { Na: { epsilon: number; sigma: number }; Cl: { epsilon: number; sigma: number } };
 export const AU_ION_2D: { Na: { epsilon: number; sigma: number }; Cl: { epsilon: number; sigma: number } };
@@ -678,6 +715,8 @@ export class PPPMForce {
 /** Real-space Coulomb pairs within kernel.rc for any Simulation, by cell list and minimum image. */
 export class CoulombPairForce {
     constructor(options: { kernel: DSFKernel | EwaldKernel; exclude?: ((i: number, j: number) => boolean) | null });
+    /** Scales special pairs by weights.coul; with an EwaldKernel only weights of 0 or 1. */
+    setSpecial(special: SpecialPairs | null, weights: { coul: number[] }): this;
     apply(store: ParticleStore, sim: Simulation): void;
     potentialEnergy(store: ParticleStore, sim: Simulation): number;
 }
@@ -791,11 +830,53 @@ export interface LJForceOptions {
     skin?: number;
 }
 
-export class LJForce {
-    constructor(options?: LJForceOptions);
+/** The shared engine of the species pair styles: per-pair table, cell or Verlet list, special-pair weights. */
+export class PairForce {
     skin: number;
     rebuilds: number;
+    /** The largest pair cutoff in Å. */
+    readonly maxCutoff: number;
+    /** Scales special pairs (levels 1 to 3) by weights.lj. */
+    setSpecial(special: SpecialPairs | null, weights: { lj: number[] }): this;
     apply(store: ParticleStore, sim: Simulation, context?: object): void;
+    potentialEnergy(store: ParticleStore, sim: Simulation): number;
+}
+export class LJForce extends PairForce {
+    constructor(options?: LJForceOptions);
+}
+/** V = A exp(-r/rho) - C/r^6, shifted to 0 at the cutoff; no mixing, so unlike pairs go in overrides. */
+export class BuckinghamForce extends PairForce {
+    constructor(options: { species?: Record<string, { A: number; rho: number; C: number }>; cutoff: number; overrides?: Record<string, { A: number; rho: number; C: number }>; skin?: number });
+}
+/** V = A exp(-kappa r)/r, shifted to 0 at the cutoff; A mixed geometrically. */
+export class YukawaForce extends PairForce {
+    constructor(options: { species?: Record<string, { A: number }>; kappa: number; cutoff: number; overrides?: Record<string, { A: number }>; skin?: number });
+}
+/** V = A (1 + cos(pi r/rc)); A mixed geometrically. */
+export class SoftForce extends PairForce {
+    constructor(options: { species?: Record<string, { A: number }>; cutoff: number; overrides?: Record<string, { A: number }>; skin?: number });
+}
+/** The 1-2, 1-3 and 1-4 neighbours along a bond graph: level(i, j) is 1 to 3 for those pairs, 0 otherwise. */
+export class SpecialPairs {
+    constructor(count: number, bonds: [number, number][]);
+    level(i: number, j: number): number;
+}
+/** E = K (r - r0)^2. Removing a particle from a simulation with bonded terms throws. */
+export class HarmonicBondForce {
+    constructor(options?: { bonds?: { i: number; j: number; K: number; r0: number }[] });
+    apply(store: ParticleStore, sim: Simulation): void;
+    potentialEnergy(store: ParticleStore, sim: Simulation): number;
+}
+/** LAMMPS FENE: -K R0^2/2 ln(1 - (r/R0)^2) plus WCA below 2^(1/6) sigma. */
+export class FENEBondForce {
+    constructor(options?: { bonds?: { i: number; j: number; K: number; R0: number; epsilon: number; sigma: number }[] });
+    apply(store: ParticleStore, sim: Simulation): void;
+    potentialEnergy(store: ParticleStore, sim: Simulation): number;
+}
+/** E = K (theta - theta0)^2 with theta0 in radians and j the vertex. */
+export class HarmonicAngleForce {
+    constructor(options?: { angles?: { i: number; j: number; k: number; K: number; theta0: number }[] });
+    apply(store: ParticleStore, sim: Simulation): void;
     potentialEnergy(store: ParticleStore, sim: Simulation): number;
 }
 
@@ -902,14 +983,18 @@ export interface MorseForceOptions {
     species?: Record<string, MorseParams>;
     /** Cutoff as a multiple of re (default 4). */
     cutoffMult?: number;
+    /** One cutoff in Å for every pair; overrides cutoffMult. */
+    cutoff?: number | null;
     /** Clamp distance as a multiple of re (default 0.3). */
     minDistMult?: number;
     overrides?: Record<string, MorseParams>;
+    /** Verlet list skin in Å (default 0). */
+    skin?: number;
 }
 
-export class MorseForce {
+/** Shifted to 0 at the cutoff. */
+export class MorseForce extends PairForce {
     constructor(options?: MorseForceOptions);
-    apply(store: ParticleStore, sim: Simulation, context?: object): void;
 }
 
 export class MouseForce {

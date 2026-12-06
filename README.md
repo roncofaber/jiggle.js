@@ -286,59 +286,98 @@ const lj = createSystem({
 });
 ```
 
-- `pair`: `lj/cut` (`cutoff`) or `lj/cut/coul/dsf` (`cutoff`, `coulCutoff`, `alpha`: damped shifted force Coulomb for charged species, which `lj/cut` rejects); `null` for no pair force.
+- `pair` (`null` for none):
+
+  | Style | Keys | Coefficients | Energy, shifted to 0 at the cutoff | Mixing |
+  |-------|------|--------------|------------------------------------|--------|
+  | `lj/cut` | `cutoff` | `epsilon`, `sigma` | `4 epsilon [(sigma/r)^12 - (sigma/r)^6]` | Lorentz-Berthelot |
+  | `lj/cut/coul/dsf` | `cutoff`, `coulCutoff`, `alpha` | `epsilon`, `sigma` | as `lj/cut`, plus damped shifted force Coulomb; the only built-in style for charged species | Lorentz-Berthelot |
+  | `buck` | `cutoff` | `A`, `rho`, `C` | `A exp(-r/rho) - C/r^6` | none: give every unlike pair in `pairs` |
+  | `yukawa` | `kappa`, `cutoff` | `A` (energy x length) | `A exp(-kappa r)/r` | geometric |
+  | `soft` | `cutoff` | `A` | `A [1 + cos(pi r/rc)]` (already 0 at rc) | geometric |
+  | `wca` | none | `epsilon`, `sigma` | `lj/cut` cut at `2^(1/6) sigma`: purely repulsive | Lorentz-Berthelot |
+  | `morse` | `cutoff` | `D0`, `alpha`, `r0` | `D0 [exp(-2 alpha (r - r0)) - 2 exp(-alpha (r - r0))]` | geometric `D0`, `alpha`; arithmetic `r0` |
+
 - `fixes`: `langevin` (`temperature`, `damp`), `nvt` (Nose-Hoover chain, `damp` is tau), `temp/berendsen`, `andersen` (`temperature`, `nu` in 1/fs; not a LAMMPS fix style).
 - Differences from LAMMPS: `lj/cut` is shifted so the energy is zero at the cutoff (LAMMPS `pair_modify shift yes`), so `energy().potential` differs from an unshifted LAMMPS `pe` by a constant; a non-periodic side (`f`) reflects atoms, like `fix wall/reflect`, instead of losing them; a pair cutoff plus the neighbor skin must stay under half of every periodic box length.
 - `velocity` draws Maxwell-Boltzmann velocities, zeroes the total momentum and rescales so `sim.temperature()` equals the target.
 - `sim.energy()` returns `{ kinetic, potential, total }` in kcal/mol, the potential summed over the enabled forces that have one; `sim.kineticEnergy()` stays in the internal amu Å²/fs².
-- A species takes `mass`, `q` and the per-species coefficients of the pair style (`epsilon` and `sigma` for the built-ins); `forceField.pairs` entries take the same coefficients. With `pair: null` only `mass` and `q`.
+- A species takes `mass`, `q` and the per-species coefficients of the pair style; `forceField.pairs` entries take the same coefficients. With `pair: null` only `mass` and `q`.
+
+### Bonds and angles
+
+Bonded terms follow a LAMMPS data file: a style per kind, coefficients per type in `forceField.bonds` and `forceField.angles`, and lists of `[type, atoms...]` with indices into an explicit `atoms` array. Pairs one, two and three bonds apart (1-2, 1-3, 1-4) are weighted by `special: { lj, coul }`, as `special_bonds`; the default `[0, 0, 0]` leaves them out of the pair forces. Bonded forces use the minimum image, and removing a particle from such a simulation throws, since the terms refer to atoms by index.
+
+| Kind | Style | Coefficients | Energy |
+|------|-------|--------------|--------|
+| `bond` | `harmonic` | `K` (energy/length²), `r0` | `K (r - r0)^2` (LAMMPS's, without 1/2) |
+| `bond` | `fene` | `K`, `R0`, `epsilon`, `sigma` | `-K R0^2/2 ln(1 - (r/R0)^2)` plus WCA below `2^(1/6) sigma` |
+| `angle` | `harmonic` | `K` (energy), `theta0` (degrees) | `K (theta - theta0)^2`, the vertex the middle atom |
+
+Kremer-Grest bead-spring chains in reduced units:
+
+```js
+import { createSystem } from 'jiggle.js';
+
+// Kremer-Grest bead-spring chains in reduced units: WCA beads, FENE bonds, a weak bending stiffness.
+const chains = 8, beads = 20, atoms = [], bonds = [], angles = [];
+for (let c = 0; c < chains; c++) for (let b = 0; b < beads; b++) {
+    const n = atoms.length;
+    atoms.push({ species: 'M', x: 2 + 0.97 * b, y: 2 + 3 * c });
+    if (b > 0) bonds.push(['backbone', n - 1, n]);
+    if (b > 1) angles.push(['bend', n - 2, n - 1, n]);
+}
+const sim = createSystem({
+    units: 'lj',
+    box: { width: 30, height: 30 },
+    timestep: 0.005,
+    forceField: { M: { mass: 1, epsilon: 1, sigma: 1 }, bonds: { backbone: { K: 30, R0: 1.5, epsilon: 1, sigma: 1 } }, angles: { bend: { K: 1, theta0: 180 } } },
+    atoms, pair: { style: 'wca' },
+    bond: { style: 'fene' }, bonds, angle: { style: 'harmonic' }, angles,
+    special: { lj: [1, 1, 1] },
+    velocity: { temperature: 1, seed: 1 },
+});
+```
 
 ### Adding styles
 
-Pair and fix styles are looked up by name in two registries, and the built-ins are registered the same way, so a style of your own is used exactly like them. `registerPairStyle(name, { keys, species, coulomb, make })` declares the pair command's keys and the per-species coefficients with their dimensions (`'length'`, `'energy'`, ... as in `createUnits`, or `null`), and whether the style handles charges. `createSystem` rejects keys and coefficients the style does not declare, converts them from the input's units style, and calls `make(params, { sim, species, pairs, neighbor, checkCutoff })` with everything in internal real units (`params` is the pair input without `style`, `pairs` the cross terms keyed `'A-B'`, `checkCutoff(name, rc)` throws when `rc` plus the skin reaches half a periodic length). `make` validates the values and returns a force or an array of forces. `registerFixStyle(name, { keys, make })` works the same way, with `make(params, { sim, rng, style })` returning one force. Registering a name twice throws unless the third argument is `{ replace: true }`.
+Pair, fix, bond and angle styles are looked up by name in registries, and the built-ins are registered the same way, so a style of your own is used exactly like them. `registerPairStyle(name, { keys, species, coulomb, make })` declares the pair command's keys and the per-species coefficients with their dimensions (`'length'`, `'energy'`, ... as in `createUnits`, or `null`), and whether the style handles charges. `createSystem` rejects keys and coefficients the style does not declare, converts them from the input's units style, and calls `make(params, { sim, species, pairs, neighbor, checkCutoff })` with everything in internal real units (`params` is the pair input without `style`, `pairs` the cross terms keyed `'A-B'`, `checkCutoff(name, rc)` throws when `rc` plus the skin reaches half a periodic length). `make` validates the values and returns a force or an array of forces. `registerFixStyle(name, { keys, make })` works the same way, with `make(params, { sim, rng, style })` returning one force. `registerBondStyle(name, { keys, coeffs, make })` and `registerAngleStyle` declare the per-type coefficients and get `make(params, { sim, types, bonds })` (or `angles`), each entry `{ type, i, j[, k], ...coefficients }`. Dimensions may be expressions such as `'energy/length^2'`. Registering a name twice throws unless the third argument is `{ replace: true }`. A pair force that should honour `special` defines `setSpecial(special, { lj, coul })`; `createSystem` throws if bonds make it needed and the force lacks it.
 
-A force is any object with `apply(store, sim)`, which adds forces in kcal/(mol Å) to `store.fx` and `store.fy`, and optionally `potentialEnergy(store, sim)` in kcal/mol for `sim.energy()`. The LAMMPS `soft` pair style, brute force for brevity:
+A force is any object with `apply(store, sim)`, which adds forces in kcal/(mol Å) to `store.fx` and `store.fy`, and optionally `potentialEnergy(store, sim)` in kcal/mol for `sim.energy()`. A species pair style is easiest as a `PairForce`, which brings mixing, explicit pairs, the cell and Verlet lists and special weights; the style supplies its per-pair entry, `force(entry, r2)` (the force over r) and `energy(entry, r2)`. The LAMMPS `gauss` pair style:
 
 ```js
-import { createSystem, registerPairStyle } from 'jiggle.js';
+import { createSystem, registerPairStyle, PairForce } from 'jiggle.js';
 
-// LAMMPS pair_style soft: E = A (1 + cos(pi r / rc)), A per species mixed geometrically or set per pair
-registerPairStyle('soft', {
+// LAMMPS pair_style gauss: E = -A exp(-B r^2), shifted to zero at the cutoff
+class GaussForce extends PairForce {
+    constructor({ species, overrides, cutoff }) {
+        super({
+            species, overrides,
+            mix: (a, b) => ({ A: Math.sqrt(a.A * b.A), B: (a.B + b.B) / 2 }),
+            cutoff: () => cutoff,
+            entry: (p, rc) => ({ A: p.A, B: p.B, shift: -p.A * Math.exp(-p.B * rc * rc) }),
+        });
+    }
+    force(p, r2) { return -2 * p.A * p.B * Math.exp(-p.B * r2); }   // force over r
+    energy(p, r2) { return -p.A * Math.exp(-p.B * r2) - p.shift; }
+}
+
+registerPairStyle('gauss', {
     keys: { cutoff: 'length' },
-    species: { A: 'energy' },
-    make({ cutoff: rc }, { sim, species, pairs }) {
-        const A = (a, b) => (pairs[`${a}-${b}`] ?? pairs[`${b}-${a}`])?.A ?? Math.sqrt(species[a].A * species[b].A);
-        const each = (store, visit) => {
-            const { x, y, species: sp, count } = store;
-            for (let i = 0; i < count; i++) for (let j = i + 1; j < count; j++) {
-                const [dx, dy] = sim.boundary.minImage(x[i] - x[j], y[i] - y[j], sim);
-                const r = Math.hypot(dx, dy);
-                if (r > 0 && r < rc) visit(i, j, dx, dy, r, A(sp[i], sp[j]));
-            }
-        };
-        return {
-            apply(store) {
-                each(store, (i, j, dx, dy, r, a) => {
-                    const f = a * Math.PI / rc * Math.sin(Math.PI * r / rc) / r;
-                    store.fx[i] += f * dx; store.fy[i] += f * dy; store.fx[j] -= f * dx; store.fy[j] -= f * dy;
-                });
-            },
-            potentialEnergy(store) {
-                let e = 0;
-                each(store, (i, j, dx, dy, r, a) => { e += a * (1 + Math.cos(Math.PI * r / rc)); });
-                return e;
-            },
-        };
+    species: { A: 'energy', B: 'length^-2' },
+    make({ cutoff }, { species, pairs, checkCutoff }) {
+        checkCutoff('pair cutoff', cutoff);
+        return new GaussForce({ species, overrides: pairs, cutoff });
     },
 });
 
 const sim = createSystem({
     units: 'metal',
-    box: { width: 30, height: 30 },
+    box: { width: 40, height: 40 },
     timestep: 0.002,
-    forceField: { A: { mass: 40, A: 0.05 }, B: { mass: 80, A: 0.1 }, pairs: { 'A-B': { A: 0.02 } } },
-    atoms: { A: 40, B: 40 },
-    pair: { style: 'soft', cutoff: 3 },
+    forceField: { A: { mass: 40, A: 0.02, B: 0.3 }, B: { mass: 80, A: 0.04, B: 0.2 }, pairs: { 'A-B': { A: 0.01, B: 0.25 } } },
+    atoms: { A: 60, B: 60 },
+    pair: { style: 'gauss', cutoff: 8 },
     velocity: { temperature: 300, seed: 1 },
 });
 ```
@@ -434,7 +473,7 @@ function loop(now) {
 
 ### Forces by LAMMPS category
 
-The sources follow LAMMPS's categories: `src/pair`, `src/bond`, `src/kspace`, `src/fix`, `src/compute` and `src/boundary`, with the non-physical demo forces in `src/effects`. Everything is exported from the package root; the folders matter only for deep imports (see [Source layout](#source-layout)).
+The sources follow LAMMPS's categories: `src/pair`, `src/bond`, `src/angle`, `src/kspace`, `src/fix`, `src/compute` and `src/boundary`, with the non-physical demo forces in `src/effects`. Everything is exported from the package root; the folders matter only for deep imports (see [Source layout](#source-layout)).
 
 #### pair (`src/pair`)
 
@@ -485,11 +524,19 @@ sim.addForce(coulomb);
 
 ##### MorseForce
 
-Morse pair potential, same species/mixing API: `{ De, re, a }` per species, `overrides` for cross terms, `cutoffMult` (default `4`, as a multiple of `re`) and `minDistMult` (default `0.3`, of `re`).
+Morse pair potential, same species/mixing API: `{ De, re, a }` per species, `overrides` for cross terms, `cutoffMult` (default `4`, as a multiple of `re`) or `cutoff` (Å), `minDistMult` (default `0.3`, of `re`) and `skin`.
+
+##### PairForce and the other species pair styles
+
+`LJForce` and `MorseForce` are built on `PairForce`, which holds the per-pair table (species coefficients, a mixing rule, `overrides`), the cell list or Verlet list (`skin`) and the special-pair weights (`setSpecial(special, { lj })`); every one of them shifts its energy to zero at the cutoff. The same base carries `BuckinghamForce({ species: { X: { A, rho, C } }, cutoff, overrides })` (no mixing rule: unlike pairs go in `overrides`), `YukawaForce({ species: { X: { A } }, kappa, cutoff })` and `SoftForce({ species: { X: { A } }, cutoff })`, the forces of the `buck`, `yukawa` and `soft` styles; `wca` is an `LJForce` with `cutoffMult: 2 ** (1 / 6)`.
 
 ##### Others
 
 `CoulombPairForce({ kernel })` (real-space Coulomb pairs for any `Simulation`, with a `DSFKernel` or `EwaldKernel`), `PackedPairForce` (the water slab's cell-sorted Verlet-list Coulomb and Lennard-Jones evaluation).
+
+#### bond and angle (`src/bond`, `src/angle`)
+
+`HarmonicBondForce({ bonds: [{ i, j, K, r0 }] })`, `FENEBondForce({ bonds: [{ i, j, K, R0, epsilon, sigma }] })` and `HarmonicAngleForce({ angles: [{ i, j, k, K, theta0 }] })` (theta0 in radians here, j the vertex), the forces of the built-in bond and angle styles; `SpecialPairs(count, bonds)` (in `src/core`) lists the 1-2, 1-3 and 1-4 pairs of a bond graph for `setSpecial`.
 
 #### kspace (`src/kspace`)
 
@@ -691,9 +738,9 @@ npm run demo      # serve the demos on :3000
 
 | Folder | Holds |
 |--------|-------|
-| `src/core` | `Simulation`, `ParticleStore`, `SimulationClock` |
+| `src/core` | `Simulation`, `ParticleStore`, `SimulationClock`, `SpecialPairs` |
 | `src/input` | `createSystem`, the style registries and the built-in styles |
-| `src/pair`, `src/kspace`, `src/bond`, `src/fix`, `src/compute`, `src/boundary` | The building blocks, by LAMMPS category |
+| `src/pair`, `src/kspace`, `src/bond`, `src/angle`, `src/fix`, `src/compute`, `src/boundary` | The building blocks, by LAMMPS category |
 | `src/scenes` | Ready-made scenes (water slab, electrode slab) and their force fields |
 | `src/effects` | Non-physical demo forces |
 | `src/renderers`, `src/mount` | Drawing, and running a scene on a canvas with its worker |
