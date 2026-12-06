@@ -3,11 +3,12 @@ import { loadScene } from './registry.js';
 
 export const HOST_MARK = 'jiggle-host';
 
-// True only in a dedicated worker that mount started with the marker in its URL, so importing jiggle anywhere else,
-// including a user's own worker, installs nothing.
-export function isHostScope(scope) {
+// True only in a dedicated worker, for the copy of jiggle that mount started it with (its own URL carries the marker):
+// importing jiggle anywhere else, including a user's own worker or a scene module inside the host worker, installs
+// nothing.
+export function isHostScope(scope, url = import.meta.url) {
     return !!scope && typeof scope.importScripts === 'function' && typeof scope.postMessage === 'function'
-        && !('document' in scope) && scope.location?.hash === '#' + HOST_MARK;
+        && !('document' in scope) && new URL(url).hash === '#' + HOST_MARK;
 }
 
 export function installHost(scope) {

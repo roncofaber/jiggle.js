@@ -5,11 +5,12 @@ import { isHostScope } from '../src/mount/host.js';
 
 const FIXTURE = new URL('./fixtures/recordingScene.js', import.meta.url).href;
 
-test('the worker host installs only in a dedicated worker started with the jiggle-host marker', () => {
-    const worker = hash => ({ importScripts() {}, postMessage() {}, location: { hash } });
-    assert.equal(isHostScope(worker('#jiggle-host')), true);
-    assert.equal(isHostScope(worker('')), false);
-    assert.equal(isHostScope({ ...worker('#jiggle-host'), document: {} }), false);
+test('the worker host installs only from the copy of jiggle a dedicated worker was started with, marked jiggle-host', () => {
+    const worker = { importScripts() {}, postMessage() {}, location: { hash: '#jiggle-host' } };
+    const marked = 'https://example.org/jiggle.esm.js#jiggle-host', plain = 'https://example.org/jiggle.esm.js';
+    assert.equal(isHostScope(worker, marked), true);
+    assert.equal(isHostScope(worker, plain), false, 'a second copy imported by a scene module');
+    assert.equal(isHostScope({ ...worker, document: {} }, marked), false);
     assert.equal(isHostScope(globalThis), false);
 });
 
