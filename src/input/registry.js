@@ -4,6 +4,9 @@ const pairStyles = new Map();
 const fixStyles = new Map();
 const bondStyles = new Map();
 const angleStyles = new Map();
+const latticeStyles = new Map();
+const modelStyles = new Map();
+const sweepStyles = new Map();
 
 function register(map, fn, name, spec, { replace = false } = {}) {
     if (typeof name !== 'string' || !name) throw new RangeError(`${fn}: the name must be a non-empty string`);
@@ -31,6 +34,23 @@ export function registerAngleStyle(name, spec, options) {
     rejectUnknown(`registerAngleStyle '${name}'`, spec ?? {}, ['keys', 'coeffs', 'make']);
     register(angleStyles, 'registerAngleStyle', name, spec && { keys: spec.keys ?? {}, coeffs: spec.coeffs ?? {}, make: spec.make }, options);
 }
+
+const simple = (map, fn) => (name, spec, options) => {
+    rejectUnknown(`${fn} '${name}'`, spec ?? {}, ['keys', 'make']);
+    register(map, fn, name, spec && { keys: spec.keys ?? {}, make: spec.make }, options);
+};
+
+// Lattice Monte Carlo styles for createLattice: make(params) returns a Lattice, make(params, { lattice }) a model,
+// make(params, { model }) a sweep function.
+export const registerLatticeStyle = simple(latticeStyles, 'registerLatticeStyle');
+export const registerModelStyle = simple(modelStyles, 'registerModelStyle');
+export const registerSweepStyle = simple(sweepStyles, 'registerSweepStyle');
+export const latticeStyle = name => latticeStyles.get(name);
+export const modelStyle = name => modelStyles.get(name);
+export const sweepStyle = name => sweepStyles.get(name);
+export const latticeStyleNames = () => [...latticeStyles.keys()];
+export const modelStyleNames = () => [...modelStyles.keys()];
+export const sweepStyleNames = () => [...sweepStyles.keys()];
 
 export const bondStyle = name => bondStyles.get(name);
 export const angleStyle = name => angleStyles.get(name);

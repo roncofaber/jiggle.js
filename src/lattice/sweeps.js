@@ -1,0 +1,61 @@
+import { positiveInt } from '../utils/validate.js';
+
+// Sweep styles: make(params, { model }) returns sweep(sim), which attempts as many moves as there are sites and
+// adds the energy change of every accepted move to sim.rawEnergy.
+
+export function metropolis() {
+    return sim => {
+        const { state, bias, model, random } = sim;
+        const n = state.length, beta = 1 / sim.kT;
+        let e = 0;
+        for (let k = 0; k < n; k++) {
+            const i = Math.floor(random() * n);
+            const v = model.propose(state, i, random);
+            const d = model.delta(state, i, v, bias);
+            if (d <= 0 || random() < Math.exp(-beta * d)) { state[i] = v; e += d; }
+        }
+        sim.rawEnergy += e;
+    };
+}
+
+// Wolff clusters grow over bonds alone, with p = 1 - exp(-(pair(a, b) - pair(a, a))/kT); the flip is then accepted
+// with the Metropolis probability of the site energies, which keeps fields and the bias exact. One sweep is a fixed
+// number of clusters: stopping once the flipped sites reach N would sample size-biased states.
+export function wolff({ clusters = 1 }, { model }) {
+    positiveInt("sweep 'wolff' clusters", clusters);
+    if (!model.clusterMoves) throw new RangeError(`sweep 'wolff' needs a model with cluster moves (ising, potts), not ${model.constructor.name}`);
+    const [a, b] = model.values;
+    if (model.pair(a, b) - model.pair(a, a) < 0) throw new RangeError("sweep 'wolff' needs a ferromagnetic coupling (J >= 0)");
+    const n = model.lattice.count;
+    const mark = new Int32Array(n), members = new Int32Array(n);
+    let stamp = 0;
+    return sim => {
+        const { state, bias, random } = sim;
+        const { offsets, neighbors } = model.lattice;
+        const kT = sim.kT;
+        let e = 0;
+        for (let c = 0; c < clusters; c++) {
+            const seed = Math.floor(random() * n);
+            const old = state[seed], nv = model.propose(state, seed, random);
+            const p = 1 - Math.exp(-(model.pair(old, nv) - model.pair(old, old)) / kT);
+            if (++stamp === 0x7fffffff) { mark.fill(0); stamp = 1; }
+            mark[seed] = stamp; members[0] = seed;
+            let size = 1, dField = 0;
+            for (let q = 0; q < size; q++) {
+                const i = members[q];
+                dField += model.site(i, nv, bias) - model.site(i, old, bias);
+                for (let k = offsets[i], end = offsets[i + 1]; k < end; k++) {
+                    const j = neighbors[k];
+                    if (mark[j] !== stamp && state[j] === old && random() < p) { mark[j] = stamp; members[size++] = j; }
+                }
+            }
+            if (dField > 0 && random() >= Math.exp(-dField / kT)) continue;
+            for (let q = 0; q < size; q++) {
+                const i = members[q];
+                e += model.delta(state, i, nv, bias);
+                state[i] = nv;
+            }
+        }
+        sim.rawEnergy += e;
+    };
+}

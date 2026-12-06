@@ -10,7 +10,8 @@ export { BondedForce }        from './core/BondedForce.js';
 
 // input
 export { createSystem }       from './input/createSystem.js';
-export { registerPairStyle, registerFixStyle, registerBondStyle, registerAngleStyle } from './input/registry.js';
+export { registerPairStyle, registerFixStyle, registerBondStyle, registerAngleStyle, registerLatticeStyle, registerModelStyle, registerSweepStyle } from './input/registry.js';
+export { createLattice }      from './input/createLattice.js';
 
 // pair
 export { LJForce }            from './pair/LJForce.js';
