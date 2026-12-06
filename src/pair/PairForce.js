@@ -1,0 +1,187 @@
+import { pairKey, normalizePairs } from '../utils/mixingRules.js';
+import { CellGrid }                from '../utils/CellGrid.js';
+
+// The shared engine of the species pair styles: a table of per-pair entries built from species coefficients, a
+// mixing rule and explicit pairs, a cell list (or a Verlet list with skin > 0), and special-pair weights. A style
+// passes entry(raw, rc) to the constructor and defines force(entry, r2), the force over r, and energy(entry, r2);
+// both are only called for 0 < r2 < entry.rc2.
+export class PairForce {
+    constructor({ species = {}, overrides = {}, mix, cutoff, entry, skin = 0 }) {
+        if (!Number.isFinite(skin) || skin < 0) throw new RangeError('skin must be finite and non-negative');
+        const names = Object.keys(species);
+        const n     = names.length;
+        overrides   = normalizePairs(overrides, names);
+
+        this._si = Object.fromEntries(names.map((s, i) => [s, i]));
+        this._n  = n;
+        this._fp = new Array(n * n).fill(null);
+        let maxRc = 0;
+        for (let i = 0; i < n; i++) {
+            for (let j = i; j < n; j++) {
+                const key = pairKey(names[i], names[j]);
+                const raw = key in overrides ? overrides[key] : mix(species[names[i]], species[names[j]], names[i], names[j]);
+                const rc  = cutoff(raw);
+                if (rc > maxRc) maxRc = rc;
+                const e = entry(raw, rc);
+                e.rc2 = rc * rc;
+                this._fp[i * n + j] = e;
+                this._fp[j * n + i] = e;
+            }
+        }
+
+        this._maxRc   = maxRc;
+        this._typeOf  = null;
+        this._grid    = new CellGrid();
+        this._special = null;
+        this._weights = null;
+
+        this.skin     = skin;
+        this.rebuilds = 0;
+        this._pi      = null;
+        this._pj      = null;
+        this._pairs   = 0;
+        this._ref     = null;
+        this._stale   = true;
+        this._lastN   = -1;
+        this._lastW   = 0;
+        this._lastH   = 0;
+        this._lastSkin = 0;
+    }
+
+    // special: a SpecialPairs (or anything with level(i, j) giving 0 for ordinary pairs and 1 to 3 for 1-2, 1-3 and
+    // 1-4 pairs); weights: the factors of those three levels.
+    setSpecial(special, weights) {
+        this._special = special;
+        this._weights = special ? [1, ...weights] : null;
+        return this;
+    }
+
+    // Swap-remove reorders indices, so a stored pair list would point at the wrong particles.
+    onRemove() { this._stale = true; }
+
+    _needsRebuild(store, sim, periodic) {
+        const { count } = store;
+        if (this._stale || count !== this._lastN || sim.width !== this._lastW || sim.height !== this._lastH || this.skin !== this._lastSkin) return true;
+        const { x, y } = store;
+        const ref = this._ref;
+        const lim = 0.25 * this.skin * this.skin;
+        const bc  = sim.boundary;
+        for (let k = 0; k < count; k++) {
+            let dx = x[k] - ref[2 * k];
+            let dy = y[k] - ref[2 * k + 1];
+            if (periodic) { const mi = bc.minImage(dx, dy, sim); dx = mi[0]; dy = mi[1]; }
+            if (dx * dx + dy * dy > lim) return true;
+        }
+        return false;
+    }
+
+    _buildPairs(store, sim, periodic) {
+        const { x, y, count } = store;
+        const bc   = sim.boundary;
+        const rl   = this._maxRc + this.skin;
+        const rl2  = rl * rl;
+        if (!this._ref || this._ref.length < 2 * count) this._ref = new Float64Array(2 * count);
+        for (let k = 0; k < count; k++) { this._ref[2 * k] = x[k]; this._ref[2 * k + 1] = y[k]; }
+
+        let n = 0;
+        this._grid.build(store, rl, sim.width, sim.height);
+        this._grid.forEachPair(count, (i, j) => {
+            let dx = x[i] - x[j];
+            let dy = y[i] - y[j];
+            if (periodic) { const mi = bc.minImage(dx, dy, sim); dx = mi[0]; dy = mi[1]; }
+            if (dx * dx + dy * dy >= rl2) return;
+            if (!this._pi || n >= this._pi.length) {
+                const cap = this._pi ? this._pi.length * 2 : 4096;
+                const pi = new Int32Array(cap), pj = new Int32Array(cap);
+                if (this._pi) { pi.set(this._pi); pj.set(this._pj); }
+                this._pi = pi; this._pj = pj;
+            }
+            this._pi[n] = i; this._pj[n] = j; n++;
+        }, periodic);
+
+        this._pairs = n;
+        this._stale = false;
+        this._lastN = count;
+        this._lastW = sim.width;
+        this._lastH = sim.height;
+        this._lastSkin = this.skin;
+        this.rebuilds++;
+    }
+
+    _types(store) {
+        const { species, count } = store, si = this._si;
+        if (!this._typeOf || this._typeOf.length < count) this._typeOf = new Int32Array(count);
+        const typeOf = this._typeOf;
+        for (let k = 0; k < count; k++) typeOf[k] = si[species[k]] ?? -1;
+        return typeOf;
+    }
+
+    potentialEnergy(store, sim) {
+        const { _fp: fp, _n: n, _maxRc: maxRc, _special: special, _weights: w } = this;
+        const { x, y, count } = store;
+        const bc       = sim?.boundary;
+        const periodic = bc?.isPeriodic ?? false;
+        const typeOf   = this._types(store);
+        let   pe       = 0;
+        this._grid.build(store, maxRc, sim.width, sim.height);
+        this._grid.forEachPair(count, (i, j) => {
+            const ti = typeOf[i]; if (ti < 0) return;
+            const tj = typeOf[j]; if (tj < 0) return;
+            const p  = fp[ti * n + tj]; if (!p) return;
+            let dx = x[i] - x[j];
+            let dy = y[i] - y[j];
+            if (periodic) { const mi = bc.minImage(dx, dy, sim); dx = mi[0]; dy = mi[1]; }
+            const d2 = dx * dx + dy * dy;
+            if (d2 === 0 || d2 >= p.rc2) return;
+            if (special) {
+                const s = w[special.level(i, j)];
+                if (s !== 0) pe += s * this.energy(p, d2);
+                return;
+            }
+            pe += this.energy(p, d2);
+        }, periodic);
+        return pe;
+    }
+
+    apply(store, sim) {
+        const { _fp: fp, _n: n, _maxRc: maxRc, _special: special, _weights: w } = this;
+        const { x, y, fx, fy, count } = store;
+        const bc       = sim?.boundary;
+        const periodic = bc?.isPeriodic ?? false;
+        const typeOf   = this._types(store);
+
+        const pair = (i, j) => {
+            const ti = typeOf[i]; if (ti < 0) return;
+            const tj = typeOf[j]; if (tj < 0) return;
+            const p  = fp[ti * n + tj]; if (!p) return;
+
+            let dx = x[i] - x[j];
+            let dy = y[i] - y[j];
+            if (periodic) {
+                const mi = bc.minImage(dx, dy, sim);
+                dx = mi[0]; dy = mi[1];
+            }
+            const d2 = dx * dx + dy * dy;
+            if (d2 === 0 || d2 >= p.rc2) return;
+
+            let f = this.force(p, d2);
+            if (special) {
+                const s = w[special.level(i, j)];
+                if (s === 0) return;
+                f *= s;
+            }
+            fx[i] += f * dx;  fy[i] += f * dy;
+            fx[j] -= f * dx;  fy[j] -= f * dy;
+        };
+
+        if (this.skin > 0) {
+            if (this._needsRebuild(store, sim, periodic)) this._buildPairs(store, sim, periodic);
+            const pi = this._pi, pj = this._pj;
+            for (let k = 0, m = this._pairs; k < m; k++) pair(pi[k], pj[k]);
+            return;
+        }
+
+        this._grid.build(store, maxRc, sim.width, sim.height);
+        this._grid.forEachPair(count, pair, periodic);
+    }
+}
