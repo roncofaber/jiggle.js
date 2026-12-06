@@ -16,6 +16,21 @@ export class ParticleStore {
         this.charge  = new Float64Array(capacity);
         this.fixed   = new Uint8Array(capacity);
         this.species = new Array(capacity).fill('');
+        this.properties = {};
+        this._props     = [];
+    }
+
+    // A per-atom typed array at properties[name], as LAMMPS fix property/atom: 'float' (Float64Array) or 'int'
+    // (Int32Array), set to value for atoms already stored and for added atoms whose descriptor does not give one.
+    addProperty(name, { type = 'float', value = 0 } = {}) {
+        if (typeof name !== 'string' || !/^[A-Za-z_]\w*$/.test(name)) throw new RangeError(`addProperty: name must be an identifier, got ${JSON.stringify(name)}`);
+        if (name in this) throw new RangeError(`addProperty: '${name}' is taken by the store`);
+        if (Object.hasOwn(this.properties, name)) throw new RangeError(`addProperty: property '${name}' already exists`);
+        const Array_ = { float: Float64Array, int: Int32Array }[type];
+        if (!Array_) throw new RangeError(`addProperty '${name}': type must be 'float' or 'int', got ${JSON.stringify(type)}`);
+        if (!Number.isFinite(value) || (type === 'int' && !Number.isInteger(value))) throw new RangeError(`addProperty '${name}': value must be a finite ${type === 'int' ? 'integer' : 'number'}`);
+        this._props.push({ name, value });
+        return (this.properties[name] = new Array_(this._cap).fill(value));
     }
 
     _grow() {
@@ -31,12 +46,14 @@ export class ParticleStore {
         this.mass    = grow(this.mass);
         this.charge  = grow(this.charge);
         this.fixed   = grow(this.fixed);
+        for (const { name } of this._props) this.properties[name] = grow(this.properties[name]);
         this.species.length = cap2;
         this.species.fill('', this._cap);
         this._cap = cap2;
     }
 
-    add({ x, y, vx = 0, vy = 0, radius = 2, mass = 1.0, charge = 0, fixed = false, species = 'default' }) {
+    add(descriptor) {
+        const { x, y, vx = 0, vy = 0, radius = 2, mass = 1.0, charge = 0, fixed = false, species = 'default' } = descriptor;
         if (this.count >= this._cap) this._grow();
         const i         = this.count++;
         this.x[i]       = x;
@@ -50,6 +67,7 @@ export class ParticleStore {
         this.charge[i]  = charge;
         this.fixed[i]   = fixed;
         this.species[i] = species;
+        for (const { name, value } of this._props) this.properties[name][i] = descriptor[name] ?? value;
         return i;
     }
 
@@ -68,6 +86,7 @@ export class ParticleStore {
         this.charge[i]  = this.charge[last];
         this.fixed[i]   = this.fixed[last];
         this.species[i] = this.species[last];
+        for (const { name } of this._props) this.properties[name][i] = this.properties[name][last];
     }
 
     resetForces() {

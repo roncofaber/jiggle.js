@@ -6,8 +6,11 @@ import { SpecialPairs }            from '../core/SpecialPairs.js';
 // mixing rule and explicit pairs, a cell list (or a Verlet list with skin > 0), and special-pair weights. A style
 // passes entry(raw, rc) to the constructor and defines force(entry, r2), the force over r, and energy(entry, r2);
 // both are only called for 0 < r2 < entry.rc2. entry also gets the pair's name ('A-B') for error messages.
+// With indexed: true both also get the atoms' indices (entry, r2, i, j), so a style can read per-atom values
+// (store.properties), fetching the arrays in an apply/potentialEnergy override before calling super since growing
+// the store replaces them; the indices are opt-in because passing them slows the cell-list loop by a few percent.
 export class PairForce {
-    constructor({ species = {}, overrides = {}, mix, cutoff, entry, skin = 0 }) {
+    constructor({ species = {}, overrides = {}, mix, cutoff, entry, skin = 0, indexed = false }) {
         if (!Number.isFinite(skin) || skin < 0) throw new RangeError('skin must be finite and non-negative');
         const names = Object.keys(species);
         const n     = names.length;
@@ -31,6 +34,7 @@ export class PairForce {
         }
 
         this._maxRc   = maxRc;
+        this._indexed = indexed;
         this._typeOf  = null;
         this._grid    = new CellGrid();
         this._special = null;
@@ -124,7 +128,7 @@ export class PairForce {
     }
 
     potentialEnergy(store, sim) {
-        const { _fp: fp, _n: n, _maxRc: maxRc, _special: special, _weights: w } = this;
+        const { _fp: fp, _n: n, _maxRc: maxRc, _special: special, _weights: w, _indexed: indexed } = this;
         const { x, y, count } = store;
         const bc       = sim?.boundary;
         const periodic = bc?.isPeriodic ?? false;
@@ -142,16 +146,16 @@ export class PairForce {
             if (d2 === 0 || d2 >= p.rc2) return;
             if (special) {
                 const s = w[special.level(i, j)];
-                if (s !== 0) pe += s * this.energy(p, d2);
+                if (s !== 0) pe += s * (indexed ? this.energy(p, d2, i, j) : this.energy(p, d2));
                 return;
             }
-            pe += this.energy(p, d2);
+            pe += indexed ? this.energy(p, d2, i, j) : this.energy(p, d2);
         }, periodic);
         return pe;
     }
 
     apply(store, sim) {
-        const { _fp: fp, _n: n, _maxRc: maxRc, _special: special, _weights: w } = this;
+        const { _fp: fp, _n: n, _maxRc: maxRc, _special: special, _weights: w, _indexed: indexed } = this;
         const { x, y, fx, fy, count } = store;
         const bc       = sim?.boundary;
         const periodic = bc?.isPeriodic ?? false;
@@ -171,7 +175,7 @@ export class PairForce {
             const d2 = dx * dx + dy * dy;
             if (d2 === 0 || d2 >= p.rc2) return;
 
-            let f = this.force(p, d2);
+            let f = indexed ? this.force(p, d2, i, j) : this.force(p, d2);
             if (special) {
                 const s = w[special.level(i, j)];
                 if (s === 0) return;

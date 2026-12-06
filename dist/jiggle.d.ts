@@ -45,8 +45,12 @@ export class ParticleStore {
     charge: Float64Array;
     fixed: Uint8Array;
     species: string[];
-    /** Defaults: velocities 0, radius 2 Å, mass 1 amu, charge 0, fixed false, species 'default'. Returns the index. */
-    add(descriptor: ParticleDescriptor): number;
+    /** Per-atom arrays made by addProperty, keyed by name; replaced when the store grows. */
+    properties: Record<string, Float64Array | Int32Array>;
+    /** A per-atom array, as LAMMPS fix property/atom; type 'float' (default) or 'int', value (default 0) for atoms already stored and for added atoms whose descriptor does not set it. */
+    addProperty(name: string, options?: { type?: 'float' | 'int'; value?: number }): Float64Array | Int32Array;
+    /** Defaults: velocities 0, radius 2 Å, mass 1 amu, charge 0, fixed false, species 'default', each property its value. Returns the index. */
+    add(descriptor: ParticleDescriptor & { [property: string]: unknown }): number;
     remove(index: number): void;
     resetForces(): void;
 }
@@ -485,7 +489,8 @@ export function createWaterSlab(options: WaterSlabOptions): WaterSlabScene;
 
 /** mass and q, plus the pair style's per-species coefficients (epsilon and sigma for the built-ins). */
 export interface SystemSpecies { mass: number; q?: number; epsilon?: number; sigma?: number; [coefficient: string]: number | undefined }
-export interface SystemAtom { species: string; x: number; y: number; vx?: number; vy?: number }
+/** Declared properties may be set per atom. */
+export interface SystemAtom { species: string; x: number; y: number; vx?: number; vy?: number; [property: string]: number | string | undefined }
 export type SystemFix =
     | { style: 'langevin' | 'nvt' | 'temp/berendsen'; temperature: number; damp: number }
     | { style: 'andersen'; temperature: number; nu: number }
@@ -524,6 +529,8 @@ export interface SystemInput {
     /** Verlet list skin in the style's length; default 0. */
     neighbor?: { skin?: number };
     velocity?: { temperature: number; seed?: number };
+    /** Per-atom properties (store.properties), made before the atoms are placed; explicit atoms may set them. Unitless. */
+    properties?: { [name: string]: { type?: 'float' | 'int'; value?: number } };
     fixes?: SystemFix[];
     seed?: number;
 }
@@ -975,12 +982,14 @@ export interface PairForceOptions<C = any, E = any> {
     entry(raw: C, rc: number, pair: string): E;
     /** Verlet list skin in Å (default 0: rebuild the cell list every step). */
     skin?: number;
+    /** Pass the atom indices i and j to force() and energy(), to read per-atom properties; default false. */
+    indexed?: boolean;
 }
 export class PairForce<E = any> {
     constructor(options: PairForceOptions<any, E>);
     /** Force over r for a pair at squared distance r2 (0 < r2 < entry.rc2). */
-    force(entry: E & { rc2: number }, r2: number): number;
-    energy(entry: E & { rc2: number }, r2: number): number;
+    force(entry: E & { rc2: number }, r2: number, i: number, j: number): number;
+    energy(entry: E & { rc2: number }, r2: number, i: number, j: number): number;
     onRemove(): void;
     skin: number;
     rebuilds: number;

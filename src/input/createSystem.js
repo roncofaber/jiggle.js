@@ -11,7 +11,7 @@ import { pairStyle, fixStyle, pairStyleNames, fixStyleNames, positive } from './
 import './builtinStyles.js';
 import { TERMS, findTermStyle, readTerms, readSpecial, specialPairs } from './topology.js';
 
-const TOP = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'bond', 'angle', 'bonds', 'angles', 'special', 'neighbor', 'velocity', 'fixes', 'seed'];
+const TOP = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'bond', 'angle', 'bonds', 'angles', 'special', 'neighbor', 'velocity', 'fixes', 'seed', 'properties'];
 const BASE_SPECIES = { mass: 'mass', q: 'charge' };
 const ATOM_FIELDS = { x: 'length', y: 'length', vx: 'velocity', vy: 'velocity' };
 const BOUNDARIES = { 'p p': PeriodicBoundary, 'f p': SlabBoundary, 'f f': ReflectiveBoundary };
@@ -54,17 +54,33 @@ function readForceField(forceField, coeffs) {
     return { species, pairs: resolvePairs({}, pairs, names, checkEntry) };
 }
 
-function placeAtoms(sim, atoms, species, box, rng) {
-    const add = (name, x, y, vx = 0, vy = 0) => {
+function addProperties(store, properties) {
+    if (properties === undefined) return [];
+    if (!properties || typeof properties !== 'object' || Array.isArray(properties)) throw new RangeError('createSystem: properties must be an object of { type, value } per property name');
+    for (const [name, spec] of Object.entries(properties)) {
+        rejectUnknown(`createSystem property '${name}'`, spec ?? {}, ['type', 'value']);
+        store.addProperty(name, spec ?? {});
+    }
+    return Object.keys(properties);
+}
+
+function placeAtoms(sim, atoms, species, box, rng, props) {
+    const add = (name, x, y, vx = 0, vy = 0, values) => {
         const sp = species[name];
-        sim.store.add({ x, y, vx, vy, species: name, mass: sp.mass, charge: sp.q ?? 0, radius: Number.isFinite(sp.sigma) ? sp.sigma / 2 : DEFAULT_RADIUS });
+        sim.store.add({ ...values, x, y, vx, vy, species: name, mass: sp.mass, charge: sp.q ?? 0, radius: Number.isFinite(sp.sigma) ? sp.sigma / 2 : DEFAULT_RADIUS });
     };
     if (Array.isArray(atoms)) {
+        const allowed = ['species', ...Object.keys(ATOM_FIELDS), ...props];
         for (const a of atoms) {
-            rejectUnknown('createSystem atom', a, ['species', ...Object.keys(ATOM_FIELDS)]);
+            rejectUnknown('createSystem atom', a, allowed);
             if (!(a.species in species)) throw new RangeError(`createSystem: atom species '${a.species}' is not in forceField`);
             if (!Number.isFinite(a.x) || !Number.isFinite(a.y)) throw new RangeError('createSystem: atoms need finite x and y');
-            add(a.species, a.x, a.y, a.vx, a.vy);
+            for (const p of props) {
+                if (a[p] === undefined) continue;
+                const int = sim.store.properties[p] instanceof Int32Array;
+                if (!Number.isFinite(a[p]) || (int && !Number.isInteger(a[p]))) throw new RangeError(`createSystem: atom property '${p}' must be a finite ${int ? 'integer' : 'number'}`);
+            }
+            add(a.species, a.x, a.y, a.vx, a.vy, props.length ? a : undefined);
         }
         return;
     }
@@ -157,7 +173,7 @@ export function createSystem(input = {}) {
     const pairSpec = findPairStyle(input.pair);
     const termSpecs = { bond: findTermStyle('bond', input.bond, input.bonds), angle: findTermStyle('angle', input.angle, input.angles) };
     const {
-        units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed, bond, angle, bonds, angles, special,
+        units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed, bond, angle, bonds, angles, special, properties,
     } = toInternal(input, u, pairSpec, termSpecs);
     if (!box || typeof box !== 'object') throw new RangeError('createSystem: box { width, height } is required');
     rejectUnknown('createSystem box', box, ['width', 'height']);
@@ -171,7 +187,7 @@ export function createSystem(input = {}) {
     const { species, pairs } = readForceField(forceField, pairSpec?.species ?? {});
     const rng = createRng(seed);
     const sim = new Simulation({ width: box.width, height: box.height, boundary: makeBoundary(boundary), rng, units, ...(timestep !== undefined && { dt: timestep }) });
-    placeAtoms(sim, atoms, species, box, rng);
+    placeAtoms(sim, atoms, species, box, rng, addProperties(sim.store, properties));
     if ((bonds?.length || angles?.length) && !Array.isArray(atoms)) throw new RangeError('createSystem: bonds and angles need explicit atoms (an array), whose order gives the indices');
     const terms = {
         bond: readTerms('bond', termSpecs.bond, bond, forceField.bonds ?? undefined, bonds, sim.store.count),

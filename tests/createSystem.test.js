@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createSystem, createUnits, UNIT_STYLES, COULOMB_K, KCAL_PER_VOLT, KB, registerPairStyle, registerFixStyle } from '../src/index.js';
+import { createSystem, createUnits, UNIT_STYLES, COULOMB_K, KCAL_PER_VOLT, KB, registerPairStyle, registerFixStyle, PairForce } from '../src/index.js';
 
 const originalRandom = Math.random;
 let randomState = 0;
@@ -134,4 +134,33 @@ test('createSystem errors name where the bad value is, and dimension powers appl
     assert.throws(() => createSystem({ ...base, forceField: { X: { mass: 1, A: 5, C: 1 } }, pair: { style: 'buck', cutoff: 5 } }), /'X-X' rho/);
     assert.throws(() => createSystem({ ...base, forceField: { X: { mass: 1 } }, pair: 'lj/cut' }), /pair must be/);
     assert.throws(() => createSystem({ ...base, forceField: { X: { mass: 1 } }, pair: null, bond: 'harmonic' }), /bond must be/);
+});
+
+test('a pair style reads per-atom properties by index, through createSystem', () => {
+    class SpinSoft extends PairForce {
+        constructor({ cutoff, ...o }) { super({ ...o, indexed: true, mix: (a, b) => ({ A: Math.sqrt(a.A * b.A) }), cutoff: () => cutoff, entry: raw => ({ A: raw.A, k: Math.PI / cutoff }) }); }
+        apply(store, sim) { this._s = store.properties.spin; super.apply(store, sim); }
+        potentialEnergy(store, sim) { this._s = store.properties.spin; return super.potentialEnergy(store, sim); }
+        energy(p, r2, i, j) { return -p.A * this._s[i] * this._s[j] * (1 + Math.cos(p.k * Math.sqrt(r2))); }
+        force(p, r2, i, j) { const r = Math.sqrt(r2); return -p.A * this._s[i] * this._s[j] * p.k * Math.sin(p.k * r) / r; }
+    }
+    registerPairStyle('test/spin', {
+        keys: { cutoff: 'length' }, species: { A: 'energy' },
+        make: ({ cutoff }, { species, pairs, neighbor }) => new SpinSoft({ species, overrides: pairs, cutoff, skin: neighbor.skin ?? 0 }),
+    }, { replace: true });
+    const e = (r, s) => -s * (1 + Math.cos(Math.PI * r / 3));
+    for (const skin of [0, 0.5]) {
+        const sim = createSystem({
+            units: 'lj', box: { width: 20, height: 20 }, properties: { spin: { type: 'int', value: 1 } },
+            forceField: { A: { mass: 1, A: 1 } }, pair: { style: 'test/spin', cutoff: 3 }, neighbor: { skin },
+            atoms: [{ species: 'A', x: 5, y: 5 }, { species: 'A', x: 6.5, y: 5, spin: -1 }, { species: 'A', x: 5, y: 6.2 }],
+        });
+        assert.ok(Math.abs(sim.energy().potential - (e(1.5, -1) + e(1.2, 1) + e(Math.hypot(1.5, 1.2), -1))) < 1e-12);
+        const { store } = sim, force = sim.forces[0], h = 1e-5, x0 = store.x[1];
+        store.resetForces();
+        force.apply(store, sim);
+        const u = dx => { store.x[1] = x0 + dx; return force.potentialEnergy(store, sim); };
+        const fd = -(u(h) - u(-h)) / (2 * h);
+        assert.ok(Math.abs(store.fx[1] - fd) < 1e-6 * Math.abs(fd), `skin ${skin}: ${store.fx[1]} vs ${fd}`);
+    }
 });

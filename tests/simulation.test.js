@@ -447,3 +447,15 @@ test('Simulation starts empty and rejects unknown options and species fields', (
     assert.throws(() => new MorseForce({ species: { A: { De: 1, re: 3, a: 1, b: 2 } } }), /b/);
     assert.doesNotThrow(() => new LJForce({ species: { A: { epsilon: 1, sigma: 3, mass: 2, q: 1, radius: 1 } } }));
 });
+
+test('a per-atom property keeps its values as the store grows and swap-removes', () => {
+    const store = new ParticleStore(2);
+    assert.ok(store.addProperty('spin', { type: 'int', value: 1 }) instanceof Int32Array);
+    for (let k = 0; k < 5; k++) store.add({ x: k, y: 0, ...(k % 2 && { spin: -1 }) });
+    store.remove(0);
+    assert.deepEqual([...store.properties.spin.subarray(0, store.count)], [1, -1, 1, -1]);
+    store.addProperty('w', { value: 0.5 });
+    assert.deepEqual([...store.properties.w.subarray(0, store.count)], [0.5, 0.5, 0.5, 0.5]);
+    assert.throws(() => store.addProperty('spin'), /spin/);
+    assert.throws(() => store.addProperty('charge'), /charge/);
+});

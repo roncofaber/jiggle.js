@@ -302,6 +302,7 @@ const lj = createSystem({
 
 - `fixes`: `langevin` (`temperature`, `damp`), `nvt` (Nose-Hoover chain, `damp` is tau), `temp/berendsen`, `andersen` (`temperature`, `nu` in 1/fs; not a LAMMPS fix style).
 - Differences from LAMMPS: every pair style is shifted so the energy is zero at the cutoff (LAMMPS `pair_modify shift yes`), so `energy().potential` differs from an unshifted LAMMPS `pe` by a constant; `morse` mixes (LAMMPS gives no rule); `wca` is jiggle's name for `lj/cut` at `2^(1/6) sigma`; a non-periodic side (`f`) reflects atoms, like `fix wall/reflect`, instead of losing them; a pair cutoff plus the neighbor skin must stay under half of every periodic box length.
+- `properties`: per-atom values, as LAMMPS `fix property/atom`: `{ spin: { type: 'int', value: 1 } }` makes `sim.store.properties.spin` (`type` `'float'` or `'int'`, default `'float'`; `value` default 0, unitless), and explicit atoms may set it (`{ species: 'A', x, y, spin: -1 }`). See [Per-atom properties](#per-atom-properties).
 - `velocity` draws Maxwell-Boltzmann velocities, zeroes the total momentum and rescales so `sim.temperature()` equals the target.
 - `sim.energy()` returns `{ kinetic, potential, total }` in kcal/mol, the potential summed over the enabled forces that have one; `sim.kineticEnergy()` stays in the internal amu Å²/fs².
 - A species takes `mass`, `q` and the per-species coefficients of the pair style; `forceField.pairs` entries take the same coefficients. With `pair: null` only `mass` and `q`.
@@ -383,6 +384,43 @@ const sim = createSystem({
     velocity: { temperature: 300, seed: 1 },
 });
 ```
+
+### Per-atom properties
+
+A per-atom value that the interaction reads, such as a spin or a fluctuating charge, is a property: `createSystem({ properties })` or `store.addProperty(name, { type, value })` makes a typed array at `store.properties[name]` that grows with the store, follows swap-remove, and is set from the descriptor of each added atom. A `PairForce` built with `indexed: true` gets the atom indices as `force(entry, r2, i, j)` and `energy(entry, r2, i, j)`, so it can read them; fetch the array in `apply` and `potentialEnergy` before calling `super`, because growing the store replaces it. A fix placed before the pair force (forces run in the order they were added) can update the values from each atom's surroundings every step. Neither costs anything when unused: indices are only passed to an `indexed` style. A spin-coupled soft pair, `E = -A s_i s_j [1 + cos(pi r/rc)]`:
+
+```js
+class SpinSoftForce extends PairForce {
+    constructor({ species, overrides, cutoff, skin }) {
+        super({
+            species, overrides, skin, indexed: true,
+            mix: (a, b) => ({ A: Math.sqrt(a.A * b.A) }),
+            cutoff: () => cutoff,
+            entry: p => ({ A: p.A, k: Math.PI / cutoff }),
+        });
+    }
+    apply(store, sim) { this.s = store.properties.spin; super.apply(store, sim); }
+    potentialEnergy(store, sim) { this.s = store.properties.spin; return super.potentialEnergy(store, sim); }
+    energy(p, r2, i, j) { return -p.A * this.s[i] * this.s[j] * (1 + Math.cos(p.k * Math.sqrt(r2))); }
+    force(p, r2, i, j) { const r = Math.sqrt(r2); return -p.A * this.s[i] * this.s[j] * p.k * Math.sin(p.k * r) / r; }
+}
+
+registerPairStyle('spin/soft', {
+    keys: { cutoff: 'length' }, species: { A: 'energy' },
+    make: ({ cutoff }, { species, pairs, neighbor }) => new SpinSoftForce({ species, overrides: pairs, cutoff, skin: neighbor.skin ?? 0 }),
+});
+
+const sim = createSystem({
+    units: 'lj', box: { width: 30, height: 30 }, timestep: 0.002,
+    properties: { spin: { type: 'int', value: 1 } },
+    forceField: { A: { mass: 1, A: 1 } },
+    atoms: { A: 200 },
+    pair: { style: 'spin/soft', cutoff: 2 },
+    velocity: { temperature: 1, seed: 1 },
+});
+```
+
+Forces stay central. If a value is a plain function of the surroundings (not a dynamical variable and not one that minimises the energy), the forces also need the chain-rule term `dE/dvalue * dvalue/dr`, or the energy is not conserved; a style can accumulate `dE/dvalue` per atom from `i` and `j`.
 
 ## Lattice Monte Carlo
 
@@ -494,7 +532,7 @@ A `fromMixture` group takes `species`, `count`, `radius` (or `radiusMin` and `ra
 | `sim.kineticEnergy()` | Total kinetic energy in amu Å²/fs², the integrator's internal units |
 | `sim.energy()` | `{ kinetic, potential, total }` in the units style (kcal/mol for real): the potential sums `potentialEnergy(store, sim)` of every enabled force that has one (a thermostat reservoir is not included) |
 | `sim.particleCount` | Live particle count |
-| `sim.store` | Structure-of-arrays backing store |
+| `sim.store` | Structure-of-arrays backing store; `store.addProperty(name, { type, value })` adds a per-atom array at `store.properties[name]` |
 | `sim.zeroCOMVelocity` | Subtract COM drift each step (off by default; meaningless with periodic boundaries) |
 | `sim.dt`, `sim.maxSpeed`, `sim.width`, `sim.height`, `sim.boundary` | The constructor options, as properties |
 | `sim.units` | The units style's converter (`style`, `toInternal(dim, v)`, `toUser(dim, v)`, `label(dim)`); the store and `dt` stay in real units |
