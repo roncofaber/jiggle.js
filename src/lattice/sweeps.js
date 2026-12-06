@@ -43,16 +43,23 @@ export function kawasaki() {
     };
 }
 
+// Cluster moves need a bond energy that depends only on whether the two states match; returns the energy cost of
+// breaking a matched bond, pair(a, b) - pair(a, a), which must be >= 0.
+function bondGap(style, model) {
+    const { values } = model, same = model.pair(values[0], values[0]), other = model.pair(values[0], values[1]);
+    for (const a of values) for (const b of values) {
+        if (model.pair(a, b) !== (a === b ? same : other)) throw new RangeError(`sweep '${style}' needs a bond energy that depends only on whether the two states match (ising, potts); ${model.constructor.name} has pair(${a}, ${b}) = ${model.pair(a, b)}`);
+    }
+    if (other < same) throw new RangeError(`sweep '${style}' needs a ferromagnetic coupling (J >= 0)`);
+    return other - same;
+}
+
 // Wolff clusters grow over bonds alone (the model's pair must be Potts-like and its propose symmetric), with p = 1 - exp(-(pair(a, b) - pair(a, a))/kT); the flip is then accepted
 // with the Metropolis probability of the site energies, which keeps fields and the bias exact. One sweep is a fixed
 // number of clusters: stopping once the flipped sites reach N would sample size-biased states.
 export function wolff({ clusters = 1 }, { model }) {
     positiveInt("sweep 'wolff' clusters", clusters);
-    const { values } = model, same = model.pair(values[0], values[0]), other = model.pair(values[0], values[1]);
-    for (const a of values) for (const b of values) {
-        if (model.pair(a, b) !== (a === b ? same : other)) throw new RangeError(`sweep 'wolff' needs a bond energy that depends only on whether the two states match (ising, potts); ${model.constructor.name} has pair(${a}, ${b}) = ${model.pair(a, b)}`);
-    }
-    if (other < same) throw new RangeError("sweep 'wolff' needs a ferromagnetic coupling (J >= 0)");
+    bondGap('wolff', model);
     const n = model.lattice.count;
     const mark = new Int32Array(n), members = new Int32Array(n);
     let stamp = 0;
@@ -82,6 +89,56 @@ export function wolff({ clusters = 1 }, { model }) {
                 e += model.delta(state, i, nv, bias);
                 state[i] = nv;
             }
+        }
+        sim.rawEnergy += e;
+    };
+}
+
+// Swendsen-Wang: bonds between matching neighbours are kept with p = 1 - exp(-gap/kT), and every cluster they join
+// takes a new value drawn with weights exp(-(sum of its site energies)/kT), so fields and the bias are exact and one
+// sweep resamples all N sites at any temperature.
+export function swendsenWang(params, { model }) {
+    const gap = bondGap('swendsen-wang', model);
+    const n = model.lattice.count, q = model.values.length;
+    const parent = new Int32Array(n), weight = new Float64Array(n * q), choice = new Int32Array(n);
+    const find = i => {
+        while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; }
+        return i;
+    };
+    return sim => {
+        const { state, bias, random } = sim;
+        const { offsets, neighbors } = model.lattice;
+        const { values } = model;
+        const kT = sim.kT, p = 1 - Math.exp(-gap / kT);
+        for (let i = 0; i < n; i++) parent[i] = i;
+        for (let i = 0; i < n; i++) {
+            for (let k = offsets[i], end = offsets[i + 1]; k < end; k++) {
+                const j = neighbors[k];
+                if (j > i && state[j] === state[i] && random() < p) {
+                    const a = find(i), b = find(j);
+                    if (a !== b) parent[a] = b;
+                }
+            }
+        }
+        weight.fill(0);
+        for (let i = 0; i < n; i++) {
+            const r = find(i) * q;
+            for (let v = 0; v < q; v++) weight[r + v] += model.site(i, values[v], bias);
+        }
+        for (let i = 0; i < n; i++) {
+            if (parent[i] !== i) continue;
+            const r = i * q;
+            let min = Infinity, total = 0;
+            for (let v = 0; v < q; v++) min = Math.min(min, weight[r + v]);
+            for (let v = 0; v < q; v++) total += (weight[r + v] = Math.exp(-(weight[r + v] - min) / kT));
+            let u = random() * total, v = 0;
+            while (v < q - 1 && (u -= weight[r + v]) >= 0) v++;
+            choice[i] = values[v];
+        }
+        let e = 0;
+        for (let i = 0; i < n; i++) {
+            const v = choice[find(i)];
+            if (v !== state[i]) { e += model.delta(state, i, v, bias); state[i] = v; }
         }
         sim.rawEnergy += e;
     };

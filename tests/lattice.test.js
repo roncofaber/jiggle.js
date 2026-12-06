@@ -31,8 +31,8 @@ function exactAverages(mc) {
 }
 
 const SMALL = [
-    [{ style: 'ising', J: 1, h: 0.1 }, { style: 'sq', nx: 4, ny: 4 }, 2.6, ['metropolis', 'glauber', 'wolff']],
-    [{ style: 'potts', q: 3, J: 1, h: 0.2 }, { style: 'sq', nx: 3, ny: 3 }, 1.2, ['metropolis', 'wolff']],
+    [{ style: 'ising', J: 1, h: 0.1 }, { style: 'sq', nx: 4, ny: 4 }, 2.6, ['metropolis', 'glauber', 'wolff', 'swendsen-wang']],
+    [{ style: 'potts', q: 3, J: 1, h: 0.2 }, { style: 'sq', nx: 3, ny: 3 }, 1.2, ['metropolis', 'wolff', 'swendsen-wang']],
     [{ style: 'latticegas', epsilon: 1, mu: -1.5 }, { style: 'tri', nx: 3, ny: 4 }, 1, ['metropolis']],
 ];
 for (const [model, lattice, temperature, styles] of SMALL) for (const style of styles) {
@@ -48,7 +48,7 @@ for (const [model, lattice, temperature, styles] of SMALL) for (const style of s
 }
 
 const MODELS = { ising: { J: 1, h: 0.2 }, potts: { q: 4, J: 1, h: 0.3 }, latticegas: { epsilon: 1, mu: -2 } };
-const SWEEPS = { ising: ['metropolis', 'glauber', 'wolff', 'kawasaki'], potts: ['metropolis', 'glauber', 'wolff', 'kawasaki'], latticegas: ['metropolis', 'glauber', 'kawasaki'] };
+const SWEEPS = { ising: ['metropolis', 'glauber', 'wolff', 'swendsen-wang', 'kawasaki'], potts: ['metropolis', 'glauber', 'wolff', 'swendsen-wang', 'kawasaki'], latticegas: ['metropolis', 'glauber', 'kawasaki'] };
 test('the energy kept by the moves equals the recomputed energy for every model, lattice and sweep', () => {
     for (const [name, coeffs] of Object.entries(MODELS)) for (const lattice of ['sq', 'tri', 'hex']) for (const style of SWEEPS[name]) {
         const mc = createLattice({ units: 'lj', lattice: { style: lattice, nx: 8, ny: 8 }, model: { style: name, ...coeffs }, sweep: { style }, temperature: 1.5, seed: 2 });

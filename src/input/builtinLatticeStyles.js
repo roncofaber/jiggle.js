@@ -2,7 +2,7 @@ import { squareLattice, triangularLattice, honeycombLattice } from '../lattice/l
 import { IsingModel } from '../lattice/IsingModel.js';
 import { PottsModel } from '../lattice/PottsModel.js';
 import { LatticeGasModel } from '../lattice/LatticeGasModel.js';
-import { metropolis, glauber, wolff, kawasaki } from '../lattice/sweeps.js';
+import { metropolis, glauber, wolff, swendsenWang, kawasaki } from '../lattice/sweeps.js';
 import { registerLatticeStyle, registerModelStyle, registerSweepStyle } from './registry.js';
 
 const SIZE = { nx: null, ny: null, spacing: 'length' };
@@ -18,4 +18,5 @@ registerModelStyle('latticegas', { keys: { epsilon: 'energy', mu: 'energy' }, ma
 registerSweepStyle('metropolis', { make: metropolis });
 registerSweepStyle('glauber', { make: glauber });
 registerSweepStyle('wolff', { keys: { clusters: null }, make: wolff });
+registerSweepStyle('swendsen-wang', { make: swendsenWang });
 registerSweepStyle('kawasaki', { make: kawasaki });
