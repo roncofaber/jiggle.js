@@ -98,11 +98,49 @@ class PeriodicBoundary {
     }
 }
 
-// Physical constants for LAMMPS "real" unit system.
-// Distance: Å  |  Time: fs  |  Energy: kcal/mol  |  Mass: amu  |  Force: kcal/(mol·Å)
+// Physical constants for LAMMPS "real" unit system, the engine's only internal units.
+// Distance: Å  |  Time: fs  |  Energy: kcal/mol  |  Mass: amu  |  Charge: e  |  Force: kcal/(mol·Å)
 const KB         = 0.0019872067; // kcal / (mol·K) - Boltzmann constant, as LAMMPS real units
 const FORCE_CONV = 4.184e-4;   // (Å/fs)² per (kcal/mol) per amu  (= 1/mvv2e, LAMMPS real)
 const KCAL_PER_VOLT = 23.0605; // kcal/(mol e) per volt, as the constant-potential scenes' potential
+const COULOMB_K  = 332.0637;   // kcal Å / (mol e²)
+
+// Internal value of one user unit, per base dimension. lj takes sigma = 1 Å, epsilon = 1 kcal/mol and m = 1 amu,
+// so its lengths, masses and energies are the internal numbers and only time, temperature and charge scale.
+const UNIT_STYLES = {
+    real:  { length: 1, time: 1,                         mass: 1, energy: 1,             charge: 1,                       temperature: 1,      labels: { length: 'Å', time: 'fs', mass: 'amu', energy: 'kcal/mol', charge: 'e', temperature: 'K' } },
+    metal: { length: 1, time: 1000,                      mass: 1, energy: KCAL_PER_VOLT, charge: 1,                       temperature: 1,      labels: { length: 'Å', time: 'ps', mass: 'amu', energy: 'eV', charge: 'e', temperature: 'K' } },
+    lj:    { length: 1, time: 1 / Math.sqrt(FORCE_CONV), mass: 1, energy: 1,             charge: 1 / Math.sqrt(COULOMB_K), temperature: 1 / KB, labels: { length: 'σ', time: 'τ', mass: 'm', energy: 'ε', charge: 'q*', temperature: 'T*' } },
+};
+
+const DERIVED = {
+    velocity:      [['length', 1], ['time', -1]],
+    force:         [['energy', 1], ['length', -1]],
+    inverseLength: [['length', -1]],
+    frequency:     [['time', -1]],
+};
+
+function createUnits(style = 'real') {
+    const base = UNIT_STYLES[style];
+    if (!base) throw new RangeError(`units: unknown style '${style}'; known: ${Object.keys(UNIT_STYLES).join(', ')}`);
+    const factors = { length: base.length, time: base.time, mass: base.mass, energy: base.energy, charge: base.charge, temperature: base.temperature };
+    const labels = { ...base.labels };
+    for (const [dim, parts] of Object.entries(DERIVED)) {
+        factors[dim] = parts.reduce((f, [d, p]) => f * base[d] ** p, 1);
+        labels[dim] = parts.map(([d, p]) => p === 1 ? base.labels[d] : `${base.labels[d]}${p === -1 ? '⁻¹' : `^${p}`}`).join(' ');
+    }
+    const factor = dim => {
+        const f = factors[dim];
+        if (f === undefined) throw new RangeError(`units: unknown dimension '${dim}'; known: ${Object.keys(factors).join(', ')}`);
+        return f;
+    };
+    return {
+        style,
+        toInternal: (dim, v) => v * factor(dim),
+        toUser: (dim, v) => v / factor(dim),
+        label: dim => (factor(dim), labels[dim]),
+    };
+}
 
 // Seedable uniform and Gaussian deviates (mulberry32). Without a seed, the seed comes from Math.random.
 function createRng(seed = Math.floor(Math.random() * 0x100000000)) {
@@ -171,7 +209,7 @@ function jitteredGrid(total, width, height, random) {
     return positions;
 }
 
-const SIM_OPTIONS = ['count', 'width', 'height', 'boundary', 'maxSpeed', 'dt', 'rng'];
+const SIM_OPTIONS = ['count', 'width', 'height', 'boundary', 'maxSpeed', 'dt', 'rng', 'units'];
 const MIXTURE_OPTIONS = ['width', 'height', 'boundary', 'dt', 'maxSpeed', 'rng'];
 const MIXTURE_GROUP = ['species', 'count', 'radius', 'radiusMin', 'radiusMax', 'radiusSampler', 'mass'];
 
@@ -179,7 +217,8 @@ const MIXTURE_GROUP = ['species', 'count', 'radius', 'radiusMin', 'radiusMax', '
 class Simulation {
     constructor(options = {}) {
         rejectUnknown('Simulation', options, SIM_OPTIONS);
-        const { count = 0, width = 800, height = 600, boundary = new PeriodicBoundary(), maxSpeed = 50, dt = 1, rng = createRng() } = options;
+        const { count = 0, width = 800, height = 600, boundary = new PeriodicBoundary(), maxSpeed = 50, dt = 1, rng = createRng(), units = 'real' } = options;
+        this.units           = createUnits(units); // the style energy() and temperature() report in; everything else is internal real
         this.rng             = rng;
         this.width           = width;
         this.height          = height;
@@ -334,8 +373,8 @@ class Simulation {
         return ke;
     }
 
-    // Kinetic, potential and total energy in kcal/mol. The potential sums every enabled force that has a
-    // potentialEnergy(store, sim); thermostat reservoirs are not included.
+    // Kinetic, potential and total energy in the units style (kcal/mol for real). The potential sums every enabled
+    // force that has a potentialEnergy(store, sim); thermostat reservoirs are not included.
     energy() {
         const kinetic = this.kineticEnergy() / FORCE_CONV;
         let potential = 0;
@@ -345,7 +384,8 @@ class Simulation {
             if (typeof u === 'number') potential += u;
             else for (const v of Object.values(u)) if (typeof v === 'number') potential += v;
         }
-        return { kinetic, potential, total: kinetic + potential };
+        const e = v => this.units.toUser('energy', v);
+        return { kinetic: e(kinetic), potential: e(potential), total: e(kinetic + potential) };
     }
 
     // Two per free particle, less the two of the total momentum, which is conserved only in a fully periodic
@@ -358,11 +398,11 @@ class Simulation {
         return 2 * n - (momentum ? 2 : 0);
     }
 
-    // Instantaneous temperature in Kelvin from 2D equipartition, KE = dof kBT / 2.
+    // Instantaneous temperature from 2D equipartition, KE = dof kBT / 2, in the units style (K for real).
     // KE is in amu·(Å/fs)²; kB in those units = KB * FORCE_CONV.
     temperature() {
         const dof = this.degreesOfFreedom();
-        return dof ? 2 * this.kineticEnergy() / (dof * KB * FORCE_CONV) : 0;
+        return dof ? this.units.toUser('temperature', 2 * this.kineticEnergy() / (dof * KB * FORCE_CONV)) : 0;
     }
 
     // Assign velocities from the Maxwell-Boltzmann distribution at `temperature` K.
@@ -1494,7 +1534,6 @@ function erfc(x) {
     return Math.exp(-x * x) / Math.sqrt(Math.PI) / (x + f);
 }
 
-const COULOMB_K = 332.0637;
 
 // Damped shifted force 1/r Coulomb (Fennell and Gezelter, J. Chem. Phys. 124, 234104, 2006):
 // U(r) = C [erfc(a r)/r - erfc(a rc)/rc + F(rc) (r - rc)], zero energy and force at rc.
@@ -3956,8 +3995,10 @@ function createWaterSlabRenderer(ctx, scene, { theme = {}, sizes = {}, dpr = 1, 
         };
     }
 
-    const blit = (s, xA, yA) => ctx.drawImage(s.c, (xA * scale - s.half) * dpr, (yA * scale - s.half) * dpr);
-    const blitHalo = (s, xA, yA) => ctx.drawImage(s.c, (xA * scale - s.half) * dpr, (yA * scale - s.half) * dpr, s.px, s.px);
+    // Sprites land on whole device pixels; at a fractional position the browser resamples them and the outlines go soft
+    const px = (a, half) => Math.round((a * scale - half) * dpr);
+    const blit = (s, xA, yA) => ctx.drawImage(s.c, px(xA, s.half), px(yA, s.half));
+    const blitHalo = (s, xA, yA) => ctx.drawImage(s.c, px(xA, s.half), px(yA, s.half), s.px, s.px);
 
     function drawSpecies(sp) {
         const s = scene.store, set = sprites[sp], n = set.length, idx = scene.indices[sp], rr = set[0].half / scale;
@@ -5733,7 +5774,7 @@ function addPair(sim, pair, species, pairs, neighbor) {
     // Pairs see only the nearest image, so a cutoff must stay under half of every periodic length.
     const periodic = [sim.boundary.periodicX && sim.width, sim.boundary.periodicY && sim.height].filter(Boolean);
     const half = Math.min(...periodic) / 2;
-    const checkCutoff = (name, rc) => { if (rc + (neighbor.skin ?? 0) >= half) throw new RangeError(`createSystem: ${name} plus neighbor skin (${rc + (neighbor.skin ?? 0)} Å) must be less than half the periodic box length (${half} Å)`); };
+    const checkCutoff = (name, rc) => { if (rc + (neighbor.skin ?? 0) >= half) { const L = sim.units, len = v => `${L.toUser('length', v)} ${L.label('length')}`; throw new RangeError(`createSystem: ${name} plus neighbor skin (${len(rc + (neighbor.skin ?? 0))}) must be less than half the periodic box length (${len(half)})`); } };
     checkCutoff('pair cutoff', pair.cutoff);
     if (spec.coulomb) {
         const cutoff = pair.coulCutoff ?? pair.cutoff;
@@ -5746,17 +5787,50 @@ function addPair(sim, pair, species, pairs, neighbor) {
 function setTemperature(sim, { temperature, seed }) {
     positive('velocity temperature', temperature);
     sim.initVelocities(temperature, seed === undefined ? sim.rng : createRng(seed));
-    const t = sim.temperature();
+    const t = sim.units.toInternal('temperature', sim.temperature());
     if (t <= 0) return;
     const s = Math.sqrt(temperature / t), { vx, vy, count } = sim.store;
     for (let i = 0; i < count; i++) { vx[i] *= s; vy[i] *= s; }
 }
 
-// Builds a Simulation from one LAMMPS-style input object (units real: Å, fs, amu, kcal/mol, e); see the README.
+const DIMS = {
+    species: { mass: 'mass', q: 'charge', epsilon: 'energy', sigma: 'length' },
+    atom:    { x: 'length', y: 'length', vx: 'velocity', vy: 'velocity' },
+    pair:    { cutoff: 'length', coulCutoff: 'length', alpha: 'inverseLength' },
+    fix:     { temperature: 'temperature', damp: 'time', nu: 'frequency' },
+};
+
+// Converts every dimensioned number of an input from its units style to the internal real units, once; anything
+// else passes through for the checks below to judge.
+function toInternal(input, u) {
+    const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
+    const map = (o, dims) => isObj(o) ? Object.fromEntries(Object.entries(o).map(([k, v]) => [k, dims[k] && typeof v === 'number' ? u.toInternal(dims[k], v) : v])) : o;
+    const { forceField, atoms, box, timestep, pair, neighbor, velocity, fixes } = input;
+    let ff = forceField;
+    if (isObj(forceField)) {
+        const { pairs, ...species } = forceField;
+        ff = Object.fromEntries(Object.entries(species).map(([n, sp]) => [n, map(sp, DIMS.species)]));
+        if (pairs !== undefined) ff.pairs = isObj(pairs) ? Object.fromEntries(Object.entries(pairs).map(([k, p]) => [k, map(p, DIMS.species)])) : pairs;
+    }
+    return {
+        ...input,
+        forceField: ff,
+        atoms: Array.isArray(atoms) ? atoms.map(a => map(a, DIMS.atom)) : atoms,
+        box: map(box, { width: 'length', height: 'length' }),
+        timestep: typeof timestep === 'number' ? u.toInternal('time', timestep) : timestep,
+        pair: map(pair, DIMS.pair),
+        neighbor: map(neighbor, { skin: 'length' }),
+        velocity: map(velocity, { temperature: 'temperature' }),
+        fixes: Array.isArray(fixes) ? fixes.map(f => map(f, DIMS.fix)) : fixes,
+    };
+}
+
+// Builds a Simulation from one LAMMPS-style input object in the given units style (default real: Å, fs, amu,
+// kcal/mol, e, K); see the README.
 function createSystem(input = {}) {
     rejectUnknown('createSystem', input, TOP);
-    const { units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed } = input;
-    if (units !== 'real') throw new RangeError(`createSystem: units must be 'real', got '${units}'`);
+    const u = createUnits(input.units);
+    const { units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed } = toInternal(input, u);
     if (!box || typeof box !== 'object') throw new RangeError('createSystem: box { width, height } is required');
     rejectUnknown('createSystem box', box, ['width', 'height']);
     positive('box width', box.width);
@@ -5768,7 +5842,7 @@ function createSystem(input = {}) {
 
     const { species, pairs } = readForceField(forceField);
     const rng = createRng(seed);
-    const sim = new Simulation({ width: box.width, height: box.height, boundary: makeBoundary(boundary), rng, ...(timestep !== undefined && { dt: timestep }) });
+    const sim = new Simulation({ width: box.width, height: box.height, boundary: makeBoundary(boundary), rng, units, ...(timestep !== undefined && { dt: timestep }) });
     placeAtoms(sim, atoms, species, box, rng);
     addPair(sim, pair, species, pairs, neighbor);
 
@@ -6228,7 +6302,13 @@ function mount(canvas, {
     function onMessage(msg) {
         switch (msg.type) {
         case 'ready': ready = true; emit('ready'); break;
-        case 'layout': canvas.style.height = msg.heightPx + 'px'; emit('layout', msg); break;
+        case 'layout': {
+            // The engine rounds the backing height to whole device pixels; the CSS height must match it, or the page rescales the canvas
+            const { dpr } = view();
+            canvas.style.height = Math.round(msg.heightPx * dpr) / dpr + 'px';
+            emit('layout', msg);
+            break;
+        }
         case 'stats': emit('stats', msg); break;
         case 'samples': observer?.(msg); break;
         case 'warning': emit('warning', msg.message); break;
@@ -6412,4 +6492,4 @@ function mount(canvas, {
     };
 }
 
-export { AU_ION_2D, AU_ION_3D, AbsorbingBoundary, AndersenForce, AttractorForce, BerendsenForce, BoundaryForce, CanvasRenderer, CellGrid, ConstantPotential, CoulombPairForce, DSFKernel, ELECTRODE_FF, EwaldForce, EwaldKernel, FORCE_CONV, FiniteFieldForce, FlockForce, GravityForce, GroupRecenter, KB, KCAL_PER_VOLT, LJForce, MeanSquaredDisplacement, MorseForce, MouseForce, MouseLJForce, NoseHooverForce, PPPMForce, PackedPairForce, ParticleStore, PeriodicBoundary, RadialDistribution, ReflectiveBoundary, RepulsionForce, RollingProfile, ScreenedCoulomb2DForce, Simulation, SimulationClock, SlabBoundary, SpringForce, TIP3P, ThermalForce, VortexForce, WATER_SLAB_FF, WATER_SLAB_SIZES, WATER_SLAB_THEME, createElectrodeSlab, createRng, createSystem, createWaterSlab, createWaterSlabRenderer, harmonicRestraint, mount, potentialProfile, relaxGoldSlab, layout as waterSlabLayout, wham, yAveragedKernel };
+export { AU_ION_2D, AU_ION_3D, AbsorbingBoundary, AndersenForce, AttractorForce, BerendsenForce, BoundaryForce, COULOMB_K, CanvasRenderer, CellGrid, ConstantPotential, CoulombPairForce, DSFKernel, ELECTRODE_FF, EwaldForce, EwaldKernel, FORCE_CONV, FiniteFieldForce, FlockForce, GravityForce, GroupRecenter, KB, KCAL_PER_VOLT, LJForce, MeanSquaredDisplacement, MorseForce, MouseForce, MouseLJForce, NoseHooverForce, PPPMForce, PackedPairForce, ParticleStore, PeriodicBoundary, RadialDistribution, ReflectiveBoundary, RepulsionForce, RollingProfile, ScreenedCoulomb2DForce, Simulation, SimulationClock, SlabBoundary, SpringForce, TIP3P, ThermalForce, UNIT_STYLES, VortexForce, WATER_SLAB_FF, WATER_SLAB_SIZES, WATER_SLAB_THEME, createElectrodeSlab, createRng, createSystem, createUnits, createWaterSlab, createWaterSlabRenderer, harmonicRestraint, mount, potentialProfile, relaxGoldSlab, layout as waterSlabLayout, wham, yAveragedKernel };

@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.14.0]
+
+### Added
+- Unit styles `real`, `metal` and `lj`: `createSystem({ units })` converts its input, and `sim.energy()` and `sim.temperature()` report in the style; the engine stays in real units.
+- `createUnits(style)`, `UNIT_STYLES`, `COULOMB_K` and the `units` option and property of `Simulation`.
+
+### Fixed
+- Water slab sprites and charge halos land on whole device pixels, and `mount` sets the canvas CSS height to its rounded backing height, so outlines stay sharp at fractional zooms and pixel ratios.
+
 ## [0.13.0]
 
 ### Added
