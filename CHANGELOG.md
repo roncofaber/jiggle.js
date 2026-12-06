@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.17.0]
+
+### Added
+- Lattice Monte Carlo: `createLattice` with lattice styles `sq`, `tri` and `hex`, models `ising`, `potts` and `latticegas`, and sweeps `metropolis`, `glauber`, `wolff` and `kawasaki`, in any units style, with sample averages (energy, order, susceptibility, heat capacity, Binder cumulant) and a per-site field (`setBias`).
+- `registerLatticeStyle`, `registerModelStyle` and `registerSweepStyle`; `Lattice`, `squareLattice`, `triangularLattice`, `honeycombLattice`, `LatticeModel`, `IsingModel`, `PottsModel`, `LatticeGasModel`, `LatticeSimulation` and the sweep functions are exported.
+- The `lattice` mount scene, one sweep per step with a cursor that adds a local field, drawn by `createLatticeRenderer` (`LATTICE_THEME`); `createLatticeScene` for scene modules that register their own styles.
+
+### Fixed
+- A scene module given to `mount` by URL that imports jiggle no longer breaks the worker: only the copy of jiggle the worker was started with installs the host.
+
 ## [0.16.1]
 
 ### Fixed

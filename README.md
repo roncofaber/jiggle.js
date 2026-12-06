@@ -1,6 +1,6 @@
 # jiggle.js
 
-Composable 2D particle physics for the browser, in LAMMPS "real" units (distance Å, time fs, energy kcal/mol, mass amu, charge e). A BAOAB Langevin integrator, cell-list neighbour search, pluggable forces and boundaries, ready-made scenes (water between gold electrodes, with constant-potential control and long-range electrostatics) and canvas renderers. Inputs read like a LAMMPS data file: one explicit model per species, and unknown options throw.
+Composable 2D particle physics for the browser, in LAMMPS "real" units (distance Å, time fs, energy kcal/mol, mass amu, charge e). A BAOAB Langevin integrator, cell-list neighbour search, pluggable forces and boundaries, ready-made scenes (water between gold electrodes, with constant-potential control and long-range electrostatics) and canvas renderers, and lattice Monte Carlo (Ising, Potts, lattice gas) beside the MD engine. Inputs read like a LAMMPS data file: one explicit model per species, and unknown options throw.
 
 ## Install
 
@@ -22,6 +22,8 @@ mount(document.querySelector('canvas'), { scene: 'waterSlab', options: { potenti
 - [The electrode slab](#the-electrode-slab)
 - [Building a system](#building-a-system)
   - [Adding styles](#adding-styles)
+- [Lattice Monte Carlo](#lattice-monte-carlo)
+  - [Adding lattice styles](#adding-lattice-styles)
 - [Reference](#reference)
   - [Simulation and ParticleStore](#simulation-and-particlestore)
   - [Forces by LAMMPS category](#forces-by-lammps-category)
@@ -42,7 +44,7 @@ const handle = mount(document.querySelector('canvas'), { scene: 'waterSlab', opt
 - Time: `speed` is simulated fs per real second (default 600). Each display frame runs the fixed steps owed for the real time that passed, so the simulation advances at the same pace at 30, 60 or 144 Hz. Stepping is capped at `budgetMs` per frame (default 20): a device that cannot keep up runs in slow motion, and the `stats` event reports the achieved `simSpeed` in ps/s. After a stall or a hidden tab it carries on without catching up.
 - Worker: where the browser allows it (module workers and `transferControlToOffscreen`), the scene runs in a worker started from jiggle's own file, so a site still copies only `jiggle.esm.js`. A bundler that inlines jiggle into an app chunk breaks that: there, start the worker entry yourself with `worker: () => new Worker(new URL('jiggle.js/worker', import.meta.url), { type: 'module' })`, a form Vite and webpack both bundle, or point `workerUrl` at a copy of `dist/jiggle.worker.js`. A worker that fails to start, a canvas that already has a 2D context, and the UMD build run on the main thread instead. A worker that fails after taking the canvases leaves copies in their place (same attributes, new elements): read `handle.canvas` rather than keeping the old one.
 - Sizing: a canvas with no width (hidden) is built once it gets one; width changes rebuild the scene, device pixel ratio changes (zoom, another screen) only resize it.
-- Scenes: `'waterSlab'` is built in; `options` are [`createWaterSlab` options](#options) plus `start` (a URL or an `exportState()` object), `layout` limits, `sampleEveryFs` and `profileWindowFs` (concentration profiles in simulated time) and `rampKPerPs` (temperature ramp). Any other value of `scene` is the URL of a module exporting `createScene(options, view)`; see `MountScene` in the type declarations.
+- Scenes: `'waterSlab'` is built in; `options` are [`createWaterSlab` options](#options) plus `start` (a URL or an `exportState()` object), `layout` limits, `sampleEveryFs` and `profileWindowFs` (concentration profiles in simulated time) and `rampKPerPs` (temperature ramp). `'lattice'` is built in too: `options` are [`createLattice` input](#lattice-monte-carlo) plus `cursor: { field, radius }`, see there. Any other value of `scene` is the URL of a module exporting `createScene(options, view)`; see `MountScene` in the type declarations.
 - Renderer: the water slab is drawn by `createWaterSlabRenderer` (also usable on its own), themed with `renderer: { theme, sizes }` over `WATER_SLAB_THEME` and `WATER_SLAB_SIZES`, and restyled while running with `handle.setTheme({ theme, sizes })`; the sizes `shadow` (hard offset shadow), `wobble` (hand-drawn outlines, four variants per species) and `hatch` (hatched gold) are off by default; with `referenceScale` (px/Å) the stroke sizes hold at that zoom and follow the drawing scale, never thinner than a 1 px line or a 2 px hatch spacing; `canvases: { profiles }` adds a concentration-profile strip.
 - Handle: `call('setPotential', v)`, `call('setTemperature', T)` and `call('setCursorCharge', q)` reach the scene and are replayed after a rebuild; `set('speed', fsPerS)`; `observe(everyFs, fn)` for samples of temperature and energies; `on('ready' | 'layout' | 'stats' | 'warning' | 'error', fn)`; `probe(x, y)`, `pause()`, `resume()`, `setTheme({ theme, sizes })`, `rebuild()`, `destroy()`. `pointer: { filter }` turns the mouse probe off where the filter returns false; `prefers-reduced-motion` draws one frame after 8 ps instead of animating.
 
@@ -381,6 +383,78 @@ const sim = createSystem({
     velocity: { temperature: 300, seed: 1 },
 });
 ```
+
+## Lattice Monte Carlo
+
+`createLattice` builds a lattice Monte Carlo simulation the way SPPARKS composes one: a lattice, a model (the Hamiltonian) and a sweep (the moves), each a style looked up by name, in any units style:
+
+```js
+import { createLattice } from 'jiggle.js';
+
+const mc = createLattice({
+    units: 'lj',                                     // J, h, epsilon, mu are energies; temperature a temperature
+    lattice: { style: 'sq', nx: 64, ny: 64 },        // 'sq' (4 neighbours), 'tri' (6), 'hex' (honeycomb, 3); periodic
+    model: { style: 'ising', J: 1, h: 0 },
+    sweep: { style: 'wolff' },
+    temperature: 2.0,
+    init: { style: 'uniform', value: 1 },            // or { style: 'random' } (the default: values equally likely; fraction for two-state models)
+    seed: 1,
+});
+mc.run(200);                                         // sweeps
+for (let k = 0; k < 2000; k++) { mc.run(1); mc.sample(); }
+mc.averages();   // { energy, order: <|m|>, susceptibility, heatCapacity (in kB), binder, samples }
+```
+
+| Model | Coefficients | Hamiltonian | Order |
+|-------|--------------|-------------|-------|
+| `ising` | `J`, `h` | -J sum s_i s_j - sum (h + b_i) s_i, s = +-1 | magnetisation per site |
+| `potts` | `q`, `J`, `h` | -J sum delta(s_i, s_j) - sum (h + b_i) delta(s_i, 0), s = 0 .. q-1 | (q max_k N_k / N - 1)/(q - 1) |
+| `latticegas` | `epsilon`, `mu` | -epsilon sum n_i n_j - sum (mu + b_i) n_i, n = 0, 1 | coverage |
+
+The sums run over nearest-neighbour bonds and sites; b_i is a per-site field set with `mc.setBias(array | i => value | null)` in energy units.
+
+| Sweep | Moves |
+|-------|-------|
+| `metropolis` | N single-site moves (a flip, or another Potts state), Metropolis acceptance |
+| `glauber` | the same with acceptance 1/(1 + exp(dE/kT)) (heat bath for two-state models; for Potts with q > 2, Barker acceptance of a random other state) |
+| `wolff` | `clusters` Wolff cluster flips per sweep (default 1), for models whose bond energy depends only on whether the two states match (`ising`, `potts`) with J >= 0; fields and the bias enter through a Metropolis acceptance of each cluster flip |
+| `kawasaki` | N exchanges of a random site with a random neighbour, which keeps the number of sites in each state fixed |
+
+A Wolff sweep is a fixed number of clusters rather than "clusters until N sites flipped", because stopping on a count that depends on the cluster sizes samples biased states; above the critical temperature clusters are small, so raise `clusters` there. `averages()` divides by the current kT: call `mc.resetAverages()` after changing the temperature. The Binder cumulant is the usual one for the Ising magnetisation; for coverage and the Potts order it is only the same formula. `mc.temperature` can be changed between sweeps; `mc.energy()` and `mc.order()` give the current values; `mc.sweeps` counts sweeps. The pieces are exported too (`squareLattice`, `IsingModel`, `wolff`, `LatticeSimulation`, ...) for use without `createLattice`.
+
+Mounted as `scene: 'lattice'`, one engine step is one sweep (`speed` is sweeps per second), the lattice fills the canvas width, and the mouse adds a Gaussian local field of height `cursor.field` and width `cursor.radius` (defaults 1 and three spacings) to the Hamiltonian; `createLatticeRenderer` draws it (square cells on `sq`, discs otherwise), themed with `renderer: { theme: { bg, states } }` over `LATTICE_THEME`, one colour per model value. `call('setTemperature', T)` reaches the scene. In the default worker the scene uses the worker's own registries, so a style registered on the page is unknown there: mount with `worker: false`, or give `scene` the URL of a module that imports the same `jiggle.esm.js`, registers the style and has `export const createScene = createLatticeScene;`.
+
+### Adding lattice styles
+
+`registerLatticeStyle`, `registerModelStyle` and `registerSweepStyle` take `{ keys, make }` like the MD registries, with the parameters converted to internal real units: `make(params)` returns a `Lattice`, `make(params, { lattice })` a model, `make(params, { model })` a sweep function. A model extends `LatticeModel` with its states (integers from -128 to 127), a bond energy `pair(a, b)`, a site energy `site(i, v, bias)` (bias in kcal/mol) and `order(state)`; energy changes, totals and every sweep follow from those. A model that overrides `propose(state, i, random)` must keep the proposal symmetric. The Blume-Capel model:
+
+```js
+import { createLattice, registerModelStyle, LatticeModel } from 'jiggle.js';
+
+// Blume-Capel: spins -1, 0, +1 with a crystal field D
+class BlumeCapelModel extends LatticeModel {
+    constructor({ lattice, J, D }) {
+        super(lattice);
+        Object.assign(this, { J, D, values: [-1, 0, 1] });
+    }
+    pair(a, b) { return -this.J * a * b; }
+    site(i, v, bias) { return this.D * v * v - bias[i] * v; }
+    order(state) { return state.reduce((m, s) => m + s, 0) / state.length; }
+}
+
+registerModelStyle('blume-capel', {
+    keys: { J: 'energy', D: 'energy' },
+    make: (params, { lattice }) => new BlumeCapelModel({ lattice, ...params }),
+});
+
+const mc = createLattice({
+    units: 'lj', lattice: { style: 'sq', nx: 32, ny: 32 },
+    model: { style: 'blume-capel', J: 1, D: 0.5 }, sweep: { style: 'metropolis' },
+    temperature: 1.2, init: { style: 'uniform', value: 1 }, seed: 1,
+});
+```
+
+A sweep is `sim => { ... }` that changes `sim.state` and adds the energy change of what it accepted to `sim.rawEnergy`; `sim.model.delta(state, i, v, sim.bias)` gives the change for one site, `sim.kT` and `sim.random` the rest.
 
 ## Reference
 
@@ -739,8 +813,9 @@ npm run demo      # serve the demos on :3000
 | Folder | Holds |
 |--------|-------|
 | `src/core` | `Simulation`, `ParticleStore`, `SimulationClock`, `SpecialPairs` |
-| `src/input` | `createSystem`, the style registries and the built-in styles |
+| `src/input` | `createSystem`, `createLattice`, the style registries and the built-in styles |
 | `src/pair`, `src/kspace`, `src/bond`, `src/angle`, `src/fix`, `src/compute`, `src/boundary` | The building blocks, by LAMMPS category |
+| `src/lattice` | Lattice Monte Carlo: lattices, models, sweeps and `LatticeSimulation` |
 | `src/scenes` | Ready-made scenes (water slab, electrode slab) and their force fields |
 | `src/effects` | Non-physical demo forces |
 | `src/renderers`, `src/mount` | Drawing, and running a scene on a canvas with its worker |

@@ -4245,7 +4245,7 @@ async function loadStart(start) {
     }
 }
 
-async function createScene(options = {}, view) {
+async function createScene$1(options = {}, view) {
     const { start, layout: limits, sampleEveryFs = 10, profileWindowFs = 10000, rampKPerPs = 50, ...slabOptions } = options;
     const box = layout(view, limits, slabOptions);
     const opts = { ...slabOptions, width: box.width, height: box.height, window: Math.round(profileWindowFs / sampleEveryFs) };
@@ -4306,22 +4306,579 @@ async function createScene(options = {}, view) {
 var waterSlab = /*#__PURE__*/Object.freeze({
     __proto__: null,
     LAYOUT: LAYOUT,
-    createScene: createScene,
+    createScene: createScene$1,
     layout: layout
 });
 
-const BUILT_IN = { waterSlab };
+// A lattice model at a temperature, advanced in sweeps. Internally real units like Simulation: rawEnergy and the
+// bias are in kcal/mol; energy(), temperature, setBias and averages() speak the units style.
+class LatticeSimulation {
+    constructor({ model, sweep, temperature, state, rng = createRng(), units = createUnits('real') }) {
+        this.model   = model;
+        this.lattice = model.lattice;
+        this.units   = units;
+        this.random  = rng.random;
+        this._sweep  = sweep;
+        const n = this.lattice.count;
+        if (!model.values.every(v => Number.isInteger(v) && v >= -128 && v <= 127)) throw new RangeError(`LatticeSimulation: model values must be integers from -128 to 127 (the state is an Int8Array), got ${model.values.join(', ')}`);
+        this.state = new Int8Array(n);
+        if (state) {
+            if (state.length !== n) throw new RangeError(`LatticeSimulation: state needs ${n} entries, got ${state.length}`);
+            for (let i = 0; i < n; i++) {
+                if (!model.values.includes(state[i])) throw new RangeError(`LatticeSimulation: state[${i}] = ${state[i]} is not one of ${model.values.join(', ')}`);
+                this.state[i] = state[i];
+            }
+        } else this.state.fill(model.values[0]);
+        this.bias   = new Float64Array(n);
+        this.sweeps = 0;
+        this.temperature = temperature;
+        this.rawEnergy = model.energy(this.state, this.bias);
+        this.resetAverages();
+    }
+
+    get temperature() { return this.units.toUser('temperature', this._T); }
+    set temperature(t) {
+        const T = this.units.toInternal('temperature', t);
+        positive('LatticeSimulation temperature', T);
+        this._T = T;
+    }
+    get kT() { return KB * this._T; }
+
+    run(sweeps = 1) {
+        for (let k = 0; k < sweeps; k++) { this._sweep(this); this.sweeps++; }
+        return this;
+    }
+
+    energy() { return this.units.toUser('energy', this.rawEnergy); }
+    order() { return this.model.order(this.state); }
+
+    // A per-site field in energy units (an array, a function of the site index, or null to clear), added to the
+    // model's site energy.
+    setBias(values) {
+        const { bias, units } = this;
+        for (let i = 0; i < bias.length; i++) {
+            const v = values == null ? 0 : typeof values === 'function' ? values(i) : values[i];
+            if (!Number.isFinite(v)) throw new RangeError(`LatticeSimulation.setBias: site ${i} got ${v}`);
+            bias[i] = units.toInternal('energy', v);
+        }
+        this.rawEnergy = this.model.energy(this.state, bias);
+        return this;
+    }
+
+    sample() {
+        const e = this.rawEnergy, m = Math.abs(this.order()), a = this._acc;
+        a.n++; a.e += e; a.e2 += e * e; a.m += m; a.m2 += m * m; a.m4 += m * m * m * m;
+        return this;
+    }
+
+    resetAverages() {
+        this._acc = { n: 0, e: 0, e2: 0, m: 0, m2: 0, m4: 0 };
+        return this;
+    }
+
+    // Sample averages: energy (total), order (<|m|>), susceptibility N (<m^2> - <|m|>^2)/kT (per energy), heat capacity
+    // (<E^2> - <E>^2)/kT^2 (in kB), Binder cumulant 1 - <m^4>/(3 <m^2>^2). At the current temperature.
+    averages() {
+        const { n, e, e2, m, m2, m4 } = this._acc;
+        if (!n) throw new RangeError('LatticeSimulation.averages: no samples; call sample() first');
+        const E = e / n, M = m / n, M2 = m2 / n, kT = this.kT;
+        return {
+            samples: n,
+            energy: this.units.toUser('energy', E),
+            order: M,
+            susceptibility: this.lattice.count * (M2 - M * M) / this.units.toUser('energy', kT),
+            heatCapacity: Math.max(0, e2 / n - E * E) / (kT * kT),
+            binder: M2 > 0 ? 1 - (m4 / n) / (3 * M2 * M2) : 0,
+        };
+    }
+}
+
+const latticeStyles = new Map();
+const modelStyles = new Map();
+const sweepStyles = new Map();
+
+function register(map, fn, name, spec, { replace = false } = {}) {
+    if (typeof name !== 'string' || !name) throw new RangeError(`${fn}: the name must be a non-empty string`);
+    if (typeof spec?.make !== 'function') throw new RangeError(`${fn} '${name}': make must be a function`);
+    if (map.has(name) && !replace) throw new RangeError(`${fn}: '${name}' is already registered; pass { replace: true } to replace it`);
+    map.set(name, spec);
+}
+
+const simple = (map, fn) => (name, spec, options) => {
+    rejectUnknown(`${fn} '${name}'`, spec ?? {}, ['keys', 'make']);
+    register(map, fn, name, spec && { keys: spec.keys ?? {}, make: spec.make }, options);
+};
+
+// Lattice Monte Carlo styles for createLattice: make(params) returns a Lattice, make(params, { lattice }) a model,
+// make(params, { model }) a sweep function.
+const registerLatticeStyle = simple(latticeStyles, 'registerLatticeStyle');
+const registerModelStyle = simple(modelStyles, 'registerModelStyle');
+const registerSweepStyle = simple(sweepStyles, 'registerSweepStyle');
+const latticeStyle = name => latticeStyles.get(name);
+const modelStyle = name => modelStyles.get(name);
+const sweepStyle = name => sweepStyles.get(name);
+const latticeStyleNames = () => [...latticeStyles.keys()];
+const modelStyleNames = () => [...modelStyles.keys()];
+const sweepStyleNames = () => [...sweepStyles.keys()];
+
+// Sites of a periodic 2D lattice: positions (internal length), the periodic box, and neighbours in compressed rows
+// (the neighbours of site i are neighbors[offsets[i]] to neighbors[offsets[i + 1] - 1]).
+class Lattice {
+    constructor({ style, x, y, width, height, spacing, neighbors }) {
+        const count = x.length;
+        if (y.length !== count || neighbors.length !== count) throw new RangeError('Lattice: x, y and neighbors need one entry per site');
+        this.style   = style;
+        this.count   = count;
+        this.x       = Float64Array.from(x);
+        this.y       = Float64Array.from(y);
+        this.width   = width;
+        this.height  = height;
+        this.spacing = spacing;
+        this.offsets = new Int32Array(count + 1);
+        for (let i = 0; i < count; i++) this.offsets[i + 1] = this.offsets[i] + neighbors[i].length;
+        this.neighbors = Int32Array.from(neighbors.flat());
+    }
+}
+
+function checkSize(style, nx, ny, { min = [3, 3], even = [false, false] } = {}) {
+    for (const [name, n, lo, ev] of [['nx', nx, min[0], even[0]], ['ny', ny, min[1], even[1]]]) {
+        positiveInt(`${style} lattice ${name}`, n);
+        if (n < lo || (ev && n % 2)) throw new RangeError(`${style} lattice ${name} must be ${ev ? 'an even number ' : ''}at least ${lo}, got ${n}`);
+    }
+}
+
+const wrap = (k, n) => ((k % n) + n) % n;
+
+// Every lattice places its sites symmetrically inside the box [0, width] x [0, height].
+
+// Square lattice, 4 neighbours.
+function squareLattice({ nx, ny, spacing = 1 }) {
+    checkSize('sq', nx, ny);
+    positive('sq lattice spacing', spacing);
+    const id = (ix, iy) => wrap(iy, ny) * nx + wrap(ix, nx);
+    const x = [], y = [], neighbors = [];
+    for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
+        x.push((ix + 0.5) * spacing); y.push((iy + 0.5) * spacing);
+        neighbors.push([id(ix + 1, iy), id(ix - 1, iy), id(ix, iy + 1), id(ix, iy - 1)]);
+    }
+    return new Lattice({ style: 'sq', x, y, width: nx * spacing, height: ny * spacing, spacing, neighbors });
+}
+
+// Triangular lattice, 6 neighbours: rows of nx sites, odd rows shifted by half a spacing, so ny must be even.
+function triangularLattice({ nx, ny, spacing = 1 }) {
+    checkSize('tri', nx, ny, { min: [3, 4], even: [false, true] });
+    positive('tri lattice spacing', spacing);
+    const id = (ix, iy) => wrap(iy, ny) * nx + wrap(ix, nx);
+    const h = spacing * Math.sqrt(3) / 2;
+    const x = [], y = [], neighbors = [];
+    for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
+        const s = iy % 2;
+        x.push((ix + 0.25 + s / 2) * spacing); y.push((iy + 0.5) * h);
+        neighbors.push([id(ix + 1, iy), id(ix - 1, iy), id(ix - 1 + s, iy + 1), id(ix + s, iy + 1), id(ix - 1 + s, iy - 1), id(ix + s, iy - 1)]);
+    }
+    return new Lattice({ style: 'tri', x, y, width: nx * spacing, height: ny * h, spacing, neighbors });
+}
+
+// Honeycomb lattice, 3 neighbours, as ny zigzag rows of nx sites (a brick wall): each site bonds left and right,
+// and up when ix + iy is even, down otherwise.
+function honeycombLattice({ nx, ny, spacing = 1 }) {
+    checkSize('hex', nx, ny, { min: [4, 2], even: [true, true] });
+    positive('hex lattice spacing', spacing);
+    const id = (ix, iy) => wrap(iy, ny) * nx + wrap(ix, nx);
+    const x = [], y = [], neighbors = [];
+    for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
+        const up = (ix + iy) % 2 === 0;
+        x.push((ix + 0.5) * spacing * Math.sqrt(3) / 2); y.push((1.5 * iy + (up ? 1 : 0.5)) * spacing);
+        neighbors.push([id(ix + 1, iy), id(ix - 1, iy), id(ix, up ? iy + 1 : iy - 1)]);
+    }
+    return new Lattice({ style: 'hex', x, y, width: nx * spacing * Math.sqrt(3) / 2, height: 1.5 * ny * spacing, spacing, neighbors });
+}
+
+// A lattice Hamiltonian split into a bond energy pair(a, b) and a site energy site(i, v, bias), where bias is the
+// per-site field array of the simulation. Subclasses define those two, values (the site states) and order(state);
+// propose(state, i, random) defaults to a uniformly chosen other value.
+class LatticeModel {
+    constructor(lattice) {
+        this.lattice = lattice;
+    }
+
+    propose(state, i, random) {
+        const { values } = this;
+        const k = values.indexOf(state[i]);
+        return values[(k + 1 + Math.floor(random() * (values.length - 1))) % values.length];
+    }
+
+    // Energy change when site i takes the value v.
+    delta(state, i, v, bias) {
+        const { offsets, neighbors } = this.lattice;
+        const s = state[i];
+        let d = this.site(i, v, bias) - this.site(i, s, bias);
+        for (let k = offsets[i], end = offsets[i + 1]; k < end; k++) {
+            const t = state[neighbors[k]];
+            d += this.pair(v, t) - this.pair(s, t);
+        }
+        return d;
+    }
+
+    energy(state, bias) {
+        const { offsets, neighbors, count } = this.lattice;
+        let bonds = 0, sites = 0;
+        for (let i = 0; i < count; i++) {
+            sites += this.site(i, state[i], bias);
+            for (let k = offsets[i], end = offsets[i + 1]; k < end; k++) bonds += this.pair(state[i], state[neighbors[k]]);
+        }
+        return sites + bonds / 2;
+    }
+}
+
+// E = -J sum_<ij> s_i s_j - sum_i (h + bias_i) s_i, s = +-1; the order is the magnetisation per site.
+class IsingModel extends LatticeModel {
+    constructor({ lattice, J, h = 0 }) {
+        super(lattice);
+        finite('ising J', J);
+        finite('ising h', h);
+        this.J = J;
+        this.h = h;
+        this.values = [-1, 1];
+    }
+
+    pair(a, b) { return -this.J * a * b; }
+    site(i, v, bias) { return -(this.h + bias[i]) * v; }
+    propose(state, i) { return -state[i]; }
+
+    order(state) {
+        let m = 0;
+        for (let i = 0; i < state.length; i++) m += state[i];
+        return m / state.length;
+    }
+}
+
+// E = -J sum_<ij> delta(s_i, s_j) - sum_i (h + bias_i) delta(s_i, 0), s = 0 .. q-1; the order is
+// (q max_k N_k / N - 1)/(q - 1), 0 when disordered and 1 when every site shares one state.
+class PottsModel extends LatticeModel {
+    constructor({ lattice, q, J, h = 0 }) {
+        super(lattice);
+        if (!Number.isInteger(q) || q < 2 || q > 127) throw new RangeError(`potts q must be an integer from 2 to 127, got ${q}`);
+        finite('potts J', J);
+        finite('potts h', h);
+        this.q = q;
+        this.J = J;
+        this.h = h;
+        this.values = Array.from({ length: q }, (_, k) => k);
+        this._counts = new Int32Array(q);
+    }
+
+    pair(a, b) { return a === b ? -this.J : 0; }
+    site(i, v, bias) { return v === 0 ? -(this.h + bias[i]) : 0; }
+
+    order(state) {
+        const counts = this._counts.fill(0);
+        for (let i = 0; i < state.length; i++) counts[state[i]]++;
+        let max = 0;
+        for (const c of counts) if (c > max) max = c;
+        return (this.q * max / state.length - 1) / (this.q - 1);
+    }
+}
+
+// E = -epsilon sum_<ij> n_i n_j - sum_i (mu + bias_i) n_i, n = 0 or 1 (grand canonical; kawasaki keeps N fixed);
+// the order is the coverage.
+class LatticeGasModel extends LatticeModel {
+    constructor({ lattice, epsilon, mu = 0 }) {
+        super(lattice);
+        finite('latticegas epsilon', epsilon);
+        finite('latticegas mu', mu);
+        this.epsilon = epsilon;
+        this.mu = mu;
+        this.values = [0, 1];
+    }
+
+    pair(a, b) { return -this.epsilon * a * b; }
+    site(i, v, bias) { return -(this.mu + bias[i]) * v; }
+    propose(state, i) { return 1 - state[i]; }
+
+    order(state) {
+        let n = 0;
+        for (let i = 0; i < state.length; i++) n += state[i];
+        return n / state.length;
+    }
+}
+
+// Sweep styles: make(params, { model }) returns sweep(sim), which attempts as many moves as there are sites and
+// adds the energy change of every accepted move to sim.rawEnergy.
+
+// One sweep of single-site moves accepted with accept(dE/kT, random).
+const singleSite = accept => () => sim => {
+    const { state, bias, model, random } = sim;
+    const n = state.length, beta = 1 / sim.kT;
+    let e = 0;
+    for (let k = 0; k < n; k++) {
+        const i = Math.floor(random() * n);
+        const v = model.propose(state, i, random);
+        const d = model.delta(state, i, v, bias);
+        if (accept(beta * d, random)) { state[i] = v; e += d; }
+    }
+    sim.rawEnergy += e;
+};
+
+const metropolis = singleSite((x, random) => x <= 0 || random() < Math.exp(-x));
+const glauber = singleSite((x, random) => random() < 1 / (1 + Math.exp(x)));
+
+// Kawasaki exchange: a random site swaps its value with a random neighbour, with Metropolis acceptance, so the
+// number of sites in each state stays fixed.
+function kawasaki() {
+    return sim => {
+        const { state, bias, model, random } = sim;
+        const { offsets, neighbors } = model.lattice;
+        const n = state.length, beta = 1 / sim.kT;
+        let e = 0;
+        for (let k = 0; k < n; k++) {
+            const i = Math.floor(random() * n);
+            const j = neighbors[offsets[i] + Math.floor(random() * (offsets[i + 1] - offsets[i]))];
+            const si = state[i], sj = state[j];
+            if (si === sj) continue;
+            const d1 = model.delta(state, i, sj, bias);
+            state[i] = sj;
+            const d = d1 + model.delta(state, j, si, bias);
+            if (d <= 0 || random() < Math.exp(-beta * d)) { state[j] = si; e += d; }
+            else state[i] = si;
+        }
+        sim.rawEnergy += e;
+    };
+}
+
+// Wolff clusters grow over bonds alone (the model's pair must be Potts-like and its propose symmetric), with p = 1 - exp(-(pair(a, b) - pair(a, a))/kT); the flip is then accepted
+// with the Metropolis probability of the site energies, which keeps fields and the bias exact. One sweep is a fixed
+// number of clusters: stopping once the flipped sites reach N would sample size-biased states.
+function wolff({ clusters = 1 }, { model }) {
+    positiveInt("sweep 'wolff' clusters", clusters);
+    const { values } = model, same = model.pair(values[0], values[0]), other = model.pair(values[0], values[1]);
+    for (const a of values) for (const b of values) {
+        if (model.pair(a, b) !== (a === b ? same : other)) throw new RangeError(`sweep 'wolff' needs a bond energy that depends only on whether the two states match (ising, potts); ${model.constructor.name} has pair(${a}, ${b}) = ${model.pair(a, b)}`);
+    }
+    if (other < same) throw new RangeError("sweep 'wolff' needs a ferromagnetic coupling (J >= 0)");
+    const n = model.lattice.count;
+    const mark = new Int32Array(n), members = new Int32Array(n);
+    let stamp = 0;
+    return sim => {
+        const { state, bias, random } = sim;
+        const { offsets, neighbors } = model.lattice;
+        const kT = sim.kT;
+        let e = 0;
+        for (let c = 0; c < clusters; c++) {
+            const seed = Math.floor(random() * n);
+            const old = state[seed], nv = model.propose(state, seed, random);
+            const p = 1 - Math.exp(-(model.pair(old, nv) - model.pair(old, old)) / kT);
+            if (++stamp === 0x7fffffff) { mark.fill(0); stamp = 1; }
+            mark[seed] = stamp; members[0] = seed;
+            let size = 1, dField = 0;
+            for (let q = 0; q < size; q++) {
+                const i = members[q];
+                dField += model.site(i, nv, bias) - model.site(i, old, bias);
+                for (let k = offsets[i], end = offsets[i + 1]; k < end; k++) {
+                    const j = neighbors[k];
+                    if (mark[j] !== stamp && state[j] === old && random() < p) { mark[j] = stamp; members[size++] = j; }
+                }
+            }
+            if (dField > 0 && random() >= Math.exp(-dField / kT)) continue;
+            for (let q = 0; q < size; q++) {
+                const i = members[q];
+                e += model.delta(state, i, nv, bias);
+                state[i] = nv;
+            }
+        }
+        sim.rawEnergy += e;
+    };
+}
+
+const SIZE = { nx: null, ny: null, spacing: 'length' };
+registerLatticeStyle('sq', { keys: SIZE, make: squareLattice });
+registerLatticeStyle('tri', { keys: SIZE, make: triangularLattice });
+registerLatticeStyle('hex', { keys: SIZE, make: honeycombLattice });
+
+const model = Model => (p, { lattice }) => new Model({ lattice, ...p });
+registerModelStyle('ising', { keys: { J: 'energy', h: 'energy' }, make: model(IsingModel) });
+registerModelStyle('potts', { keys: { q: null, J: 'energy', h: 'energy' }, make: model(PottsModel) });
+registerModelStyle('latticegas', { keys: { epsilon: 'energy', mu: 'energy' }, make: model(LatticeGasModel) });
+
+registerSweepStyle('metropolis', { make: metropolis });
+registerSweepStyle('glauber', { make: glauber });
+registerSweepStyle('wolff', { keys: { clusters: null }, make: wolff });
+registerSweepStyle('kawasaki', { make: kawasaki });
+
+const TOP = ['units', 'lattice', 'model', 'sweep', 'temperature', 'init', 'seed'];
+
+function styled(what, block, lookup, names, u) {
+    if (!block || typeof block !== 'object') throw new RangeError(`createLattice: ${what} must be { style, ... }; styles: ${names().join(', ')}`);
+    const { style, ...params } = block;
+    const spec = lookup(style);
+    if (!spec) throw new RangeError(`createLattice: unknown ${what} style '${style}'; known: ${names().join(', ')}`);
+    rejectUnknown(`createLattice ${what} '${style}'`, params, Object.keys(spec.keys));
+    const internal = Object.fromEntries(Object.entries(params).map(([k, v]) => [k, spec.keys[k] && typeof v === 'number' ? u.toInternal(spec.keys[k], v) : v]));
+    return { spec, params: internal };
+}
+
+function initialState(init, model, count, rng) {
+    if (!init || typeof init !== 'object') throw new RangeError("createLattice: init must be { style: 'random' | 'uniform', ... }");
+    const { values } = model;
+    if (init.style === 'uniform') {
+        rejectUnknown("createLattice init 'uniform'", init, ['style', 'value']);
+        if (!values.includes(init.value)) throw new RangeError(`createLattice: init value must be one of ${values.join(', ')}, got ${init.value}`);
+        return new Array(count).fill(init.value);
+    }
+    if (init.style === 'random') {
+        rejectUnknown("createLattice init 'random'", init, ['style', 'fraction']);
+        if (init.fraction === undefined) return Array.from({ length: count }, () => values[Math.floor(rng.random() * values.length)]);
+        if (values.length !== 2) throw new RangeError(`createLattice: init fraction needs a two-state model; this one has ${values.length} states`);
+        if (!(init.fraction >= 0 && init.fraction <= 1)) throw new RangeError(`createLattice: init fraction must be in [0, 1], got ${init.fraction}`);
+        return Array.from({ length: count }, () => values[rng.random() < init.fraction ? 1 : 0]);
+    }
+    throw new RangeError(`createLattice: unknown init style '${init.style}'; known: random, uniform`);
+}
+
+// A lattice Monte Carlo simulation from a SPPARKS-like description: lattice, model and sweep styles, a temperature,
+// an initial state and a seed, in any units style.
+function createLattice(input) {
+    if (!input || typeof input !== 'object') throw new RangeError('createLattice: input must be an object');
+    rejectUnknown('createLattice', input, TOP);
+    const { units = 'real', lattice, model, sweep, temperature, init = { style: 'random' }, seed } = input;
+    if (temperature === undefined) throw new RangeError('createLattice: temperature is required');
+    const u = createUnits(units);
+    const L = styled('lattice', lattice, latticeStyle, latticeStyleNames, u);
+    const lat = L.spec.make(L.params);
+    const M = styled('model', model, modelStyle, modelStyleNames, u);
+    const mod = M.spec.make(M.params, { lattice: lat });
+    const S = styled('sweep', sweep, sweepStyle, sweepStyleNames, u);
+    const sw = S.spec.make(S.params, { model: mod });
+    const rng = createRng(seed);
+    return new LatticeSimulation({ model: mod, sweep: sw, temperature, state: initialState(init, mod, lat.count, rng), rng, units: u });
+}
+
+const LATTICE_THEME = { bg: '#141A26', states: ['#2E5E8C', '#F2C230'] };
+
+const hues = q => Array.from({ length: q }, (_, k) => `hsl(${Math.round(360 * k / q)}, 65%, 58%)`);
+
+// Draws a LatticeSimulation: square cells for 'sq', discs one spacing across otherwise, one colour per state value
+// (theme.states, in the order of model.values, extended with generated hues when the model has more states). Sites
+// near an edge are drawn again across it, as the lattice is periodic.
+function createLatticeRenderer(ctx, mc, { theme = {}, dpr = 1, scale } = {}) {
+    const { lattice, model } = mc;
+    const { x, y, count, spacing, width, height } = lattice;
+    const index = new Map(model.values.map((v, k) => [v, k]));
+    let col, px;
+    const setLook = look => {
+        col = { ...LATTICE_THEME, ...look.theme };
+        const n = model.values.length;
+        if (col.states.length < n) col = { ...col, states: [...col.states, ...hues(n).slice(col.states.length)] };
+    };
+    setLook({ theme });
+    const setScale = () => { px = scale * dpr; };
+    setScale();
+
+    function draw() {
+        const W = ctx.canvas?.width ?? width * px, H = ctx.canvas?.height ?? height * px;
+        ctx.fillStyle = col.bg;
+        ctx.fillRect(0, 0, W, H);
+        const half = spacing / 2, r = half * px, square = lattice.style === 'sq';
+        const { state } = mc;
+        for (let k = 0; k < model.values.length; k++) {
+            ctx.beginPath();
+            const shape = (cx, cy) => {
+                if (square) {
+                    const x0 = Math.round((cx - half) * px), y0 = Math.round((cy - half) * px);
+                    ctx.rect(x0, y0, Math.round((cx + half) * px) - x0, Math.round((cy + half) * px) - y0);
+                } else {
+                    ctx.moveTo(cx * px + r, cy * px);
+                    ctx.arc(cx * px, cy * px, r, 0, 2 * Math.PI);
+                }
+            };
+            for (let i = 0; i < count; i++) {
+                if (index.get(state[i]) !== k) continue;
+                const cx = x[i], cy = y[i];
+                shape(cx, cy);
+                const sx = cx < half ? width : cx > width - half ? -width : 0;
+                const sy = cy < half ? height : cy > height - half ? -height : 0;
+                if (sx) shape(cx + sx, cy);
+                if (sy) shape(cx, cy + sy);
+                if (sx && sy) shape(cx + sx, cy + sy);
+            }
+            ctx.fillStyle = col.states[k];
+            ctx.fill();
+        }
+    }
+
+    return {
+        draw,
+        resize(next) {
+            ({ dpr = dpr, scale = scale } = next);
+            setScale();
+        },
+        setTheme(look = {}) { setLook(look); },
+    };
+}
+
+// A lattice Monte Carlo scene for mount. Options are createLattice's (sweep defaults to metropolis) plus
+// cursor: { field, radius } in the units style; the lattice fills the canvas width. One step is one sweep and dt is
+// 1, so the engine's clock and speed count sweeps. The cursor adds a Gaussian local field of that height and width
+// to the Hamiltonian, so it acts through the model.
+async function createScene(options = {}, view) {
+    const { cursor = {}, sweep = { style: 'metropolis' }, ...input } = options;
+    rejectUnknown('lattice scene cursor', cursor, ['field', 'radius']);
+    const mc = createLattice({ ...input, sweep });
+    const { lattice, units } = mc;
+    const field = cursor.field ?? 1;
+    const radius = units.toInternal('length', cursor.radius ?? 3 * units.toUser('length', lattice.spacing));
+    const scale = view.cssWidth / lattice.width;
+    const box = { width: lattice.width, height: lattice.height, scale, heightPx: lattice.height * scale };
+    let probe = null;
+
+    const applyProbe = point => {
+        if (!point) { mc.setBias(null); return; }
+        const { x, y, width, height } = lattice;
+        mc.setBias(i => {
+            let dx = Math.abs(x[i] - point.x), dy = Math.abs(y[i] - point.y);
+            dx = Math.min(dx, width - dx); dy = Math.min(dy, height - dy);
+            const r2 = (dx * dx + dy * dy) / (radius * radius);
+            return r2 < 9 ? field * Math.exp(-r2 / 2) : 0;
+        });
+    };
+
+    return {
+        mc, dt: 1, layout: box, fresh: false, warning: null,
+        get timeFs() { return mc.sweeps; },
+        step() { mc.run(1); },
+        afterStep() {},
+        setProbe(point) {
+            if (point ? probe && point.x === probe.x && point.y === probe.y : !probe) return;
+            probe = point && { x: point.x, y: point.y };
+            applyProbe(probe);
+        },
+        readout: () => ({ temperature: mc.temperature, timeFs: mc.sweeps }),
+        observables: () => ({ t: mc.sweeps, T: mc.temperature, energy: mc.energy() / lattice.count, order: mc.order() }),
+        calls: {
+            setTemperature: T => { mc.temperature = T; },
+        },
+        renderer: (ctx, extras = {}, data = {}) => createLatticeRenderer(ctx, mc, { ...data, dpr: view.dpr, scale }),
+    };
+}
+
+var lattice = /*#__PURE__*/Object.freeze({
+    __proto__: null,
+    createScene: createScene
+});
+
+const BUILT_IN = { waterSlab, lattice };
 
 // A built-in scene by name, or a scene module loaded from a URL.
 const loadScene = async scene => BUILT_IN[scene] ?? import(/* @vite-ignore */ /* webpackIgnore: true */ scene);
 
 const HOST_MARK = 'jiggle-host';
 
-// True only in a dedicated worker that mount started with the marker in its URL, so importing jiggle anywhere else,
-// including a user's own worker, installs nothing.
-function isHostScope(scope) {
+// True only in a dedicated worker, for the copy of jiggle that mount started it with (its own URL carries the marker):
+// importing jiggle anywhere else, including a user's own worker or a scene module inside the host worker, installs
+// nothing.
+function isHostScope(scope, url = import.meta.url) {
     return !!scope && typeof scope.importScripts === 'function' && typeof scope.postMessage === 'function'
-        && !('document' in scope) && scope.location?.hash === '#' + HOST_MARK;
+        && !('document' in scope) && new URL(url).hash === '#' + HOST_MARK;
 }
 
 function installHost(scope) {

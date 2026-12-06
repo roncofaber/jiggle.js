@@ -587,6 +587,134 @@ export function registerBondStyle(name: string, style: BondStyle, options?: { re
 /** Adds an angle style createSystem can use by name; a registered name throws unless replace is true. */
 export function registerAngleStyle(name: string, style: AngleStyle, options?: { replace?: boolean }): void;
 
+/** Sites of a periodic 2D lattice: positions in Å, neighbours of site i at neighbors[offsets[i]] .. neighbors[offsets[i + 1] - 1]. */
+export class Lattice {
+    constructor(options: { style: string; x: ArrayLike<number>; y: ArrayLike<number>; width: number; height: number; spacing: number; neighbors: number[][] });
+    readonly style: string;
+    readonly count: number;
+    readonly x: Float64Array;
+    readonly y: Float64Array;
+    readonly width: number;
+    readonly height: number;
+    readonly spacing: number;
+    readonly offsets: Int32Array;
+    readonly neighbors: Int32Array;
+}
+export interface LatticeSize { nx: number; ny: number; /** Å; default 1. */ spacing?: number }
+/** Square lattice, 4 neighbours; nx, ny >= 3. */
+export function squareLattice(size: LatticeSize): Lattice;
+/** Triangular lattice, 6 neighbours, odd rows shifted half a spacing; nx >= 3, ny even and >= 4. */
+export function triangularLattice(size: LatticeSize): Lattice;
+/** Honeycomb lattice, 3 neighbours, as zigzag rows; nx even and >= 4, ny even and >= 2. */
+export function honeycombLattice(size: LatticeSize): Lattice;
+
+/** A lattice Hamiltonian as a bond energy pair(a, b) plus a site energy site(i, v, bias), in kcal/mol. */
+export abstract class LatticeModel {
+    constructor(lattice: Lattice);
+    readonly lattice: Lattice;
+    /** The site states. */
+    values: number[];
+    abstract pair(a: number, b: number): number;
+    abstract site(i: number, v: number, bias: Float64Array): number;
+    abstract order(state: Int8Array): number;
+    /** A new value for site i; default a uniformly chosen other value. Must be a symmetric proposal. */
+    propose(state: Int8Array, i: number, random: () => number): number;
+    /** Energy change if site i took the value v. */
+    delta(state: Int8Array, i: number, v: number, bias: Float64Array): number;
+    energy(state: Int8Array, bias: Float64Array): number;
+}
+/** E = -J sum s_i s_j - sum (h + bias_i) s_i, s = +-1; order: magnetisation per site. */
+export class IsingModel extends LatticeModel {
+    constructor(options: { lattice: Lattice; J: number; h?: number });
+    pair(a: number, b: number): number;
+    site(i: number, v: number, bias: Float64Array): number;
+    order(state: Int8Array): number;
+}
+/** E = -J sum delta(s_i, s_j) - sum (h + bias_i) delta(s_i, 0), s = 0 .. q-1; order (q max_k N_k / N - 1)/(q - 1). */
+export class PottsModel extends LatticeModel {
+    constructor(options: { lattice: Lattice; q: number; J: number; h?: number });
+    pair(a: number, b: number): number;
+    site(i: number, v: number, bias: Float64Array): number;
+    order(state: Int8Array): number;
+}
+/** E = -epsilon sum n_i n_j - sum (mu + bias_i) n_i, n = 0 or 1; order: coverage. */
+export class LatticeGasModel extends LatticeModel {
+    constructor(options: { lattice: Lattice; epsilon: number; mu?: number });
+    pair(a: number, b: number): number;
+    site(i: number, v: number, bias: Float64Array): number;
+    order(state: Int8Array): number;
+}
+/** One sweep: moves on sim.state that add their energy change to sim.rawEnergy. */
+export type LatticeSweep = (sim: LatticeSimulation) => void;
+export function metropolis(params?: object, context?: { model: LatticeModel }): LatticeSweep;
+export function glauber(params?: object, context?: { model: LatticeModel }): LatticeSweep;
+/** clusters: cluster flips per sweep, default 1. Needs a Potts-like pair (depending only on whether the states match, as ising and potts) with J >= 0. */
+export function wolff(params: { clusters?: number }, context: { model: LatticeModel }): LatticeSweep;
+export function kawasaki(params?: object, context?: { model: LatticeModel }): LatticeSweep;
+
+export interface LatticeAverages {
+    samples: number;
+    /** Mean total energy, in the units style. */
+    energy: number;
+    /** Mean |order|. */
+    order: number;
+    /** N (<m^2> - <|m|>^2) / kT, per energy of the units style. */
+    susceptibility: number;
+    /** (<E^2> - <E>^2) / kT^2, in kB. */
+    heatCapacity: number;
+    /** 1 - <m^4> / (3 <m^2>^2). */
+    binder: number;
+}
+export class LatticeSimulation {
+    constructor(options: { model: LatticeModel; sweep: LatticeSweep; temperature: number; state?: ArrayLike<number>; rng?: Rng; units?: Units });
+    readonly model: LatticeModel;
+    readonly lattice: Lattice;
+    readonly units: Units;
+    readonly state: Int8Array;
+    /** Per-site field in kcal/mol; set it with setBias. */
+    readonly bias: Float64Array;
+    readonly sweeps: number;
+    /** Energy kept up by the moves, in kcal/mol. */
+    rawEnergy: number;
+    /** In the units style. */
+    temperature: number;
+    /** kB T in kcal/mol. */
+    readonly kT: number;
+    random: () => number;
+    run(sweeps?: number): this;
+    /** In the units style. */
+    energy(): number;
+    order(): number;
+    /** A per-site field in energy units (array, function of the site index, or null to clear). */
+    setBias(values: ArrayLike<number> | ((i: number) => number) | null): this;
+    sample(): this;
+    resetAverages(): this;
+    /** Over the samples since resetAverages, divided by the current kT: reset after changing the temperature. */
+    averages(): LatticeAverages;
+}
+export interface LatticeInput {
+    units?: UnitStyle;
+    /** 'sq', 'tri', 'hex' (nx, ny, spacing in the style's length) or a registered style. */
+    lattice: { style: string; nx?: number; ny?: number; spacing?: number; [key: string]: unknown };
+    /** 'ising' (J, h), 'potts' (q, J, h), 'latticegas' (epsilon, mu) or a registered style; energies in the style's units. */
+    model: { style: string; [key: string]: unknown };
+    /** 'metropolis', 'glauber', 'wolff' (clusters), 'kawasaki' or a registered style. */
+    sweep: { style: string; [key: string]: unknown };
+    temperature: number;
+    /** Default random with every value equally likely; fraction (two-state models only) is the share of the second value (spin up, occupied). */
+    init?: { style: 'random'; fraction?: number } | { style: 'uniform'; value: number };
+    seed?: number;
+}
+/** Builds a LatticeSimulation from a SPPARKS-like input in the given units style. Unknown keys throw. */
+export function createLattice(input: LatticeInput): LatticeSimulation;
+export interface LatticeStyle { keys?: { [key: string]: UnitDimension | string | null }; make(params: { [key: string]: unknown }): Lattice }
+export interface ModelStyle { keys?: { [key: string]: UnitDimension | string | null }; make(params: { [key: string]: unknown }, context: { lattice: Lattice }): LatticeModel }
+export interface SweepStyle { keys?: { [key: string]: UnitDimension | string | null }; make(params: { [key: string]: unknown }, context: { model: LatticeModel }): LatticeSweep }
+/** Adds a lattice, model or sweep style createLattice can use by name; params arrive in internal real units. */
+export function registerLatticeStyle(name: string, style: LatticeStyle, options?: { replace?: boolean }): void;
+export function registerModelStyle(name: string, style: ModelStyle, options?: { replace?: boolean }): void;
+export function registerSweepStyle(name: string, style: SweepStyle, options?: { replace?: boolean }): void;
+
 export const AU_ION_3D: { Na: { epsilon: number; sigma: number }; Cl: { epsilon: number; sigma: number } };
 export const AU_ION_2D: { Na: { epsilon: number; sigma: number }; Cl: { epsilon: number; sigma: number } };
 
@@ -1240,6 +1368,16 @@ export interface WaterSlabRenderer {
 
 export function createWaterSlabRenderer(ctx: Context2D, scene: WaterSlabScene, options: WaterSlabRendererOptions): WaterSlabRenderer;
 
+export interface LatticeTheme { bg: string; /** One colour per model value, in order. */ states: string[] }
+export const LATTICE_THEME: LatticeTheme;
+export interface LatticeRenderer {
+    draw(options?: { elapsedMs?: number }): void;
+    resize(options: { dpr?: number; scale?: number }): void;
+    setTheme(look: { theme?: Partial<LatticeTheme> }): void;
+}
+/** Square cells for 'sq', discs otherwise; scale in px per Å. */
+export function createLatticeRenderer(ctx: Context2D, mc: LatticeSimulation, options: { theme?: Partial<LatticeTheme>; dpr?: number; scale: number }): LatticeRenderer;
+
 export interface WaterSlabLayoutLimits {
     boxWidth?: number; boxHeight?: number; minScale?: number; minHeightPx?: number; maxHeightPx?: number;
 }
@@ -1261,7 +1399,8 @@ export interface MountScene {
     afterStep(): void;
     /** The probe position in Å (the engine divides CSS px by `layout.scale`), or null to remove it. */
     setProbe(point: { x: number; y: number } | null, steps: number): void;
-    relax(steps?: number): void;
+    /** Needed when fresh is true. */
+    relax?(steps?: number): void;
     readout(): Record<string, number>;
     observables(): Record<string, number> & { t: number };
     calls: Record<string, (...args: any[]) => void>;
@@ -1276,11 +1415,11 @@ export interface MountScene {
 }
 
 export interface MountOptions {
-    /** 'waterSlab', or the URL of a module exporting createScene(options, view). */
+    /** 'waterSlab', 'lattice', or the URL of a module exporting createScene(options, view). */
     scene: string;
-    /** Structured-cloneable options for the scene; for the water slab, createWaterSlab options plus start (URL or exported state), layout, sampleEveryFs, profileWindowFs, rampKPerPs. */
+    /** Structured-cloneable options for the scene; for the water slab, createWaterSlab options plus start (URL or exported state), layout, sampleEveryFs, profileWindowFs, rampKPerPs; for 'lattice', createLattice input (sweep defaults to metropolis) plus cursor { field, radius }, one step per sweep. */
     options?: object;
-    /** Structured-cloneable renderer data, for the water slab { theme, sizes }. */
+    /** Structured-cloneable renderer data, for the water slab { theme, sizes }, for 'lattice' { theme }. */
     renderer?: object;
     /** Simulated fs per real second (default 600). */
     speed?: number;
@@ -1326,3 +1465,5 @@ export interface MountHandle {
 }
 
 export function mount(canvas: HTMLCanvasElement, options: MountOptions): MountHandle;
+/** The 'lattice' scene's createScene, for a scene module that registers its own lattice styles in the worker. */
+export function createLatticeScene(options: object, view: MountView): Promise<MountScene>;

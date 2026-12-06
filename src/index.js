@@ -1,5 +1,5 @@
-// Sources follow LAMMPS categories (core, pair, kspace, bond, fix, compute, boundary), with input (createSystem
-// and the style registries), scenes, effects (non-physical demo forces), renderers, mount and utils.
+// Sources follow LAMMPS categories (core, pair, kspace, bond, fix, compute, boundary), with input (createSystem,
+// createLattice and the style registries), lattice (Monte Carlo), scenes, effects (non-physical demo forces), renderers, mount and utils.
 
 // core
 export { Simulation }         from './core/Simulation.js';
@@ -54,6 +54,16 @@ export { MeanSquaredDisplacement } from './compute/MeanSquaredDisplacement.js';
 export { yAveragedKernel, potentialProfile } from './compute/potential.js';
 export { wham, harmonicRestraint } from './compute/wham.js';
 
+// lattice (Monte Carlo)
+export { Lattice }            from './lattice/Lattice.js';
+export { squareLattice, triangularLattice, honeycombLattice } from './lattice/lattices.js';
+export { LatticeModel }       from './lattice/LatticeModel.js';
+export { IsingModel }         from './lattice/IsingModel.js';
+export { PottsModel }         from './lattice/PottsModel.js';
+export { LatticeGasModel }    from './lattice/LatticeGasModel.js';
+export { LatticeSimulation }  from './lattice/LatticeSimulation.js';
+export { metropolis, glauber, wolff, kawasaki } from './lattice/sweeps.js';
+
 // boundary
 export { PeriodicBoundary }   from './boundary/PeriodicBoundary.js';
 export { SlabBoundary }       from './boundary/SlabBoundary.js';
@@ -77,10 +87,12 @@ export { FlockForce }         from './effects/FlockForce.js';
 // renderers
 export { CanvasRenderer }     from './renderers/CanvasRenderer.js';
 export { createWaterSlabRenderer, WATER_SLAB_THEME, WATER_SLAB_SIZES } from './renderers/WaterSlabRenderer.js';
+export { createLatticeRenderer, LATTICE_THEME } from './renderers/LatticeRenderer.js';
 
 // mount
 export { mount }              from './mount/mount.js';
 export { layout as waterSlabLayout } from './mount/scenes/waterSlab.js';
+export { createScene as createLatticeScene } from './mount/scenes/lattice.js';
 import './mount/host.js';
 
 // utils
