@@ -831,7 +831,25 @@ export interface LJForceOptions {
 }
 
 /** The shared engine of the species pair styles: per-pair table, cell or Verlet list, special-pair weights. */
-export class PairForce {
+export interface PairForceOptions<C = any, E = any> {
+    /** Per-species coefficients, mixed by mix for unlike pairs without an override. */
+    species?: Record<string, C>;
+    /** Explicit pairs keyed 'A-B' in either order. */
+    overrides?: Record<string, C>;
+    mix(a: C, b: C, nameA: string, nameB: string): C;
+    /** The cutoff of a pair, in Å, from its coefficients. */
+    cutoff(raw: C): number;
+    /** The precomputed entry force() and energy() receive; the engine adds rc2. */
+    entry(raw: C, rc: number): E;
+    /** Verlet list skin in Å (default 0: rebuild the cell list every step). */
+    skin?: number;
+}
+export class PairForce<E = any> {
+    constructor(options: PairForceOptions<any, E>);
+    /** Force over r for a pair at squared distance r2 (0 < r2 < entry.rc2). */
+    force(entry: E & { rc2: number }, r2: number): number;
+    energy(entry: E & { rc2: number }, r2: number): number;
+    onRemove(): void;
     skin: number;
     rebuilds: number;
     /** The largest pair cutoff in Å. */
@@ -861,20 +879,24 @@ export class SpecialPairs {
     constructor(count: number, bonds: [number, number][]);
     level(i: number, j: number): number;
 }
-/** E = K (r - r0)^2. Removing a particle from a simulation with bonded terms throws. */
-export class HarmonicBondForce {
+/** Base of the bonded forces: onRemove throws, since bonded terms refer to atoms by index. */
+export class BondedForce {
+    onRemove(): never;
+}
+/** E = K (r - r0)^2. */
+export class HarmonicBondForce extends BondedForce {
     constructor(options?: { bonds?: { i: number; j: number; K: number; r0: number }[] });
     apply(store: ParticleStore, sim: Simulation): void;
     potentialEnergy(store: ParticleStore, sim: Simulation): number;
 }
 /** LAMMPS FENE: -K R0^2/2 ln(1 - (r/R0)^2) plus WCA below 2^(1/6) sigma. */
-export class FENEBondForce {
+export class FENEBondForce extends BondedForce {
     constructor(options?: { bonds?: { i: number; j: number; K: number; R0: number; epsilon: number; sigma: number }[] });
     apply(store: ParticleStore, sim: Simulation): void;
     potentialEnergy(store: ParticleStore, sim: Simulation): number;
 }
 /** E = K (theta - theta0)^2 with theta0 in radians and j the vertex. */
-export class HarmonicAngleForce {
+export class HarmonicAngleForce extends BondedForce {
     constructor(options?: { angles?: { i: number; j: number; k: number; K: number; theta0: number }[] });
     apply(store: ParticleStore, sim: Simulation): void;
     potentialEnergy(store: ParticleStore, sim: Simulation): number;

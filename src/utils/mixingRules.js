@@ -55,19 +55,3 @@ export function morseMix(pA, pB) {
         a:  Math.sqrt(pA.a * pB.a),
     };
 }
-
-// Build full pair lookup table; overrides replace computed cross-pair values
-export function buildPairTable(speciesParams, mixFn, overrides = {}) {
-    const keys = Object.keys(speciesParams);
-    overrides = normalizePairs(overrides, keys);
-    const table = {};
-    for (let i = 0; i < keys.length; i++) {
-        for (let j = i; j < keys.length; j++) {
-            const k = pairKey(keys[i], keys[j]);
-            table[k] = k in overrides
-                ? overrides[k]
-                : mixFn(speciesParams[keys[i]], speciesParams[keys[j]]);
-        }
-    }
-    return table;
-}

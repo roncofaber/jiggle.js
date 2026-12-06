@@ -173,8 +173,8 @@ export function createSystem(input = {}) {
     placeAtoms(sim, atoms, species, box, rng);
     if ((bonds?.length || angles?.length) && !Array.isArray(atoms)) throw new RangeError('createSystem: bonds and angles need explicit atoms (an array), whose order gives the indices');
     const terms = {
-        bond: readTerms('bond', termSpecs.bond, bond, forceField.bonds, bonds, sim.store.count),
-        angle: readTerms('angle', termSpecs.angle, angle, forceField.angles, angles, sim.store.count),
+        bond: readTerms('bond', termSpecs.bond, bond, forceField.bonds ?? undefined, bonds, sim.store.count),
+        angle: readTerms('angle', termSpecs.angle, angle, forceField.angles ?? undefined, angles, sim.store.count),
     };
     const weights = readSpecial(special);
     addPair(sim, pair, pairSpec, species, pairs, neighbor, specialPairs(sim.store.count, terms.bond), weights);

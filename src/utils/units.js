@@ -30,7 +30,7 @@ export function createUnits(style = 'real') {
         labels[dim] = parts.map(([d, p]) => p === 1 ? base.labels[d] : `${base.labels[d]}${p === -1 ? '⁻¹' : `^${p}`}`).join(' ');
     }
     const known = name => {
-        if (!(name in factors)) throw new RangeError(`units: unknown dimension '${name}'; known: ${Object.keys(factors).join(', ')}, combined with * and / and integer powers such as 'energy/length^2'`);
+        if (!Object.hasOwn(factors, name)) throw new RangeError(`units: unknown dimension '${name}'; known: ${Object.keys(factors).join(', ')}, combined with * and / and integer powers such as 'energy/length^2'`);
         return factors[name];
     };
     // A dimension is a name or a product of names with integer powers, such as 'energy*length^6' or 'energy/length^2'.
@@ -46,7 +46,7 @@ export function createUnits(style = 'real') {
         factors[dim] = f; labels[dim] = label;
         return f;
     };
-    const factor = dim => factors[dim] ?? parse(dim);
+    const factor = dim => (Object.hasOwn(factors, dim) ? factors[dim] : parse(dim));
     return {
         style,
         toInternal: (dim, v) => v * factor(dim),

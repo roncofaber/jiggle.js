@@ -121,8 +121,9 @@ export class Simulation {
     // Remove by index (O(1) swap-with-last).
     removeParticle(index) {
         const last = this.store.count - 1;
-        for (const c of this.constraints) c.onRemove?.(index, last, this.store);
+        // Forces first: a bonded force refuses by throwing, before any constraint has renumbered its indices.
         for (const f of this.forces) f.onRemove?.(index, last, this.store);
+        for (const c of this.constraints) c.onRemove?.(index, last, this.store);
         this.store.remove(index);
         this._forcesStale = true;
         return this;

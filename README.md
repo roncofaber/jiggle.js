@@ -299,7 +299,7 @@ const lj = createSystem({
   | `morse` | `cutoff` | `D0`, `alpha`, `r0` | `D0 [exp(-2 alpha (r - r0)) - 2 exp(-alpha (r - r0))]` | geometric `D0`, `alpha`; arithmetic `r0` |
 
 - `fixes`: `langevin` (`temperature`, `damp`), `nvt` (Nose-Hoover chain, `damp` is tau), `temp/berendsen`, `andersen` (`temperature`, `nu` in 1/fs; not a LAMMPS fix style).
-- Differences from LAMMPS: `lj/cut` is shifted so the energy is zero at the cutoff (LAMMPS `pair_modify shift yes`), so `energy().potential` differs from an unshifted LAMMPS `pe` by a constant; a non-periodic side (`f`) reflects atoms, like `fix wall/reflect`, instead of losing them; a pair cutoff plus the neighbor skin must stay under half of every periodic box length.
+- Differences from LAMMPS: every pair style is shifted so the energy is zero at the cutoff (LAMMPS `pair_modify shift yes`), so `energy().potential` differs from an unshifted LAMMPS `pe` by a constant; `morse` mixes (LAMMPS gives no rule); `wca` is jiggle's name for `lj/cut` at `2^(1/6) sigma`; a `special` weight between 0 and 1 scales the whole damped Coulomb pair term; a non-periodic side (`f`) reflects atoms, like `fix wall/reflect`, instead of losing them; a pair cutoff plus the neighbor skin must stay under half of every periodic box length.
 - `velocity` draws Maxwell-Boltzmann velocities, zeroes the total momentum and rescales so `sim.temperature()` equals the target.
 - `sim.energy()` returns `{ kinetic, potential, total }` in kcal/mol, the potential summed over the enabled forces that have one; `sim.kineticEnergy()` stays in the internal amu Å²/fs².
 - A species takes `mass`, `q` and the per-species coefficients of the pair style; `forceField.pairs` entries take the same coefficients. With `pair: null` only `mass` and `q`.
@@ -314,7 +314,7 @@ Bonded terms follow a LAMMPS data file: a style per kind, coefficients per type 
 | `bond` | `fene` | `K`, `R0`, `epsilon`, `sigma` | `-K R0^2/2 ln(1 - (r/R0)^2)` plus WCA below `2^(1/6) sigma` |
 | `angle` | `harmonic` | `K` (energy), `theta0` (degrees) | `K (theta - theta0)^2`, the vertex the middle atom |
 
-Kremer-Grest bead-spring chains in reduced units:
+Kremer-Grest bead-spring chains in reduced units; `fene` already holds the bonded pair's WCA repulsion, so the 1-2 pairs are left out of `wca`:
 
 ```js
 import { createSystem } from 'jiggle.js';
@@ -334,7 +334,7 @@ const sim = createSystem({
     forceField: { M: { mass: 1, epsilon: 1, sigma: 1 }, bonds: { backbone: { K: 30, R0: 1.5, epsilon: 1, sigma: 1 } }, angles: { bend: { K: 1, theta0: 180 } } },
     atoms, pair: { style: 'wca' },
     bond: { style: 'fene' }, bonds, angle: { style: 'harmonic' }, angles,
-    special: { lj: [1, 1, 1] },
+    special: { lj: [0, 1, 1] },          // fene holds the 1-2 repulsion, as special_bonds fene
     velocity: { temperature: 1, seed: 1 },
 });
 ```

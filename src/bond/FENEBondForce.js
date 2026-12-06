@@ -1,4 +1,4 @@
-import { BondedForce } from './BondedForce.js';
+import { BondedForce } from '../core/BondedForce.js';
 
 // FENE bonds as LAMMPS bond_style fene: E = -K R0^2 / 2 ln(1 - (r/R0)^2) plus a WCA repulsion
 // 4 epsilon [(sigma/r)^12 - (sigma/r)^6] + epsilon for r < 2^(1/6) sigma. bonds: [{ i, j, K, R0, epsilon, sigma }].

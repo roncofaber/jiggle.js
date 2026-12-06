@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createSystem } from '../src/index.js';
+import { createSystem, AbsorbingBoundary, GroupRecenter, createUnits } from '../src/index.js';
 
 const close = (a, b, tol, what) => assert.ok(Math.abs(a - b) <= tol * Math.max(1, Math.abs(b)), `${what}: ${a} vs ${b}`);
 
@@ -87,4 +87,20 @@ test('special pairs: bonded atoms feel no pair force by default, the weights bri
     assert.equal(chain(undefined, ions, coul).energy().potential, 0);
     assert.ok(chain({ coul: [1, 1, 0] }, ions, coul).energy().potential > 0);
     assert.throws(() => chain().removeParticle(1), /bond/);
+    const recentered = chain(), recenter = new GroupRecenter({ indices: [0, 2] });
+    recentered.addConstraint(recenter);
+    assert.throws(() => recentered.removeParticle(0), /bond/);
+    assert.deepEqual([...recenter.indices], [0, 2]);
+    const absorbing = createSystem({
+        box: { width: 40, height: 40 }, boundary: new AbsorbingBoundary(), forceField: { X: { mass: 10 }, bonds: { b: { K: 1, r0: 1 } } },
+        atoms: [{ species: 'X', x: 39.9, y: 20, vx: 1 }, { species: 'X', x: 39, y: 20 }], pair: null, bond: { style: 'harmonic' }, bonds: [['b', 0, 1]],
+    });
+    assert.throws(() => absorbing.step(), /bond/);
+});
+
+test('topology inputs: coefficients without a style, or types as an array, throw', () => {
+    const base = { box: { width: 30, height: 30 }, atoms: [{ species: 'X', x: 5, y: 5 }, { species: 'X', x: 6, y: 5 }], pair: null };
+    assert.throws(() => createSystem({ ...base, forceField: { X: { mass: 1 }, bonds: { b: { K: 1, r0: 1 } } } }), /bond style/);
+    assert.throws(() => createSystem({ ...base, forceField: { X: { mass: 1 }, bonds: [{ K: 1, r0: 1 }] }, bond: { style: 'harmonic' }, bonds: [[0, 0, 1]] }), /object/);
+    assert.throws(() => createUnits('real').toInternal('constructor', 1), /unknown dimension/);
 });

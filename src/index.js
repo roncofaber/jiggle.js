@@ -6,6 +6,7 @@ export { Simulation }         from './core/Simulation.js';
 export { ParticleStore }      from './core/ParticleStore.js';
 export { SimulationClock }    from './core/SimulationClock.js';
 export { SpecialPairs }       from './core/SpecialPairs.js';
+export { BondedForce }        from './core/BondedForce.js';
 
 // input
 export { createSystem }       from './input/createSystem.js';

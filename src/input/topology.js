@@ -22,11 +22,14 @@ export function findTermStyle(kind, style, list) {
 
 // Returns { params, types, entries } with each entry { type, i, j[, k], ...that type's coefficients }, or null.
 export function readTerms(kind, spec, style, types = {}, list = [], atomCount) {
-    if (!spec) return null;
     const t = TERMS[kind];
+    if (!spec) {
+        if (types !== undefined && types !== null && Object.keys(types).length) throw new RangeError(`createSystem: forceField.${t.list} needs a ${kind} style (${t.names().join(', ')})`);
+        return null;
+    }
     const { style: name, ...params } = style;
     rejectUnknown(`createSystem ${kind} '${name}'`, params, Object.keys(spec.keys));
-    if (!types || typeof types !== 'object') throw new RangeError(`createSystem: forceField.${t.list} must be an object of ${kind} types`);
+    if (!types || typeof types !== 'object' || Array.isArray(types)) throw new RangeError(`createSystem: forceField.${t.list} must be an object of ${kind} types`);
     for (const [type, c] of Object.entries(types)) {
         if (!c || typeof c !== 'object') throw new RangeError(`createSystem: forceField.${t.list} '${type}' must be an object of coefficients`);
         rejectUnknown(`createSystem forceField.${t.list} '${type}'`, c, Object.keys(spec.coeffs));
