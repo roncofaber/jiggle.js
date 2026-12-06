@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.20.0]
 
 ### Added
 - `stepsPerSweep` on the `lattice` mount scene: one engine step is that fraction of a single-site sweep, so a slow lattice changes a little every frame; `LatticeSimulation.runMoves(moves)` runs part of a sweep, and the single-site sweeps take a move count.
