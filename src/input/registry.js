@@ -1,4 +1,4 @@
-import { rejectUnknown } from '../utils/validate.js';
+import { rejectUnknown, positive as checkPositive, nonNegative as checkNonNegative } from '../utils/validate.js';
 
 const pairStyles = new Map();
 const fixStyles = new Map();
@@ -41,6 +41,6 @@ export const fixStyle = name => fixStyles.get(name);
 export const pairStyleNames = (filter = () => true) => [...pairStyles].filter(([, s]) => filter(s)).map(([n]) => n);
 export const fixStyleNames = () => [...fixStyles.keys()];
 
-export const positive = (where, v) => {
-    if (!Number.isFinite(v) || v <= 0) throw new RangeError(`createSystem: ${where} must be finite and positive`);
-};
+// The createSystem flavour of the shared checks, so messages say where the bad value came from.
+export const positive = (where, v) => checkPositive(`createSystem: ${where}`, v);
+export const nonNegative = (where, v) => checkNonNegative(`createSystem: ${where}`, v);

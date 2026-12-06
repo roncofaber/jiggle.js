@@ -12,12 +12,12 @@ import { AndersenForce }    from '../fix/AndersenForce.js';
 import { HarmonicBondForce } from '../bond/HarmonicBondForce.js';
 import { FENEBondForce }    from '../bond/FENEBondForce.js';
 import { HarmonicAngleForce } from '../angle/HarmonicAngleForce.js';
-import { registerPairStyle, registerFixStyle, registerBondStyle, registerAngleStyle, positive } from './registry.js';
+import { registerPairStyle, registerFixStyle, registerBondStyle, registerAngleStyle, positive, nonNegative } from './registry.js';
 
 function checkLJ(species, pairs) {
     for (const [name, sp] of Object.entries(species)) {
         positive(`forceField '${name}' sigma`, sp.sigma);
-        if (!Number.isFinite(sp.epsilon) || sp.epsilon < 0) throw new RangeError(`createSystem: forceField '${name}' epsilon must be finite and non-negative`);
+        nonNegative(`forceField '${name}' epsilon`, sp.epsilon);
     }
     for (const [key, p] of Object.entries(pairs)) {
         if (!(Number.isFinite(p.sigma) && p.sigma > 0) || !(Number.isFinite(p.epsilon) && p.epsilon >= 0))
@@ -82,7 +82,7 @@ registerPairStyle('wca', {
 });
 
 const toMorse = (where, c) => {
-    if (!Number.isFinite(c.D0) || c.D0 < 0) throw new RangeError(`createSystem: ${where} D0 must be finite and non-negative`);
+    nonNegative(`${where} D0`, c.D0);
     positive(`${where} alpha`, c.alpha);
     positive(`${where} r0`, c.r0);
     return { De: c.D0, a: c.alpha, re: c.r0 };
@@ -109,9 +109,6 @@ registerFixStyle('nvt', thermostat({ temperature: 'temperature', damp: 'time' },
 registerFixStyle('temp/berendsen', thermostat({ temperature: 'temperature', damp: 'time' }, f => new BerendsenForce({ temperature: f.temperature, tau: f.damp })));
 registerFixStyle('andersen', thermostat({ temperature: 'temperature', nu: 'frequency' }, (f, { rng }) => new AndersenForce({ temperature: f.temperature, nu: f.nu, rng })));
 
-const nonNegative = (where, v) => {
-    if (!Number.isFinite(v) || v < 0) throw new RangeError(`createSystem: ${where} must be finite and non-negative`);
-};
 const eachType = (types, kind, check) => { for (const [name, c] of Object.entries(types)) check(`forceField.${kind} '${name}'`, c); };
 
 registerBondStyle('harmonic', {
