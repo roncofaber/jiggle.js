@@ -16,6 +16,21 @@ class ParticleStore {
         this.charge  = new Float64Array(capacity);
         this.fixed   = new Uint8Array(capacity);
         this.species = new Array(capacity).fill('');
+        this.properties = {};
+        this._props     = [];
+    }
+
+    // A per-atom typed array at properties[name], as LAMMPS fix property/atom: 'float' (Float64Array) or 'int'
+    // (Int32Array), set to value for atoms already stored and for added atoms whose descriptor does not give one.
+    addProperty(name, { type = 'float', value = 0 } = {}) {
+        if (typeof name !== 'string' || !/^[A-Za-z_]\w*$/.test(name)) throw new RangeError(`addProperty: name must be an identifier, got ${JSON.stringify(name)}`);
+        if (name in this) throw new RangeError(`addProperty: '${name}' is taken by the store`);
+        if (Object.hasOwn(this.properties, name)) throw new RangeError(`addProperty: property '${name}' already exists`);
+        const Array_ = { float: Float64Array, int: Int32Array }[type];
+        if (!Array_) throw new RangeError(`addProperty '${name}': type must be 'float' or 'int', got ${JSON.stringify(type)}`);
+        if (!Number.isFinite(value) || (type === 'int' && !Number.isInteger(value))) throw new RangeError(`addProperty '${name}': value must be a finite ${type === 'int' ? 'integer' : 'number'}`);
+        this._props.push({ name, value });
+        return (this.properties[name] = new Array_(this._cap).fill(value));
     }
 
     _grow() {
@@ -31,12 +46,14 @@ class ParticleStore {
         this.mass    = grow(this.mass);
         this.charge  = grow(this.charge);
         this.fixed   = grow(this.fixed);
+        for (const { name } of this._props) this.properties[name] = grow(this.properties[name]);
         this.species.length = cap2;
         this.species.fill('', this._cap);
         this._cap = cap2;
     }
 
-    add({ x, y, vx = 0, vy = 0, radius = 2, mass = 1.0, charge = 0, fixed = false, species = 'default' }) {
+    add(descriptor) {
+        const { x, y, vx = 0, vy = 0, radius = 2, mass = 1.0, charge = 0, fixed = false, species = 'default' } = descriptor;
         if (this.count >= this._cap) this._grow();
         const i         = this.count++;
         this.x[i]       = x;
@@ -50,6 +67,7 @@ class ParticleStore {
         this.charge[i]  = charge;
         this.fixed[i]   = fixed;
         this.species[i] = species;
+        for (const { name, value } of this._props) this.properties[name][i] = descriptor[name] ?? value;
         return i;
     }
 
@@ -68,6 +86,7 @@ class ParticleStore {
         this.charge[i]  = this.charge[last];
         this.fixed[i]   = this.fixed[last];
         this.species[i] = this.species[last];
+        for (const { name } of this._props) this.properties[name][i] = this.properties[name][last];
     }
 
     resetForces() {
@@ -947,8 +966,11 @@ class CellGrid {
 // mixing rule and explicit pairs, a cell list (or a Verlet list with skin > 0), and special-pair weights. A style
 // passes entry(raw, rc) to the constructor and defines force(entry, r2), the force over r, and energy(entry, r2);
 // both are only called for 0 < r2 < entry.rc2. entry also gets the pair's name ('A-B') for error messages.
+// With indexed: true both also get the atoms' indices (entry, r2, i, j), so a style can read per-atom values
+// (store.properties), fetching the arrays in an apply/potentialEnergy override before calling super since growing
+// the store replaces them; the indices are opt-in because passing them slows the cell-list loop by a few percent.
 class PairForce {
-    constructor({ species = {}, overrides = {}, mix, cutoff, entry, skin = 0 }) {
+    constructor({ species = {}, overrides = {}, mix, cutoff, entry, skin = 0, indexed = false }) {
         if (!Number.isFinite(skin) || skin < 0) throw new RangeError('skin must be finite and non-negative');
         const names = Object.keys(species);
         const n     = names.length;
@@ -972,6 +994,7 @@ class PairForce {
         }
 
         this._maxRc   = maxRc;
+        this._indexed = indexed;
         this._typeOf  = null;
         this._grid    = new CellGrid();
         this._special = null;
@@ -1065,7 +1088,7 @@ class PairForce {
     }
 
     potentialEnergy(store, sim) {
-        const { _fp: fp, _n: n, _maxRc: maxRc, _special: special, _weights: w } = this;
+        const { _fp: fp, _n: n, _maxRc: maxRc, _special: special, _weights: w, _indexed: indexed } = this;
         const { x, y, count } = store;
         const bc       = sim?.boundary;
         const periodic = bc?.isPeriodic ?? false;
@@ -1083,16 +1106,16 @@ class PairForce {
             if (d2 === 0 || d2 >= p.rc2) return;
             if (special) {
                 const s = w[special.level(i, j)];
-                if (s !== 0) pe += s * this.energy(p, d2);
+                if (s !== 0) pe += s * (indexed ? this.energy(p, d2, i, j) : this.energy(p, d2));
                 return;
             }
-            pe += this.energy(p, d2);
+            pe += indexed ? this.energy(p, d2, i, j) : this.energy(p, d2);
         }, periodic);
         return pe;
     }
 
     apply(store, sim) {
-        const { _fp: fp, _n: n, _maxRc: maxRc, _special: special, _weights: w } = this;
+        const { _fp: fp, _n: n, _maxRc: maxRc, _special: special, _weights: w, _indexed: indexed } = this;
         const { x, y, fx, fy, count } = store;
         const bc       = sim?.boundary;
         const periodic = bc?.isPeriodic ?? false;
@@ -1112,7 +1135,7 @@ class PairForce {
             const d2 = dx * dx + dy * dy;
             if (d2 === 0 || d2 >= p.rc2) return;
 
-            let f = this.force(p, d2);
+            let f = indexed ? this.force(p, d2, i, j) : this.force(p, d2);
             if (special) {
                 const s = w[special.level(i, j)];
                 if (s === 0) return;
@@ -1966,7 +1989,7 @@ function readSpecial(special = {}) {
 
 const specialPairs = (count, bonds) => (bonds?.entries.length ? new SpecialPairs(count, bonds.entries.map(b => [b.i, b.j])) : null);
 
-const TOP$1 = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'bond', 'angle', 'bonds', 'angles', 'special', 'neighbor', 'velocity', 'fixes', 'seed'];
+const TOP$1 = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'bond', 'angle', 'bonds', 'angles', 'special', 'neighbor', 'velocity', 'fixes', 'seed', 'properties'];
 const BASE_SPECIES = { mass: 'mass', q: 'charge' };
 const ATOM_FIELDS = { x: 'length', y: 'length', vx: 'velocity', vy: 'velocity' };
 const BOUNDARIES = { 'p p': PeriodicBoundary, 'f p': SlabBoundary, 'f f': ReflectiveBoundary };
@@ -2009,17 +2032,33 @@ function readForceField(forceField, coeffs) {
     return { species, pairs: resolvePairs({}, pairs, names, checkEntry) };
 }
 
-function placeAtoms(sim, atoms, species, box, rng) {
-    const add = (name, x, y, vx = 0, vy = 0) => {
+function addProperties(store, properties) {
+    if (properties === undefined) return [];
+    if (!properties || typeof properties !== 'object' || Array.isArray(properties)) throw new RangeError('createSystem: properties must be an object of { type, value } per property name');
+    for (const [name, spec] of Object.entries(properties)) {
+        rejectUnknown(`createSystem property '${name}'`, spec ?? {}, ['type', 'value']);
+        store.addProperty(name, spec ?? {});
+    }
+    return Object.keys(properties);
+}
+
+function placeAtoms(sim, atoms, species, box, rng, props) {
+    const add = (name, x, y, vx = 0, vy = 0, values) => {
         const sp = species[name];
-        sim.store.add({ x, y, vx, vy, species: name, mass: sp.mass, charge: sp.q ?? 0, radius: Number.isFinite(sp.sigma) ? sp.sigma / 2 : DEFAULT_RADIUS });
+        sim.store.add({ ...values, x, y, vx, vy, species: name, mass: sp.mass, charge: sp.q ?? 0, radius: Number.isFinite(sp.sigma) ? sp.sigma / 2 : DEFAULT_RADIUS });
     };
     if (Array.isArray(atoms)) {
+        const allowed = ['species', ...Object.keys(ATOM_FIELDS), ...props];
         for (const a of atoms) {
-            rejectUnknown('createSystem atom', a, ['species', ...Object.keys(ATOM_FIELDS)]);
+            rejectUnknown('createSystem atom', a, allowed);
             if (!(a.species in species)) throw new RangeError(`createSystem: atom species '${a.species}' is not in forceField`);
             if (!Number.isFinite(a.x) || !Number.isFinite(a.y)) throw new RangeError('createSystem: atoms need finite x and y');
-            add(a.species, a.x, a.y, a.vx, a.vy);
+            for (const p of props) {
+                if (a[p] === undefined) continue;
+                const int = sim.store.properties[p] instanceof Int32Array;
+                if (!Number.isFinite(a[p]) || (int && !Number.isInteger(a[p]))) throw new RangeError(`createSystem: atom property '${p}' must be a finite ${int ? 'integer' : 'number'}`);
+            }
+            add(a.species, a.x, a.y, a.vx, a.vy, props.length ? a : undefined);
         }
         return;
     }
@@ -2112,7 +2151,7 @@ function createSystem(input = {}) {
     const pairSpec = findPairStyle(input.pair);
     const termSpecs = { bond: findTermStyle('bond', input.bond, input.bonds), angle: findTermStyle('angle', input.angle, input.angles) };
     const {
-        units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed, bond, angle, bonds, angles, special,
+        units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed, bond, angle, bonds, angles, special, properties,
     } = toInternal(input, u, pairSpec, termSpecs);
     if (!box || typeof box !== 'object') throw new RangeError('createSystem: box { width, height } is required');
     rejectUnknown('createSystem box', box, ['width', 'height']);
@@ -2126,7 +2165,7 @@ function createSystem(input = {}) {
     const { species, pairs } = readForceField(forceField, pairSpec?.species ?? {});
     const rng = createRng(seed);
     const sim = new Simulation({ width: box.width, height: box.height, boundary: makeBoundary(boundary), rng, units, ...(timestep !== undefined && { dt: timestep }) });
-    placeAtoms(sim, atoms, species, box, rng);
+    placeAtoms(sim, atoms, species, box, rng, addProperties(sim.store, properties));
     if ((bonds?.length || angles?.length) && !Array.isArray(atoms)) throw new RangeError('createSystem: bonds and angles need explicit atoms (an array), whose order gives the indices');
     const terms = {
         bond: readTerms('bond', termSpecs.bond, bond, forceField.bonds ?? undefined, bonds, sim.store.count),

@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.21.0]
+
+### Added
+- Per-atom properties, as LAMMPS `fix property/atom`: `ParticleStore.addProperty(name, { type, value })` and `store.properties`, and the `createSystem` key `properties`, with values settable per explicit atom.
+- `PairForce` option `indexed`: `force` and `energy` also get the atom indices, so a pair style can read per-atom properties.
+
 ## [0.20.0]
 
 ### Added
