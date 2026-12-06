@@ -16,9 +16,10 @@ export class BuckinghamForce extends PairForce {
                 if (na === nb) return a;
                 throw new RangeError(`BuckinghamForce: the '${na}-${nb}' pair has no mixing rule; give it explicitly`);
             },
-            entry: (raw, rc) => {
-                rejectUnknown('BuckinghamForce pair', raw, ['A', 'rho', 'C', 'mass', 'q', 'radius']);
-                finite('BuckinghamForce A', raw.A); positive('BuckinghamForce rho', raw.rho); nonNegative('BuckinghamForce C', raw.C);
+            entry: (raw, rc, pair) => {
+                const where = `BuckinghamForce ${pair}`;
+                rejectUnknown(where, raw, ['A', 'rho', 'C', 'mass', 'q', 'radius']);
+                finite(`${where} A`, raw.A); positive(`${where} rho`, raw.rho); nonNegative(`${where} C`, raw.C);
                 return { A: raw.A, rho: raw.rho, C: raw.C, shift: U(raw, rc) };
             },
         });

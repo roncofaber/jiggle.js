@@ -1,3 +1,5 @@
+import { SpecialPairs } from '../core/SpecialPairs.js';
+
 // Real-space Coulomb pairs within kernel.rc for any Simulation, through a cell list and the boundary's minimum
 // image (needs rc below half of each periodic box length). exclude(i, j) marks pairs left out of the real-space
 // sum; with a kernel that has exclusion tables (EwaldKernel) they get its correction instead, which assumes
@@ -9,28 +11,32 @@ export class CoulombPairForce {
         this._head = null;
         this._next = null;
         this._special = null;
-        this._weights = null;
+        this._coul = null;
+        this._lj = null;
     }
 
-    // special: a SpecialPairs; coul: the factors of its 1-2, 1-3 and 1-4 levels. A kernel with exclusion tables
-    // (EwaldKernel) corrects only whole exclusions, so it takes weights of 0 or 1.
-    setSpecial(special, { coul }) {
-        if (special && this.kernel.exclusionFOverR && coul.some(w => w !== 0 && w !== 1)) throw new RangeError('CoulombPairForce: with this kernel special weights must be 0 or 1');
+    // special: a SpecialPairs; coul and lj: the weights of its 1-2, 1-3 and 1-4 levels. As LAMMPS coul/dsf and
+    // coul/long, a special pair gets the kernel's term less (1 - coul) times the bare Coulomb, and is left out (or,
+    // with exclusion tables, corrected as an exclusion) only when its lj weight is 0 too.
+    setSpecial(special, { coul, lj = coul } = {}) {
         this._special = special;
-        this._weights = special ? [1, ...coul] : null;
+        this._coul = special ? [1, ...SpecialPairs.checkWeights('CoulombPairForce.setSpecial coul', coul)] : null;
+        this._lj = special ? [1, ...SpecialPairs.checkWeights('CoulombPairForce.setSpecial lj', lj)] : null;
         return this;
     }
+
+    onRemove() { if (this._special) SpecialPairs.refuseRemoval(this); }
 
     _pairs(store, sim, visit) {
         const { x, y, charge, count } = store, { rc2 } = this.kernel, bc = sim.boundary;
         const rc = this.kernel.rc, W = sim.width, H = sim.height;
         const nx = Math.max(1, Math.floor(W / rc)), ny = Math.max(1, Math.floor(H / rc));
-        const exclude = this.exclude, corrected = !!this.kernel.exclusionFOverR, special = this._special, w = this._weights;
+        const exclude = this.exclude, corrected = !!this.kernel.exclusionFOverR, special = this._special, wc = this._coul, wl = this._lj;
         const check = (i, j) => {
             const mi = bc.minImage(x[i] - x[j], y[i] - y[j], sim), dx = mi[0], dy = mi[1], r2 = dx * dx + dy * dy;
-            const s = special ? w[special.level(i, j)] : 1;
-            if (s === 0 || (exclude && exclude(i, j))) { if (corrected) visit(i, j, dx, dy, r2, true, 1); return; }
-            if (r2 < rc2) visit(i, j, dx, dy, r2, false, s);
+            const level = special ? special.level(i, j) : 0;
+            if ((level && wc[level] === 0 && wl[level] === 0) || (exclude && exclude(i, j))) { if (corrected) visit(i, j, dx, dy, r2, true, 1); return; }
+            if (r2 < rc2) visit(i, j, dx, dy, r2, false, level ? wc[level] : 1);
         };
         if (nx < 3 || ny < 3) {
             for (let i = 0; i < count; i++) {
@@ -67,7 +73,8 @@ export class CoulombPairForce {
     apply(store, sim) {
         const { charge, fx, fy } = store, k = this.kernel;
         this._pairs(store, sim, (i, j, dx, dy, r2, excluded, s) => {
-            const f = s * charge[i] * charge[j] * (excluded ? k.exclusionFOverR(r2) : k.fOverR(r2));
+            const bare = s === 1 ? 0 : (1 - s) * k.C / (r2 * Math.sqrt(r2));
+            const f = charge[i] * charge[j] * (excluded ? k.exclusionFOverR(r2) : k.fOverR(r2) - bare);
             fx[i] += f * dx; fy[i] += f * dy; fx[j] -= f * dx; fy[j] -= f * dy;
         });
     }
@@ -76,7 +83,8 @@ export class CoulombPairForce {
         const { charge } = store, k = this.kernel;
         let e = 0;
         this._pairs(store, sim, (i, j, dx, dy, r2, excluded, s) => {
-            e += s * charge[i] * charge[j] * (excluded ? k.exclusionEnergyR2(r2) : k.energyR2(r2));
+            const bare = s === 1 ? 0 : (1 - s) * k.C / Math.sqrt(r2);
+            e += charge[i] * charge[j] * (excluded ? k.exclusionEnergyR2(r2) : k.energyR2(r2) - bare);
         });
         return e;
     }

@@ -715,8 +715,8 @@ export class PPPMForce {
 /** Real-space Coulomb pairs within kernel.rc for any Simulation, by cell list and minimum image. */
 export class CoulombPairForce {
     constructor(options: { kernel: DSFKernel | EwaldKernel; exclude?: ((i: number, j: number) => boolean) | null });
-    /** Scales special pairs by weights.coul; with an EwaldKernel only weights of 0 or 1. */
-    setSpecial(special: SpecialPairs | null, weights: { coul: number[] }): this;
+    /** As LAMMPS: a special pair gets the kernel term less (1 - coul) times the bare Coulomb, and is left out only when lj (default coul) is 0 too. Removing a particle then throws. */
+    setSpecial(special: SpecialPairs | null, weights: { coul: number[]; lj?: number[] }): this;
     apply(store: ParticleStore, sim: Simulation): void;
     potentialEnergy(store: ParticleStore, sim: Simulation): number;
 }
@@ -839,8 +839,8 @@ export interface PairForceOptions<C = any, E = any> {
     mix(a: C, b: C, nameA: string, nameB: string): C;
     /** The cutoff of a pair, in Å, from its coefficients. */
     cutoff(raw: C): number;
-    /** The precomputed entry force() and energy() receive; the engine adds rc2. */
-    entry(raw: C, rc: number): E;
+    /** The precomputed entry force() and energy() receive; the engine adds rc2. pair is 'A-B', for error messages. */
+    entry(raw: C, rc: number, pair: string): E;
     /** Verlet list skin in Å (default 0: rebuild the cell list every step). */
     skin?: number;
 }
@@ -854,7 +854,7 @@ export class PairForce<E = any> {
     rebuilds: number;
     /** The largest pair cutoff in Å. */
     readonly maxCutoff: number;
-    /** Scales special pairs (levels 1 to 3) by weights.lj. */
+    /** Scales special pairs (levels 1 to 3) by weights.lj, three numbers from 0 to 1. Removing a particle then throws. */
     setSpecial(special: SpecialPairs | null, weights: { lj: number[] }): this;
     apply(store: ParticleStore, sim: Simulation, context?: object): void;
     potentialEnergy(store: ParticleStore, sim: Simulation): number;
@@ -877,6 +877,8 @@ export class SoftForce extends PairForce {
 /** The 1-2, 1-3 and 1-4 neighbours along a bond graph: level(i, j) is 1 to 3 for those pairs, 0 otherwise. */
 export class SpecialPairs {
     constructor(count: number, bonds: [number, number][]);
+    /** Throws unless w is three numbers from 0 to 1. */
+    static checkWeights(where: string, w: number[]): number[];
     level(i: number, j: number): number;
 }
 /** Base of the bonded forces: onRemove throws, since bonded terms refer to atoms by index. */

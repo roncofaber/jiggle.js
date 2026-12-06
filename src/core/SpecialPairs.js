@@ -22,6 +22,18 @@ export class SpecialPairs {
         this.levels   = Uint8Array.from(levels);
     }
 
+    // Three weights from 0 to 1 for the 1-2, 1-3 and 1-4 levels.
+    static checkWeights(where, w) {
+        if (!Array.isArray(w) || w.length !== 3 || w.some(v => !Number.isFinite(v) || v < 0 || v > 1))
+            throw new RangeError(`${where}: special weights must be three numbers from 0 to 1 (1-2, 1-3, 1-4 pairs)`);
+        return w;
+    }
+
+    // Special pairs are atom indices, so a force holding them cannot follow a swap-remove.
+    static refuseRemoval(force) {
+        throw new RangeError(`${force.constructor.name}: cannot remove a particle while special pairs are set, since they refer to atoms by index`);
+    }
+
     level(i, j) {
         if (i >= this.count) return 0;
         const { start, partners, levels } = this;

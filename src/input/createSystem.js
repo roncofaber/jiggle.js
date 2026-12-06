@@ -30,6 +30,7 @@ function makeBoundary(boundary) {
 function findPairStyle(pair) {
     if (pair === undefined) throw new RangeError(`createSystem: pair is required; use a style (${pairStyleNames().join(', ')}) or null for none`);
     if (pair === null) return null;
+    if (typeof pair !== 'object') throw new RangeError(`createSystem: pair must be { style, ... } or null, got ${JSON.stringify(pair)}`);
     const spec = pairStyle(pair.style);
     if (!spec) throw new RangeError(`createSystem: unknown pair style '${pair.style}'; known: ${pairStyleNames().join(', ')}`);
     return spec;
@@ -185,7 +186,8 @@ export function createSystem(input = {}) {
     }
 
     for (const fix of fixes) {
-        const spec = fixStyle(fix?.style);
+        if (!fix || typeof fix !== 'object') throw new RangeError(`createSystem: each fix must be { style, ... }, got ${JSON.stringify(fix)}`);
+        const spec = fixStyle(fix.style);
         if (!spec) throw new RangeError(`createSystem: unknown fix style '${fix?.style}'; known: ${fixStyleNames().join(', ')}`);
         const { style, ...params } = fix;
         rejectUnknown(`createSystem fix '${style}'`, params, Object.keys(spec.keys));

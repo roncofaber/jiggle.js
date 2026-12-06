@@ -299,14 +299,14 @@ const lj = createSystem({
   | `morse` | `cutoff` | `D0`, `alpha`, `r0` | `D0 [exp(-2 alpha (r - r0)) - 2 exp(-alpha (r - r0))]` | geometric `D0`, `alpha`; arithmetic `r0` |
 
 - `fixes`: `langevin` (`temperature`, `damp`), `nvt` (Nose-Hoover chain, `damp` is tau), `temp/berendsen`, `andersen` (`temperature`, `nu` in 1/fs; not a LAMMPS fix style).
-- Differences from LAMMPS: every pair style is shifted so the energy is zero at the cutoff (LAMMPS `pair_modify shift yes`), so `energy().potential` differs from an unshifted LAMMPS `pe` by a constant; `morse` mixes (LAMMPS gives no rule); `wca` is jiggle's name for `lj/cut` at `2^(1/6) sigma`; a `special` weight between 0 and 1 scales the whole damped Coulomb pair term; a non-periodic side (`f`) reflects atoms, like `fix wall/reflect`, instead of losing them; a pair cutoff plus the neighbor skin must stay under half of every periodic box length.
+- Differences from LAMMPS: every pair style is shifted so the energy is zero at the cutoff (LAMMPS `pair_modify shift yes`), so `energy().potential` differs from an unshifted LAMMPS `pe` by a constant; `morse` mixes (LAMMPS gives no rule); `wca` is jiggle's name for `lj/cut` at `2^(1/6) sigma`; a non-periodic side (`f`) reflects atoms, like `fix wall/reflect`, instead of losing them; a pair cutoff plus the neighbor skin must stay under half of every periodic box length.
 - `velocity` draws Maxwell-Boltzmann velocities, zeroes the total momentum and rescales so `sim.temperature()` equals the target.
 - `sim.energy()` returns `{ kinetic, potential, total }` in kcal/mol, the potential summed over the enabled forces that have one; `sim.kineticEnergy()` stays in the internal amu Å²/fs².
 - A species takes `mass`, `q` and the per-species coefficients of the pair style; `forceField.pairs` entries take the same coefficients. With `pair: null` only `mass` and `q`.
 
 ### Bonds and angles
 
-Bonded terms follow a LAMMPS data file: a style per kind, coefficients per type in `forceField.bonds` and `forceField.angles`, and lists of `[type, atoms...]` with indices into an explicit `atoms` array. Pairs one, two and three bonds apart (1-2, 1-3, 1-4) are weighted by `special: { lj, coul }`, as `special_bonds`; the default `[0, 0, 0]` leaves them out of the pair forces. Bonded forces use the minimum image, and removing a particle from such a simulation throws, since the terms refer to atoms by index.
+Bonded terms follow a LAMMPS data file: a style per kind, coefficients per type in `forceField.bonds` and `forceField.angles`, and lists of `[type, atoms...]` with indices into an explicit `atoms` array. Pairs one, two and three bonds apart (1-2, 1-3, 1-4) are weighted by `special: { lj, coul }`, as `special_bonds`; the default `[0, 0, 0]` leaves them out of the pair forces. As in LAMMPS, the Lennard-Jones-like terms are multiplied by their weight, while a Coulomb weight `w` gives the damped term less `(1 - w)` times the bare Coulomb `qq/r`, and a pair is left out entirely only when both of its weights are 0. Bonded forces use the minimum image, and removing a particle from such a simulation throws, since the terms refer to atoms by index.
 
 | Kind | Style | Coefficients | Energy |
 |------|-------|--------------|--------|

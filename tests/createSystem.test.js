@@ -124,3 +124,14 @@ test('registered styles: a user pair and fix style get validated, unit-converted
     assert.throws(() => registerPairStyle('lj/cut', { keys: {}, make: () => null }), /lj\/cut/);
     assert.doesNotThrow(() => registerFixStyle('test/kick', { keys: {}, make: () => ({ apply() {} }) }, { replace: true }));
 });
+
+test('createSystem errors name where the bad value is, and dimension powers apply', () => {
+    const tau = UNIT_STYLES.lj.time, lj = createUnits('lj');
+    assert.ok(Math.abs(lj.toInternal('length/time^2', 1) * tau * tau - 1) < 1e-12);
+    assert.ok(Math.abs(lj.toInternal('mass*length^2*time^-2', 3) * tau * tau / 3 - 1) < 1e-12);
+    const base = { box: { width: 30, height: 30 }, atoms: { X: 2 } };
+    assert.throws(() => createSystem({ ...base, forceField: { X: { mass: 1, A: 5 } }, pair: { style: 'yukawa', cutoff: 5 } }), /createSystem: pair kappa/);
+    assert.throws(() => createSystem({ ...base, forceField: { X: { mass: 1, A: 5, C: 1 } }, pair: { style: 'buck', cutoff: 5 } }), /'X-X' rho/);
+    assert.throws(() => createSystem({ ...base, forceField: { X: { mass: 1 } }, pair: 'lj/cut' }), /pair must be/);
+    assert.throws(() => createSystem({ ...base, forceField: { X: { mass: 1 } }, pair: null, bond: 'harmonic' }), /bond must be/);
+});

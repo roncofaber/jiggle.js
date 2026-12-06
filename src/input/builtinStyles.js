@@ -62,7 +62,10 @@ registerPairStyle('buck', {
 
 registerPairStyle('yukawa', {
     keys: { kappa: 'inverseLength', cutoff: 'length' }, species: { A: 'energy*length' },
-    make: withCutoff(({ kappa, cutoff }, { species, pairs, neighbor }) => new YukawaForce({ species, overrides: pairs, kappa, cutoff, ...skinOf(neighbor) })),
+    make: withCutoff(({ kappa, cutoff }, { species, pairs, neighbor }) => {
+        nonNegative('pair kappa', kappa);
+        return new YukawaForce({ species, overrides: pairs, kappa, cutoff, ...skinOf(neighbor) });
+    }),
 });
 
 registerPairStyle('soft', {

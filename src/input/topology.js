@@ -15,7 +15,8 @@ export function findTermStyle(kind, style, list) {
         if (Array.isArray(list) && list.length) throw new RangeError(`createSystem: ${t.list} need a ${kind} style (${t.names().join(', ')})`);
         return null;
     }
-    const spec = t.find(style?.style);
+    if (typeof style !== 'object') throw new RangeError(`createSystem: ${kind} must be { style, ... }, got ${JSON.stringify(style)}`);
+    const spec = t.find(style.style);
     if (!spec) throw new RangeError(`createSystem: unknown ${kind} style '${style?.style}'; known: ${t.names().join(', ')}`);
     return spec;
 }

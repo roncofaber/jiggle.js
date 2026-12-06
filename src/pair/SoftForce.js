@@ -12,9 +12,9 @@ export class SoftForce extends PairForce {
         super({
             species, overrides, skin, cutoff: () => cutoff,
             mix: (a, b) => ({ A: Math.sign(a.A * b.A) * Math.sqrt(Math.abs(a.A * b.A)) }),
-            entry: (raw, rc) => {
-                rejectUnknown('SoftForce pair', raw, ['A', 'mass', 'q', 'radius']);
-                finite('SoftForce A', raw.A);
+            entry: (raw, rc, pair) => {
+                rejectUnknown(`SoftForce ${pair}`, raw, ['A', 'mass', 'q', 'radius']);
+                finite(`SoftForce ${pair} A`, raw.A);
                 return { A: raw.A, k: Math.PI / rc };
             },
         });

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createSystem, AbsorbingBoundary, GroupRecenter, createUnits } from '../src/index.js';
+import { createSystem, AbsorbingBoundary, GroupRecenter, createUnits, DSFKernel, COULOMB_K } from '../src/index.js';
 
 const close = (a, b, tol, what) => assert.ok(Math.abs(a - b) <= tol * Math.max(1, Math.abs(b)), `${what}: ${a} vs ${b}`);
 
@@ -86,10 +86,10 @@ test('special pairs: bonded atoms feel no pair force by default, the weights bri
     const ions = { X: { mass: 10, q: 1, ...lj } }, coul = { style: 'lj/cut/coul/dsf', cutoff: 9 };
     assert.equal(chain(undefined, ions, coul).energy().potential, 0);
     assert.ok(chain({ coul: [1, 1, 0] }, ions, coul).energy().potential > 0);
-    assert.throws(() => chain().removeParticle(1), /bond/);
+    assert.throws(() => chain().removeParticle(1), /cannot remove/);
     const recentered = chain(), recenter = new GroupRecenter({ indices: [0, 2] });
     recentered.addConstraint(recenter);
-    assert.throws(() => recentered.removeParticle(0), /bond/);
+    assert.throws(() => recentered.removeParticle(0), /cannot remove/);
     assert.deepEqual([...recenter.indices], [0, 2]);
     const absorbing = createSystem({
         box: { width: 40, height: 40 }, boundary: new AbsorbingBoundary(), forceField: { X: { mass: 10 }, bonds: { b: { K: 1, r0: 1 } } },
@@ -103,4 +103,18 @@ test('topology inputs: coefficients without a style, or types as an array, throw
     assert.throws(() => createSystem({ ...base, forceField: { X: { mass: 1 }, bonds: { b: { K: 1, r0: 1 } } } }), /bond style/);
     assert.throws(() => createSystem({ ...base, forceField: { X: { mass: 1 }, bonds: [{ K: 1, r0: 1 }] }, bond: { style: 'harmonic' }, bonds: [[0, 0, 1]] }), /object/);
     assert.throws(() => createUnits('real').toInternal('constructor', 1), /unknown dimension/);
+});
+
+test('special Coulomb weights follow LAMMPS coul/dsf: the damped term less (1 - w) of the bare one, left out only when lj is 0 too', () => {
+    const r = 3.4;
+    const pair = special => createSystem({
+        box: { width: 40, height: 40 }, forceField: { P: { mass: 10, q: 1, epsilon: 0, sigma: 3 }, M: { mass: 10, q: -1, epsilon: 0, sigma: 3 }, bonds: { b: { K: 0, r0: r } } },
+        atoms: [{ species: 'P', x: 10, y: 20 }, { species: 'M', x: 10 + r, y: 20 }], pair: { style: 'lj/cut/coul/dsf', cutoff: 9 },
+        bond: { style: 'harmonic' }, bonds: [['b', 0, 1]], special,
+    }).energy().potential;
+    const dsf = -new DSFKernel({ cutoff: 9 }).energy(r), bare = -COULOMB_K / r;
+    assert.equal(pair(), 0);
+    close(pair({ lj: [1, 0, 0] }), dsf - bare, 1e-7, 'coul 0 with lj 1');
+    close(pair({ coul: [0.5, 0, 0] }), dsf - 0.5 * bare, 1e-7, 'coul 0.5');
+    close(pair({ coul: [1, 0, 0] }), dsf, 1e-7, 'coul 1');
 });

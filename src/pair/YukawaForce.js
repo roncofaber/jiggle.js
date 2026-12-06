@@ -13,9 +13,9 @@ export class YukawaForce extends PairForce {
         super({
             species, overrides, skin, cutoff: () => cutoff,
             mix: (a, b) => ({ A: Math.sign(a.A * b.A) * Math.sqrt(Math.abs(a.A * b.A)) }),
-            entry: (raw, rc) => {
-                rejectUnknown('YukawaForce pair', raw, ['A', 'mass', 'q', 'radius']);
-                finite('YukawaForce A', raw.A);
+            entry: (raw, rc, pair) => {
+                rejectUnknown(`YukawaForce ${pair}`, raw, ['A', 'mass', 'q', 'radius']);
+                finite(`YukawaForce ${pair} A`, raw.A);
                 return { A: raw.A, shift: raw.A * Math.exp(-kappa * rc) / rc };
             },
         });

@@ -1,10 +1,11 @@
 import { pairKey, normalizePairs } from '../utils/mixingRules.js';
 import { CellGrid }                from '../utils/CellGrid.js';
+import { SpecialPairs }            from '../core/SpecialPairs.js';
 
 // The shared engine of the species pair styles: a table of per-pair entries built from species coefficients, a
 // mixing rule and explicit pairs, a cell list (or a Verlet list with skin > 0), and special-pair weights. A style
 // passes entry(raw, rc) to the constructor and defines force(entry, r2), the force over r, and energy(entry, r2);
-// both are only called for 0 < r2 < entry.rc2.
+// both are only called for 0 < r2 < entry.rc2. entry also gets the pair's name ('A-B') for error messages.
 export class PairForce {
     constructor({ species = {}, overrides = {}, mix, cutoff, entry, skin = 0 }) {
         if (!Number.isFinite(skin) || skin < 0) throw new RangeError('skin must be finite and non-negative');
@@ -22,7 +23,7 @@ export class PairForce {
                 const raw = key in overrides ? overrides[key] : mix(species[names[i]], species[names[j]], names[i], names[j]);
                 const rc  = cutoff(raw);
                 if (rc > maxRc) maxRc = rc;
-                const e = entry(raw, rc);
+                const e = entry(raw, rc, `'${names[i]}-${names[j]}'`);
                 e.rc2 = rc * rc;
                 this._fp[i * n + j] = e;
                 this._fp[j * n + i] = e;
@@ -53,14 +54,17 @@ export class PairForce {
 
     // special: a SpecialPairs (or anything with level(i, j) giving 0 for ordinary pairs and 1 to 3 for 1-2, 1-3 and
     // 1-4 pairs); lj: the factors of those three levels.
-    setSpecial(special, { lj }) {
+    setSpecial(special, { lj } = {}) {
         this._special = special;
-        this._weights = special ? [1, ...lj] : null;
+        this._weights = special ? [1, ...SpecialPairs.checkWeights(`${this.constructor.name}.setSpecial lj`, lj)] : null;
         return this;
     }
 
     // Swap-remove reorders indices, so a stored pair list would point at the wrong particles.
-    onRemove() { this._stale = true; }
+    onRemove() {
+        if (this._special) SpecialPairs.refuseRemoval(this);
+        this._stale = true;
+    }
 
     _needsRebuild(store, sim, periodic) {
         const { count } = store;
