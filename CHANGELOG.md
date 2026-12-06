@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.15.0]
+
+### Changed
+- Breaking: with `pair: null`, `createSystem` species accept only `mass` and `q`; per-species coefficients come from the pair style.
+
+### Added
+- `registerPairStyle` and `registerFixStyle`: user pair and fix styles for `createSystem`, with validated keys and unit conversion; the built-in styles are registered the same way.
+
 ## [0.14.0]
 
 ### Added

@@ -1103,15 +1103,19 @@ function normalizePairs(overrides, names) {
 
 // Cross terms of a model: the given ones merged key by key over the defaults, either key order; 'mix' removes a
 // default so the pair mixes. Returns explicit pairs only, keyed by pairKey.
-function resolvePairs(defaults, given, sites) {
+function checkLJPair(key, p) {
+    if (p && typeof p === 'object') rejectUnknown(`forceField.pairs ${key}`, p, ['epsilon', 'sigma']);
+    if (!p || typeof p !== 'object' || !(Number.isFinite(p.sigma) && p.sigma > 0) || !(Number.isFinite(p.epsilon) && p.epsilon >= 0)) {
+        throw new RangeError(`forceField.pairs ${key} needs a finite positive sigma and a non-negative epsilon, or 'mix'`);
+    }
+}
+
+function resolvePairs(defaults, given, sites, checkEntry = checkLJPair) {
     if (!given || typeof given !== 'object') throw new RangeError('forceField.pairs must be an object');
     const out = normalizePairs(defaults ?? {}, sites);
     for (const [key, p] of Object.entries(normalizePairs(given, sites))) {
         if (p === 'mix') { delete out[key]; continue; }
-        if (p && typeof p === 'object') rejectUnknown(`forceField.pairs ${key}`, p, ['epsilon', 'sigma']);
-        if (!p || typeof p !== 'object' || !(Number.isFinite(p.sigma) && p.sigma > 0) || !(Number.isFinite(p.epsilon) && p.epsilon >= 0)) {
-            throw new RangeError(`forceField.pairs ${key} needs a finite positive sigma and a non-negative epsilon, or 'mix'`);
-        }
+        checkEntry(key, p);
         out[key] = p;
     }
     return out;
@@ -5685,26 +5689,87 @@ function createWaterSlab({
     };
 }
 
-const TOP = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'neighbor', 'velocity', 'fixes', 'seed'];
-const SPECIES_FIELDS = ['mass', 'q', 'epsilon', 'sigma'];
-const ATOM_FIELDS = ['species', 'x', 'y', 'vx', 'vy'];
-const BOUNDARIES = { 'p p': PeriodicBoundary, 'f p': SlabBoundary, 'f f': ReflectiveBoundary };
+const pairStyles = new Map();
+const fixStyles = new Map();
 
-const PAIR_STYLES = {
-    'lj/cut':          { keys: ['style', 'cutoff'], coulomb: false },
-    'lj/cut/coul/dsf': { keys: ['style', 'cutoff', 'coulCutoff', 'alpha'], coulomb: true },
-};
+function register(map, fn, name, spec, { replace = false } = {}) {
+    if (typeof name !== 'string' || !name) throw new RangeError(`${fn}: the name must be a non-empty string`);
+    if (typeof spec?.make !== 'function') throw new RangeError(`${fn} '${name}': make must be a function`);
+    if (map.has(name) && !replace) throw new RangeError(`${fn}: '${name}' is already registered; pass { replace: true } to replace it`);
+    map.set(name, spec);
+}
 
-const FIXES = {
-    langevin:         { keys: ['temperature', 'damp'], make: (f, rng) => new ThermalForce({ temperature: f.temperature, gamma: 1 / f.damp, rng }) },
-    nvt:              { keys: ['temperature', 'damp'], make: f => new NoseHooverForce({ temperature: f.temperature, tau: f.damp }) },
-    'temp/berendsen': { keys: ['temperature', 'damp'], make: f => new BerendsenForce({ temperature: f.temperature, tau: f.damp }) },
-    andersen:         { keys: ['temperature', 'nu'],   make: (f, rng) => new AndersenForce({ temperature: f.temperature, nu: f.nu, rng }) },
-};
+function registerPairStyle(name, spec, options) {
+    rejectUnknown(`registerPairStyle '${name}'`, spec ?? {}, ['keys', 'species', 'coulomb', 'make']);
+    register(pairStyles, 'registerPairStyle', name, spec && { keys: spec.keys ?? {}, species: spec.species ?? {}, coulomb: !!spec.coulomb, make: spec.make }, options);
+}
+
+function registerFixStyle(name, spec, options) {
+    rejectUnknown(`registerFixStyle '${name}'`, spec ?? {}, ['keys', 'make']);
+    register(fixStyles, 'registerFixStyle', name, spec && { keys: spec.keys ?? {}, make: spec.make }, options);
+}
+
+const pairStyle = name => pairStyles.get(name);
+const fixStyle = name => fixStyles.get(name);
+const pairStyleNames = (filter = () => true) => [...pairStyles].filter(([, s]) => filter(s)).map(([n]) => n);
+const fixStyleNames = () => [...fixStyles.keys()];
 
 const positive = (where, v) => {
     if (!Number.isFinite(v) || v <= 0) throw new RangeError(`createSystem: ${where} must be finite and positive`);
 };
+
+function checkLJ(species, pairs) {
+    for (const [name, sp] of Object.entries(species)) {
+        positive(`forceField '${name}' sigma`, sp.sigma);
+        if (!Number.isFinite(sp.epsilon) || sp.epsilon < 0) throw new RangeError(`createSystem: forceField '${name}' epsilon must be finite and non-negative`);
+    }
+    for (const [key, p] of Object.entries(pairs)) {
+        if (!(Number.isFinite(p.sigma) && p.sigma > 0) || !(Number.isFinite(p.epsilon) && p.epsilon >= 0))
+            throw new RangeError(`forceField.pairs ${key} needs a finite positive sigma and a non-negative epsilon, or 'mix'`);
+    }
+}
+
+function ljForce({ cutoff }, { species, pairs, neighbor, checkCutoff }) {
+    positive('pair cutoff', cutoff);
+    checkLJ(species, pairs);
+    checkCutoff('pair cutoff', cutoff);
+    const ljSpecies = Object.fromEntries(Object.entries(species).map(([n, sp]) => [n, { epsilon: sp.epsilon, sigma: sp.sigma }]));
+    return new LJForce({ species: ljSpecies, cutoff, overrides: pairs, ...(neighbor.skin !== undefined && { skin: neighbor.skin }) });
+}
+
+const LJ_SPECIES = { epsilon: 'energy', sigma: 'length' };
+
+registerPairStyle('lj/cut', { keys: { cutoff: 'length' }, species: LJ_SPECIES, make: ljForce });
+
+registerPairStyle('lj/cut/coul/dsf', {
+    keys: { cutoff: 'length', coulCutoff: 'length', alpha: 'inverseLength' }, species: LJ_SPECIES, coulomb: true,
+    make(params, context) {
+        const lj = ljForce(params, context);
+        const cutoff = params.coulCutoff ?? params.cutoff;
+        positive('pair coulCutoff', cutoff);
+        context.checkCutoff('pair coulCutoff', cutoff);
+        return [lj, new CoulombPairForce({ kernel: new DSFKernel({ cutoff, ...(params.alpha !== undefined && { alpha: params.alpha }) }) })];
+    },
+});
+
+const thermostat = (keys, build) => ({
+    keys,
+    make(params, context) {
+        for (const k of Object.keys(keys)) positive(`fix '${context.style}' ${k}`, params[k]);
+        return build(params, context);
+    },
+});
+
+registerFixStyle('langevin', thermostat({ temperature: 'temperature', damp: 'time' }, (f, { rng }) => new ThermalForce({ temperature: f.temperature, gamma: 1 / f.damp, rng })));
+registerFixStyle('nvt', thermostat({ temperature: 'temperature', damp: 'time' }, f => new NoseHooverForce({ temperature: f.temperature, tau: f.damp })));
+registerFixStyle('temp/berendsen', thermostat({ temperature: 'temperature', damp: 'time' }, f => new BerendsenForce({ temperature: f.temperature, tau: f.damp })));
+registerFixStyle('andersen', thermostat({ temperature: 'temperature', nu: 'frequency' }, (f, { rng }) => new AndersenForce({ temperature: f.temperature, nu: f.nu, rng })));
+
+const TOP = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'neighbor', 'velocity', 'fixes', 'seed'];
+const BASE_SPECIES = { mass: 'mass', q: 'charge' };
+const ATOM_FIELDS = { x: 'length', y: 'length', vx: 'velocity', vy: 'velocity' };
+const BOUNDARIES = { 'p p': PeriodicBoundary, 'f p': SlabBoundary, 'f f': ReflectiveBoundary };
+const DEFAULT_RADIUS = 1; // Å, for drawing and placement when the pair style has no sigma
 
 function makeBoundary(boundary) {
     if (typeof boundary !== 'string') {
@@ -5716,29 +5781,40 @@ function makeBoundary(boundary) {
     return new Boundary();
 }
 
-function readForceField(forceField) {
+function findPairStyle(pair) {
+    if (pair === undefined) throw new RangeError(`createSystem: pair is required; use a style (${pairStyleNames().join(', ')}) or null for none`);
+    if (pair === null) return null;
+    const spec = pairStyle(pair.style);
+    if (!spec) throw new RangeError(`createSystem: unknown pair style '${pair.style}'; known: ${pairStyleNames().join(', ')}`);
+    return spec;
+}
+
+function readForceField(forceField, coeffs) {
     if (!forceField || typeof forceField !== 'object') throw new RangeError('createSystem: forceField is required');
     const { pairs = {}, ...species } = forceField;
     const names = Object.keys(species);
     if (!names.length) throw new RangeError('createSystem: forceField needs at least one species');
+    const allowed = [...Object.keys(BASE_SPECIES), ...Object.keys(coeffs)];
     for (const [name, sp] of Object.entries(species)) {
-        rejectUnknown(`createSystem forceField species '${name}'`, sp, SPECIES_FIELDS);
+        rejectUnknown(`createSystem forceField species '${name}'`, sp, allowed);
         positive(`forceField '${name}' mass`, sp.mass);
-        positive(`forceField '${name}' sigma`, sp.sigma);
-        if (!Number.isFinite(sp.epsilon) || sp.epsilon < 0) throw new RangeError(`createSystem: forceField '${name}' epsilon must be finite and non-negative`);
         if (sp.q !== undefined && !Number.isFinite(sp.q)) throw new RangeError(`createSystem: forceField '${name}' q must be finite`);
     }
-    return { species, names, pairs: resolvePairs({}, pairs, names) };
+    const checkEntry = (key, p) => {
+        if (!p || typeof p !== 'object') throw new RangeError(`createSystem: forceField.pairs ${key} must be an object of pair coefficients or 'mix'`);
+        rejectUnknown(`forceField.pairs ${key}`, p, Object.keys(coeffs));
+    };
+    return { species, pairs: resolvePairs({}, pairs, names, checkEntry) };
 }
 
 function placeAtoms(sim, atoms, species, box, rng) {
     const add = (name, x, y, vx = 0, vy = 0) => {
         const sp = species[name];
-        sim.store.add({ x, y, vx, vy, species: name, mass: sp.mass, charge: sp.q ?? 0, radius: sp.sigma / 2 });
+        sim.store.add({ x, y, vx, vy, species: name, mass: sp.mass, charge: sp.q ?? 0, radius: Number.isFinite(sp.sigma) ? sp.sigma / 2 : DEFAULT_RADIUS });
     };
     if (Array.isArray(atoms)) {
         for (const a of atoms) {
-            rejectUnknown('createSystem atom', a, ATOM_FIELDS);
+            rejectUnknown('createSystem atom', a, ['species', ...Object.keys(ATOM_FIELDS)]);
             if (!(a.species in species)) throw new RangeError(`createSystem: atom species '${a.species}' is not in forceField`);
             if (!Number.isFinite(a.x) || !Number.isFinite(a.y)) throw new RangeError('createSystem: atoms need finite x and y');
             add(a.species, a.x, a.y, a.vx, a.vy);
@@ -5757,31 +5833,27 @@ function placeAtoms(sim, atoms, species, box, rng) {
     for (const [name, n] of entries) for (let i = 0; i < n; i++, k++) add(name, positions[k][0], positions[k][1]);
 }
 
-function addPair(sim, pair, species, pairs, neighbor) {
-    if (pair === undefined) throw new RangeError(`createSystem: pair is required; use a style (${Object.keys(PAIR_STYLES).join(', ')}) or null for none`);
+function addPair(sim, pair, spec, species, pairs, neighbor) {
     const charged = Object.values(species).some(sp => sp.q);
-    if (pair === null) {
-        if (charged) throw new RangeError('createSystem: charged species need pair style lj/cut/coul/dsf (charge without a Coulomb pair style)');
+    const coulombStyles = () => pairStyleNames(s => s.coulomb).join(', ');
+    if (spec === null) {
+        if (charged) throw new RangeError(`createSystem: charged species need a pair style with Coulomb (${coulombStyles()}) (charge without a Coulomb pair style)`);
         return;
     }
-    const spec = PAIR_STYLES[pair.style];
-    if (!spec) throw new RangeError(`createSystem: unknown pair style '${pair.style}'; known: ${Object.keys(PAIR_STYLES).join(', ')}`);
-    rejectUnknown(`createSystem pair '${pair.style}'`, pair, spec.keys);
-    positive('pair cutoff', pair.cutoff);
-    if (charged && !spec.coulomb) throw new RangeError(`createSystem: charged species need pair style lj/cut/coul/dsf, not '${pair.style}' (charge without a Coulomb pair style)`);
-    const ljSpecies = Object.fromEntries(Object.entries(species).map(([n, sp]) => [n, { epsilon: sp.epsilon, sigma: sp.sigma }]));
-    sim.addForce(new LJForce({ species: ljSpecies, cutoff: pair.cutoff, overrides: pairs, ...(neighbor.skin !== undefined && { skin: neighbor.skin }) }));
+    const { style, ...params } = pair;
+    rejectUnknown(`createSystem pair '${style}'`, params, Object.keys(spec.keys));
+    if (charged && !spec.coulomb) throw new RangeError(`createSystem: charged species need a pair style with Coulomb (${coulombStyles()}), not '${style}' (charge without a Coulomb pair style)`);
     // Pairs see only the nearest image, so a cutoff must stay under half of every periodic length.
     const periodic = [sim.boundary.periodicX && sim.width, sim.boundary.periodicY && sim.height].filter(Boolean);
     const half = Math.min(...periodic) / 2;
-    const checkCutoff = (name, rc) => { if (rc + (neighbor.skin ?? 0) >= half) { const L = sim.units, len = v => `${L.toUser('length', v)} ${L.label('length')}`; throw new RangeError(`createSystem: ${name} plus neighbor skin (${len(rc + (neighbor.skin ?? 0))}) must be less than half the periodic box length (${len(half)})`); } };
-    checkCutoff('pair cutoff', pair.cutoff);
-    if (spec.coulomb) {
-        const cutoff = pair.coulCutoff ?? pair.cutoff;
-        positive('pair coulCutoff', cutoff);
-        checkCutoff('pair coulCutoff', cutoff);
-        sim.addForce(new CoulombPairForce({ kernel: new DSFKernel({ cutoff, ...(pair.alpha !== undefined && { alpha: pair.alpha }) }) }));
-    }
+    const checkCutoff = (name, rc) => {
+        const reach = rc + (neighbor.skin ?? 0);
+        if (reach < half) return;
+        const L = sim.units, len = v => `${L.toUser('length', v)} ${L.label('length')}`;
+        throw new RangeError(`createSystem: ${name} plus neighbor skin (${len(reach)}) must be less than half the periodic box length (${len(half)})`);
+    };
+    const forces = spec.make(params, { sim, species, pairs, neighbor, checkCutoff });
+    for (const force of [forces].flat()) if (force) sim.addForce(force);
 }
 
 function setTemperature(sim, { temperature, seed }) {
@@ -5793,44 +5865,39 @@ function setTemperature(sim, { temperature, seed }) {
     for (let i = 0; i < count; i++) { vx[i] *= s; vy[i] *= s; }
 }
 
-const DIMS = {
-    species: { mass: 'mass', q: 'charge', epsilon: 'energy', sigma: 'length' },
-    atom:    { x: 'length', y: 'length', vx: 'velocity', vy: 'velocity' },
-    pair:    { cutoff: 'length', coulCutoff: 'length', alpha: 'inverseLength' },
-    fix:     { temperature: 'temperature', damp: 'time', nu: 'frequency' },
-};
-
-// Converts every dimensioned number of an input from its units style to the internal real units, once; anything
-// else passes through for the checks below to judge.
-function toInternal(input, u) {
+// Converts every dimensioned number of an input from its units style to the internal real units, once, using the
+// dimensions the pair and fix styles declare; anything else passes through for the checks below to judge.
+function toInternal(input, u, pairSpec) {
     const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
     const map = (o, dims) => isObj(o) ? Object.fromEntries(Object.entries(o).map(([k, v]) => [k, dims[k] && typeof v === 'number' ? u.toInternal(dims[k], v) : v])) : o;
     const { forceField, atoms, box, timestep, pair, neighbor, velocity, fixes } = input;
+    const coeffs = pairSpec?.species ?? {}, speciesDims = { ...BASE_SPECIES, ...coeffs };
     let ff = forceField;
     if (isObj(forceField)) {
         const { pairs, ...species } = forceField;
-        ff = Object.fromEntries(Object.entries(species).map(([n, sp]) => [n, map(sp, DIMS.species)]));
-        if (pairs !== undefined) ff.pairs = isObj(pairs) ? Object.fromEntries(Object.entries(pairs).map(([k, p]) => [k, map(p, DIMS.species)])) : pairs;
+        ff = Object.fromEntries(Object.entries(species).map(([n, sp]) => [n, map(sp, speciesDims)]));
+        if (pairs !== undefined) ff.pairs = isObj(pairs) ? Object.fromEntries(Object.entries(pairs).map(([k, p]) => [k, map(p, coeffs)])) : pairs;
     }
     return {
         ...input,
         forceField: ff,
-        atoms: Array.isArray(atoms) ? atoms.map(a => map(a, DIMS.atom)) : atoms,
+        atoms: Array.isArray(atoms) ? atoms.map(a => map(a, ATOM_FIELDS)) : atoms,
         box: map(box, { width: 'length', height: 'length' }),
         timestep: typeof timestep === 'number' ? u.toInternal('time', timestep) : timestep,
-        pair: map(pair, DIMS.pair),
+        pair: map(pair, pairSpec?.keys ?? {}),
         neighbor: map(neighbor, { skin: 'length' }),
         velocity: map(velocity, { temperature: 'temperature' }),
-        fixes: Array.isArray(fixes) ? fixes.map(f => map(f, DIMS.fix)) : fixes,
+        fixes: Array.isArray(fixes) ? fixes.map(f => map(f, fixStyle(f?.style)?.keys ?? {})) : fixes,
     };
 }
 
 // Builds a Simulation from one LAMMPS-style input object in the given units style (default real: Å, fs, amu,
-// kcal/mol, e, K); see the README.
+// kcal/mol, e, K), with pair and fix styles from the registries; see the README.
 function createSystem(input = {}) {
     rejectUnknown('createSystem', input, TOP);
     const u = createUnits(input.units);
-    const { units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed } = toInternal(input, u);
+    const pairSpec = findPairStyle(input.pair);
+    const { units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed } = toInternal(input, u, pairSpec);
     if (!box || typeof box !== 'object') throw new RangeError('createSystem: box { width, height } is required');
     rejectUnknown('createSystem box', box, ['width', 'height']);
     positive('box width', box.width);
@@ -5840,18 +5907,18 @@ function createSystem(input = {}) {
     if (!Array.isArray(fixes)) throw new RangeError('createSystem: fixes must be an array');
     if (timestep !== undefined) positive('timestep', timestep);
 
-    const { species, pairs } = readForceField(forceField);
+    const { species, pairs } = readForceField(forceField, pairSpec?.species ?? {});
     const rng = createRng(seed);
     const sim = new Simulation({ width: box.width, height: box.height, boundary: makeBoundary(boundary), rng, units, ...(timestep !== undefined && { dt: timestep }) });
     placeAtoms(sim, atoms, species, box, rng);
-    addPair(sim, pair, species, pairs, neighbor);
+    addPair(sim, pair, pairSpec, species, pairs, neighbor);
 
     for (const fix of fixes) {
-        const spec = FIXES[fix?.style];
-        if (!spec) throw new RangeError(`createSystem: unknown fix style '${fix?.style}'; known: ${Object.keys(FIXES).join(', ')}`);
-        rejectUnknown(`createSystem fix '${fix.style}'`, fix, ['style', ...spec.keys]);
-        for (const k of spec.keys) positive(`fix '${fix.style}' ${k}`, fix[k]);
-        const force = spec.make(fix, rng);
+        const spec = fixStyle(fix?.style);
+        if (!spec) throw new RangeError(`createSystem: unknown fix style '${fix?.style}'; known: ${fixStyleNames().join(', ')}`);
+        const { style, ...params } = fix;
+        rejectUnknown(`createSystem fix '${style}'`, params, Object.keys(spec.keys));
+        const force = spec.make(params, { sim, rng, style });
         force.enabled = true;
         sim.addForce(force);
     }
@@ -6492,4 +6559,4 @@ function mount(canvas, {
     };
 }
 
-export { AU_ION_2D, AU_ION_3D, AbsorbingBoundary, AndersenForce, AttractorForce, BerendsenForce, BoundaryForce, COULOMB_K, CanvasRenderer, CellGrid, ConstantPotential, CoulombPairForce, DSFKernel, ELECTRODE_FF, EwaldForce, EwaldKernel, FORCE_CONV, FiniteFieldForce, FlockForce, GravityForce, GroupRecenter, KB, KCAL_PER_VOLT, LJForce, MeanSquaredDisplacement, MorseForce, MouseForce, MouseLJForce, NoseHooverForce, PPPMForce, PackedPairForce, ParticleStore, PeriodicBoundary, RadialDistribution, ReflectiveBoundary, RepulsionForce, RollingProfile, ScreenedCoulomb2DForce, Simulation, SimulationClock, SlabBoundary, SpringForce, TIP3P, ThermalForce, UNIT_STYLES, VortexForce, WATER_SLAB_FF, WATER_SLAB_SIZES, WATER_SLAB_THEME, createElectrodeSlab, createRng, createSystem, createUnits, createWaterSlab, createWaterSlabRenderer, harmonicRestraint, mount, potentialProfile, relaxGoldSlab, layout as waterSlabLayout, wham, yAveragedKernel };
+export { AU_ION_2D, AU_ION_3D, AbsorbingBoundary, AndersenForce, AttractorForce, BerendsenForce, BoundaryForce, COULOMB_K, CanvasRenderer, CellGrid, ConstantPotential, CoulombPairForce, DSFKernel, ELECTRODE_FF, EwaldForce, EwaldKernel, FORCE_CONV, FiniteFieldForce, FlockForce, GravityForce, GroupRecenter, KB, KCAL_PER_VOLT, LJForce, MeanSquaredDisplacement, MorseForce, MouseForce, MouseLJForce, NoseHooverForce, PPPMForce, PackedPairForce, ParticleStore, PeriodicBoundary, RadialDistribution, ReflectiveBoundary, RepulsionForce, RollingProfile, ScreenedCoulomb2DForce, Simulation, SimulationClock, SlabBoundary, SpringForce, TIP3P, ThermalForce, UNIT_STYLES, VortexForce, WATER_SLAB_FF, WATER_SLAB_SIZES, WATER_SLAB_THEME, createElectrodeSlab, createRng, createSystem, createUnits, createWaterSlab, createWaterSlabRenderer, harmonicRestraint, mount, potentialProfile, registerFixStyle, registerPairStyle, relaxGoldSlab, layout as waterSlabLayout, wham, yAveragedKernel };
