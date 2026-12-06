@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
     Simulation, ParticleStore, CellGrid, LJForce, ThermalForce, BerendsenForce,
     NoseHooverForce, createSystem, PeriodicBoundary, SlabBoundary, MouseForce, MorseForce, KB, FORCE_CONV,
-    createUnits, UNIT_STYLES, COULOMB_K, KCAL_PER_VOLT,
+    createUnits, UNIT_STYLES, COULOMB_K, KCAL_PER_VOLT, registerPairStyle, registerFixStyle,
 } from '../src/index.js';
 
 const originalRandom = Math.random;
@@ -533,4 +533,26 @@ test('createSystem units: lj reads reduced temperature, time and charge', () => 
     }).energy().potential;
     assert.ok(Math.abs(pairOf('lj', 1) / pairOf('real', 1 / Math.sqrt(COULOMB_K)) - 1) < 1e-12);
     assert.throws(() => argon({ units: 'cgs' }), /real, metal, lj/);
+});
+
+test('registered styles: a user pair and fix style get validated, unit-converted input', () => {
+    const seen = {};
+    registerPairStyle('test/soft', {
+        keys: { cutoff: 'length' }, species: { A: 'energy' },
+        make: (params, context) => { Object.assign(seen, { params, context }); return { apply() {}, potentialEnergy: () => 5 }; },
+    });
+    registerFixStyle('test/kick', { keys: { damp: 'time' }, make: params => { seen.damp = params.damp; return { apply() {} }; } });
+    const input = extra => ({
+        units: 'metal', box: { width: 30, height: 30 }, forceField: { X: { mass: 10, A: 2 }, Y: { mass: 10, A: 1 }, pairs: { 'X-Y': { A: 1.5 } } },
+        atoms: { X: 2, Y: 2 }, pair: { style: 'test/soft', cutoff: 6 }, fixes: [{ style: 'test/kick', damp: 0.1 }], ...extra,
+    });
+    const sim = createSystem(input());
+    assert.equal(seen.params.cutoff, 6);
+    assert.equal(seen.context.species.X.A, 2 * KCAL_PER_VOLT);
+    assert.equal(seen.context.pairs['X-Y'].A, 1.5 * KCAL_PER_VOLT);
+    assert.equal(seen.damp, 100);
+    assert.equal(sim.energy().potential, 5 / KCAL_PER_VOLT);
+    assert.throws(() => createSystem(input({ forceField: { X: { mass: 10, A: 2, epsilon: 1 } }, atoms: { X: 1 } })), /epsilon/);
+    assert.throws(() => registerPairStyle('lj/cut', { keys: {}, make: () => null }), /lj\/cut/);
+    assert.doesNotThrow(() => registerFixStyle('test/kick', { keys: {}, make: () => ({ apply() {} }) }, { replace: true }));
 });

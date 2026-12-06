@@ -21,15 +21,19 @@ export function normalizePairs(overrides, names) {
 
 // Cross terms of a model: the given ones merged key by key over the defaults, either key order; 'mix' removes a
 // default so the pair mixes. Returns explicit pairs only, keyed by pairKey.
-export function resolvePairs(defaults, given, sites) {
+function checkLJPair(key, p) {
+    if (p && typeof p === 'object') rejectUnknown(`forceField.pairs ${key}`, p, ['epsilon', 'sigma']);
+    if (!p || typeof p !== 'object' || !(Number.isFinite(p.sigma) && p.sigma > 0) || !(Number.isFinite(p.epsilon) && p.epsilon >= 0)) {
+        throw new RangeError(`forceField.pairs ${key} needs a finite positive sigma and a non-negative epsilon, or 'mix'`);
+    }
+}
+
+export function resolvePairs(defaults, given, sites, checkEntry = checkLJPair) {
     if (!given || typeof given !== 'object') throw new RangeError('forceField.pairs must be an object');
     const out = normalizePairs(defaults ?? {}, sites);
     for (const [key, p] of Object.entries(normalizePairs(given, sites))) {
         if (p === 'mix') { delete out[key]; continue; }
-        if (p && typeof p === 'object') rejectUnknown(`forceField.pairs ${key}`, p, ['epsilon', 'sigma']);
-        if (!p || typeof p !== 'object' || !(Number.isFinite(p.sigma) && p.sigma > 0) || !(Number.isFinite(p.epsilon) && p.epsilon >= 0)) {
-            throw new RangeError(`forceField.pairs ${key} needs a finite positive sigma and a non-negative epsilon, or 'mix'`);
-        }
+        checkEntry(key, p);
         out[key] = p;
     }
     return out;
