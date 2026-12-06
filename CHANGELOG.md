@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.16.0]
+
+### Changed
+- Breaking: deep imports moved: `src/scenes/system.js` is `src/input/createSystem.js`, the style registries are in `src/input/registry.js`, `src/forcefields.js` is `src/scenes/forcefields.js`, `compute/rdf.js` and `compute/msd.js` are `compute/RadialDistribution.js` and `compute/MeanSquaredDisplacement.js`, `core/Clock.js` is `core/SimulationClock.js`, and `AttractorForce`, `VortexForce`, `FlockForce`, `BoundaryForce`, `RepulsionForce` and `SpringForce` are in `src/effects`; the package exports are unchanged.
+- Breaking: `bonds` and `angles` are reserved in `createSystem`'s `forceField` and can no longer name species.
+- `LJForce` and `MorseForce` share the new `PairForce` engine; `MorseForce` gains `cutoff`, `skin`, `potentialEnergy` and an energy shifted to zero at the cutoff.
+
+### Added
+- Pair styles `buck`, `yukawa`, `soft`, `wca` and `morse`, with `BuckinghamForce`, `YukawaForce`, `SoftForce` and `PairForce` exported.
+- Bonds and angles in `createSystem` (`bond`, `angle`, `bonds`, `angles`, `forceField.bonds`, `forceField.angles`) with the `harmonic` and `fene` bond styles and the `harmonic` angle style, and LAMMPS-style `special` weights for 1-2, 1-3 and 1-4 pairs; `HarmonicBondForce`, `FENEBondForce`, `HarmonicAngleForce` and `SpecialPairs`.
+- `registerBondStyle` and `registerAngleStyle`; `setSpecial` on `PairForce` and `CoulombPairForce`.
+- Dimension expressions such as `'energy/length^2'` in `createUnits`.
+- `BondedForce`, the base of the bonded forces, whose `onRemove` refuses particle removal.
+
+### Fixed
+- `AbsorbingBoundary` removes particles through `sim.removeParticle`, so forces and constraints renumber (a pair list with `skin` no longer keeps stale indices).
+- `sim.removeParticle` notifies forces before constraints, so a force that refuses the removal throws before any constraint changes.
+- `createUnits` throws on dimension names such as `'constructor'` instead of returning `NaN`.
+
+### Upgrade notes
+- Update deep imports to the moved paths above.
+
 ## [0.15.0]
 
 ### Changed
