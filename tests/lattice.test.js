@@ -18,29 +18,58 @@ for (const style of ['metropolis', 'wolff']) {
     });
 }
 
-// Boltzmann averages of E/N and |m| by enumerating all 2^16 states of a 4 x 4 lattice.
+// Boltzmann averages of E/N and |order| by enumerating every state of a small lattice.
 function exactAverages(mc) {
-    const n = mc.lattice.count, s = new Int8Array(n), kT = mc.temperature;
+    const n = mc.lattice.count, { values } = mc.model, q = values.length, s = new Int8Array(n), kT = mc.temperature;
     let z = 0, e = 0, m = 0;
-    for (let c = 0; c < 2 ** n; c++) {
-        for (let i = 0; i < n; i++) s[i] = (c >> i) & 1 ? 1 : -1;
+    for (let c = 0; c < q ** n; c++) {
+        for (let i = 0, r = c; i < n; i++, r = Math.floor(r / q)) s[i] = values[r % q];
         const E = mc.model.energy(s, mc.bias), w = Math.exp(-E / kT);
         z += w; e += w * E / n; m += w * Math.abs(mc.model.order(s));
     }
     return { energy: e / z, order: m / z };
 }
 
-for (const style of ['metropolis', 'wolff']) {
-    test(`${style} samples the exact distribution of a small Ising lattice in a field`, () => {
-        const mc = createLattice({ units: 'lj', lattice: { style: 'sq', nx: 4, ny: 4 }, model: { style: 'ising', J: 1, h: 0.1 }, sweep: { style }, temperature: 2.6, seed: 5 });
+const SMALL = [
+    [{ style: 'ising', J: 1, h: 0.1 }, { style: 'sq', nx: 4, ny: 4 }, 2.6, ['metropolis', 'glauber', 'wolff']],
+    [{ style: 'potts', q: 3, J: 1, h: 0.2 }, { style: 'sq', nx: 3, ny: 3 }, 1.2, ['metropolis', 'wolff']],
+    [{ style: 'latticegas', epsilon: 1, mu: -1.5 }, { style: 'tri', nx: 3, ny: 4 }, 1, ['metropolis']],
+];
+for (const [model, lattice, temperature, styles] of SMALL) for (const style of styles) {
+    test(`${style} samples the exact distribution of a small ${model.style} lattice in a field`, () => {
+        const mc = createLattice({ units: 'lj', lattice, model, sweep: { style }, temperature, seed: 5 });
         const exact = exactAverages(mc);
         mc.run(100);
         for (let k = 0; k < 50000; k++) { mc.run(1); mc.sample(); }
-        const a = mc.averages();
-        assert.ok(Math.abs(a.energy / 16 - exact.energy) < 0.02, `E/N ${a.energy / 16} vs ${exact.energy}`);
-        assert.ok(Math.abs(a.order - exact.order) < 0.01, `|m| ${a.order} vs ${exact.order}`);
+        const a = mc.averages(), n = mc.lattice.count;
+        assert.ok(Math.abs(a.energy / n - exact.energy) < 0.02, `E/N ${a.energy / n} vs ${exact.energy}`);
+        assert.ok(Math.abs(a.order - exact.order) < 0.01, `|order| ${a.order} vs ${exact.order}`);
     });
 }
+
+const MODELS = { ising: { J: 1, h: 0.2 }, potts: { q: 4, J: 1, h: 0.3 }, latticegas: { epsilon: 1, mu: -2 } };
+const SWEEPS = { ising: ['metropolis', 'glauber', 'wolff', 'kawasaki'], potts: ['metropolis', 'glauber', 'wolff', 'kawasaki'], latticegas: ['metropolis', 'glauber', 'kawasaki'] };
+test('the energy kept by the moves equals the recomputed energy for every model, lattice and sweep', () => {
+    for (const [name, coeffs] of Object.entries(MODELS)) for (const lattice of ['sq', 'tri', 'hex']) for (const style of SWEEPS[name]) {
+        const mc = createLattice({ units: 'lj', lattice: { style: lattice, nx: 8, ny: 8 }, model: { style: name, ...coeffs }, sweep: { style }, temperature: 1.5, seed: 2 });
+        mc.run(20);
+        mc.setBias(i => Math.sin(i));
+        mc.temperature = 0.8;
+        mc.run(20);
+        const exact = mc.model.energy(mc.state, mc.bias);
+        assert.ok(Math.abs(mc.energy() - exact) < 1e-9 * Math.max(1, Math.abs(exact)), `${name} ${lattice} ${style}: ${mc.energy()} vs ${exact}`);
+    }
+});
+
+test('kawasaki conserves the order exactly', () => {
+    for (const [name, coeffs] of Object.entries(MODELS)) {
+        const mc = createLattice({ units: 'lj', lattice: { style: 'tri', nx: 8, ny: 8 }, model: { style: name, ...coeffs }, sweep: { style: 'kawasaki' }, temperature: 1, init: name === 'potts' ? { style: 'random' } : { style: 'random', fraction: 0.3 }, seed: 4 });
+        const counts = () => mc.model.values.map(v => mc.state.filter(s => s === v).length).join();
+        const before = counts();
+        mc.run(50);
+        assert.equal(counts(), before, name);
+    }
+});
 
 for (const [style, z] of [['sq', 4], ['tri', 6], ['hex', 3]]) {
     test(`${style} lattice has ${z} distinct, mutual neighbours one spacing away, across the periodic edges`, () => {
