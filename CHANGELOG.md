@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.1]
+
+### Fixed
+- `special` Coulomb weights follow LAMMPS `coul/dsf`: a special pair gets the damped term less `(1 - w)` times the bare Coulomb, and is left out only when its `lj` weight is 0 too (it was scaled as a whole, and left out whenever `coul` was 0).
+- `setSpecial` checks its weights, and a pair force with special pairs refuses particle removal.
+- `createSystem` errors name the pair (`'X-Y'`) for bad `buck`, `yukawa` and `soft` coefficients, report a missing `kappa` as a pair key, and say so when `pair`, `bond`, `angle` or a fix is not an object.
+
 ## [0.16.0]
 
 ### Changed

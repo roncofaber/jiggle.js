@@ -648,6 +648,18 @@ class SpecialPairs {
         this.levels   = Uint8Array.from(levels);
     }
 
+    // Three weights from 0 to 1 for the 1-2, 1-3 and 1-4 levels.
+    static checkWeights(where, w) {
+        if (!Array.isArray(w) || w.length !== 3 || w.some(v => !Number.isFinite(v) || v < 0 || v > 1))
+            throw new RangeError(`${where}: special weights must be three numbers from 0 to 1 (1-2, 1-3, 1-4 pairs)`);
+        return w;
+    }
+
+    // Special pairs are atom indices, so a force holding them cannot follow a swap-remove.
+    static refuseRemoval(force) {
+        throw new RangeError(`${force.constructor.name}: cannot remove a particle while special pairs are set, since they refer to atoms by index`);
+    }
+
     level(i, j) {
         if (i >= this.count) return 0;
         const { start, partners, levels } = this;
@@ -914,7 +926,7 @@ class CellGrid {
 // The shared engine of the species pair styles: a table of per-pair entries built from species coefficients, a
 // mixing rule and explicit pairs, a cell list (or a Verlet list with skin > 0), and special-pair weights. A style
 // passes entry(raw, rc) to the constructor and defines force(entry, r2), the force over r, and energy(entry, r2);
-// both are only called for 0 < r2 < entry.rc2.
+// both are only called for 0 < r2 < entry.rc2. entry also gets the pair's name ('A-B') for error messages.
 class PairForce {
     constructor({ species = {}, overrides = {}, mix, cutoff, entry, skin = 0 }) {
         if (!Number.isFinite(skin) || skin < 0) throw new RangeError('skin must be finite and non-negative');
@@ -932,7 +944,7 @@ class PairForce {
                 const raw = key in overrides ? overrides[key] : mix(species[names[i]], species[names[j]], names[i], names[j]);
                 const rc  = cutoff(raw);
                 if (rc > maxRc) maxRc = rc;
-                const e = entry(raw, rc);
+                const e = entry(raw, rc, `'${names[i]}-${names[j]}'`);
                 e.rc2 = rc * rc;
                 this._fp[i * n + j] = e;
                 this._fp[j * n + i] = e;
@@ -963,14 +975,17 @@ class PairForce {
 
     // special: a SpecialPairs (or anything with level(i, j) giving 0 for ordinary pairs and 1 to 3 for 1-2, 1-3 and
     // 1-4 pairs); lj: the factors of those three levels.
-    setSpecial(special, { lj }) {
+    setSpecial(special, { lj } = {}) {
         this._special = special;
-        this._weights = special ? [1, ...lj] : null;
+        this._weights = special ? [1, ...SpecialPairs.checkWeights(`${this.constructor.name}.setSpecial lj`, lj)] : null;
         return this;
     }
 
     // Swap-remove reorders indices, so a stored pair list would point at the wrong particles.
-    onRemove() { this._stale = true; }
+    onRemove() {
+        if (this._special) SpecialPairs.refuseRemoval(this);
+        this._stale = true;
+    }
 
     _needsRebuild(store, sim, periodic) {
         const { count } = store;
@@ -1190,9 +1205,10 @@ class BuckinghamForce extends PairForce {
                 if (na === nb) return a;
                 throw new RangeError(`BuckinghamForce: the '${na}-${nb}' pair has no mixing rule; give it explicitly`);
             },
-            entry: (raw, rc) => {
-                rejectUnknown('BuckinghamForce pair', raw, ['A', 'rho', 'C', 'mass', 'q', 'radius']);
-                finite('BuckinghamForce A', raw.A); positive$1('BuckinghamForce rho', raw.rho); nonNegative$1('BuckinghamForce C', raw.C);
+            entry: (raw, rc, pair) => {
+                const where = `BuckinghamForce ${pair}`;
+                rejectUnknown(where, raw, ['A', 'rho', 'C', 'mass', 'q', 'radius']);
+                finite(`${where} A`, raw.A); positive$1(`${where} rho`, raw.rho); nonNegative$1(`${where} C`, raw.C);
                 return { A: raw.A, rho: raw.rho, C: raw.C, shift: U(raw, rc) };
             },
         });
@@ -1219,9 +1235,9 @@ class YukawaForce extends PairForce {
         super({
             species, overrides, skin, cutoff: () => cutoff,
             mix: (a, b) => ({ A: Math.sign(a.A * b.A) * Math.sqrt(Math.abs(a.A * b.A)) }),
-            entry: (raw, rc) => {
-                rejectUnknown('YukawaForce pair', raw, ['A', 'mass', 'q', 'radius']);
-                finite('YukawaForce A', raw.A);
+            entry: (raw, rc, pair) => {
+                rejectUnknown(`YukawaForce ${pair}`, raw, ['A', 'mass', 'q', 'radius']);
+                finite(`YukawaForce ${pair} A`, raw.A);
                 return { A: raw.A, shift: raw.A * Math.exp(-kappa * rc) / rc };
             },
         });
@@ -1250,9 +1266,9 @@ class SoftForce extends PairForce {
         super({
             species, overrides, skin, cutoff: () => cutoff,
             mix: (a, b) => ({ A: Math.sign(a.A * b.A) * Math.sqrt(Math.abs(a.A * b.A)) }),
-            entry: (raw, rc) => {
-                rejectUnknown('SoftForce pair', raw, ['A', 'mass', 'q', 'radius']);
-                finite('SoftForce A', raw.A);
+            entry: (raw, rc, pair) => {
+                rejectUnknown(`SoftForce ${pair}`, raw, ['A', 'mass', 'q', 'radius']);
+                finite(`SoftForce ${pair} A`, raw.A);
                 return { A: raw.A, k: Math.PI / rc };
             },
         });
@@ -1344,28 +1360,32 @@ class CoulombPairForce {
         this._head = null;
         this._next = null;
         this._special = null;
-        this._weights = null;
+        this._coul = null;
+        this._lj = null;
     }
 
-    // special: a SpecialPairs; coul: the factors of its 1-2, 1-3 and 1-4 levels. A kernel with exclusion tables
-    // (EwaldKernel) corrects only whole exclusions, so it takes weights of 0 or 1.
-    setSpecial(special, { coul }) {
-        if (special && this.kernel.exclusionFOverR && coul.some(w => w !== 0 && w !== 1)) throw new RangeError('CoulombPairForce: with this kernel special weights must be 0 or 1');
+    // special: a SpecialPairs; coul and lj: the weights of its 1-2, 1-3 and 1-4 levels. As LAMMPS coul/dsf and
+    // coul/long, a special pair gets the kernel's term less (1 - coul) times the bare Coulomb, and is left out (or,
+    // with exclusion tables, corrected as an exclusion) only when its lj weight is 0 too.
+    setSpecial(special, { coul, lj = coul } = {}) {
         this._special = special;
-        this._weights = special ? [1, ...coul] : null;
+        this._coul = special ? [1, ...SpecialPairs.checkWeights('CoulombPairForce.setSpecial coul', coul)] : null;
+        this._lj = special ? [1, ...SpecialPairs.checkWeights('CoulombPairForce.setSpecial lj', lj)] : null;
         return this;
     }
+
+    onRemove() { if (this._special) SpecialPairs.refuseRemoval(this); }
 
     _pairs(store, sim, visit) {
         const { x, y, charge, count } = store, { rc2 } = this.kernel, bc = sim.boundary;
         const rc = this.kernel.rc, W = sim.width, H = sim.height;
         const nx = Math.max(1, Math.floor(W / rc)), ny = Math.max(1, Math.floor(H / rc));
-        const exclude = this.exclude, corrected = !!this.kernel.exclusionFOverR, special = this._special, w = this._weights;
+        const exclude = this.exclude, corrected = !!this.kernel.exclusionFOverR, special = this._special, wc = this._coul, wl = this._lj;
         const check = (i, j) => {
             const mi = bc.minImage(x[i] - x[j], y[i] - y[j], sim), dx = mi[0], dy = mi[1], r2 = dx * dx + dy * dy;
-            const s = special ? w[special.level(i, j)] : 1;
-            if (s === 0 || (exclude && exclude(i, j))) { if (corrected) visit(i, j, dx, dy, r2, true, 1); return; }
-            if (r2 < rc2) visit(i, j, dx, dy, r2, false, s);
+            const level = special ? special.level(i, j) : 0;
+            if ((level && wc[level] === 0 && wl[level] === 0) || (exclude && exclude(i, j))) { if (corrected) visit(i, j, dx, dy, r2, true, 1); return; }
+            if (r2 < rc2) visit(i, j, dx, dy, r2, false, level ? wc[level] : 1);
         };
         if (nx < 3 || ny < 3) {
             for (let i = 0; i < count; i++) {
@@ -1402,7 +1422,8 @@ class CoulombPairForce {
     apply(store, sim) {
         const { charge, fx, fy } = store, k = this.kernel;
         this._pairs(store, sim, (i, j, dx, dy, r2, excluded, s) => {
-            const f = s * charge[i] * charge[j] * (excluded ? k.exclusionFOverR(r2) : k.fOverR(r2));
+            const bare = s === 1 ? 0 : (1 - s) * k.C / (r2 * Math.sqrt(r2));
+            const f = charge[i] * charge[j] * (excluded ? k.exclusionFOverR(r2) : k.fOverR(r2) - bare);
             fx[i] += f * dx; fy[i] += f * dy; fx[j] -= f * dx; fy[j] -= f * dy;
         });
     }
@@ -1411,7 +1432,8 @@ class CoulombPairForce {
         const { charge } = store, k = this.kernel;
         let e = 0;
         this._pairs(store, sim, (i, j, dx, dy, r2, excluded, s) => {
-            e += s * charge[i] * charge[j] * (excluded ? k.exclusionEnergyR2(r2) : k.energyR2(r2));
+            const bare = s === 1 ? 0 : (1 - s) * k.C / Math.sqrt(r2);
+            e += charge[i] * charge[j] * (excluded ? k.exclusionEnergyR2(r2) : k.energyR2(r2) - bare);
         });
         return e;
     }
@@ -1783,7 +1805,10 @@ registerPairStyle('buck', {
 
 registerPairStyle('yukawa', {
     keys: { kappa: 'inverseLength', cutoff: 'length' }, species: { A: 'energy*length' },
-    make: withCutoff(({ kappa, cutoff }, { species, pairs, neighbor }) => new YukawaForce({ species, overrides: pairs, kappa, cutoff, ...skinOf(neighbor) })),
+    make: withCutoff(({ kappa, cutoff }, { species, pairs, neighbor }) => {
+        nonNegative('pair kappa', kappa);
+        return new YukawaForce({ species, overrides: pairs, kappa, cutoff, ...skinOf(neighbor) });
+    }),
 });
 
 registerPairStyle('soft', {
@@ -1872,7 +1897,8 @@ function findTermStyle(kind, style, list) {
         if (Array.isArray(list) && list.length) throw new RangeError(`createSystem: ${t.list} need a ${kind} style (${t.names().join(', ')})`);
         return null;
     }
-    const spec = t.find(style?.style);
+    if (typeof style !== 'object') throw new RangeError(`createSystem: ${kind} must be { style, ... }, got ${JSON.stringify(style)}`);
+    const spec = t.find(style.style);
     if (!spec) throw new RangeError(`createSystem: unknown ${kind} style '${style?.style}'; known: ${t.names().join(', ')}`);
     return spec;
 }
@@ -1939,6 +1965,7 @@ function makeBoundary(boundary) {
 function findPairStyle(pair) {
     if (pair === undefined) throw new RangeError(`createSystem: pair is required; use a style (${pairStyleNames().join(', ')}) or null for none`);
     if (pair === null) return null;
+    if (typeof pair !== 'object') throw new RangeError(`createSystem: pair must be { style, ... } or null, got ${JSON.stringify(pair)}`);
     const spec = pairStyle(pair.style);
     if (!spec) throw new RangeError(`createSystem: unknown pair style '${pair.style}'; known: ${pairStyleNames().join(', ')}`);
     return spec;
@@ -2094,7 +2121,8 @@ function createSystem(input = {}) {
     }
 
     for (const fix of fixes) {
-        const spec = fixStyle(fix?.style);
+        if (!fix || typeof fix !== 'object') throw new RangeError(`createSystem: each fix must be { style, ... }, got ${JSON.stringify(fix)}`);
+        const spec = fixStyle(fix.style);
         if (!spec) throw new RangeError(`createSystem: unknown fix style '${fix?.style}'; known: ${fixStyleNames().join(', ')}`);
         const { style, ...params } = fix;
         rejectUnknown(`createSystem fix '${style}'`, params, Object.keys(spec.keys));
