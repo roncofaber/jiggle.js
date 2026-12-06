@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.22.0]
 
 ### Added
 - `LatticeSimulation.setHeat(values)`: a per-site temperature factor for the single-site sweeps, so part of a lattice can run hotter.
