@@ -482,11 +482,13 @@ export interface WaterSlabScene {
 
 export function createWaterSlab(options: WaterSlabOptions): WaterSlabScene;
 
-export interface SystemSpecies { mass: number; q?: number; epsilon: number; sigma: number }
+/** mass and q, plus the pair style's per-species coefficients (epsilon and sigma for the built-ins). */
+export interface SystemSpecies { mass: number; q?: number; epsilon?: number; sigma?: number; [coefficient: string]: number | undefined }
 export interface SystemAtom { species: string; x: number; y: number; vx?: number; vy?: number }
 export type SystemFix =
     | { style: 'langevin' | 'nvt' | 'temp/berendsen'; temperature: number; damp: number }
-    | { style: 'andersen'; temperature: number; nu: number };
+    | { style: 'andersen'; temperature: number; nu: number }
+    | { style: string; [key: string]: unknown };
 export interface SystemInput {
     /** Units style of every dimensioned input value; default 'real'. */
     units?: UnitStyle;
@@ -496,12 +498,13 @@ export interface SystemInput {
     /** In the units style's time (fs for real); default 1 fs. */
     timestep?: number;
     /** Species entries plus `pairs`, cross terms keyed 'A-B' in either order, or 'mix'. */
-    forceField: { pairs?: { [pair: string]: { epsilon: number; sigma: number } | 'mix' }; [species: string]: SystemSpecies | { [pair: string]: { epsilon: number; sigma: number } | 'mix' } | undefined };
+    forceField: { pairs?: { [pair: string]: { [coefficient: string]: number } | 'mix' }; [species: string]: SystemSpecies | { [pair: string]: { [coefficient: string]: number } | 'mix' } | undefined };
     /** Counts per species on a jittered grid, or explicit atoms. */
     atoms: { [species: string]: number } | SystemAtom[];
     /** Required; null for no pair force (not allowed with charged species). Cutoffs in the style's length. */
     pair: { style: 'lj/cut'; cutoff: number }
         | { style: 'lj/cut/coul/dsf'; cutoff: number; coulCutoff?: number; alpha?: number }
+        | { style: string; [key: string]: unknown }
         | null;
     /** Verlet list skin in the style's length; default 0. */
     neighbor?: { skin?: number };
@@ -511,6 +514,41 @@ export interface SystemInput {
 }
 /** Builds a Simulation from a LAMMPS-style input in the given units style. Unknown keys throw. */
 export function createSystem(input: SystemInput): Simulation;
+
+/** A force createSystem can add: apply adds kcal/(mol Å) to store.fx and store.fy; potentialEnergy is in kcal/mol. */
+export interface SystemForce {
+    apply(store: ParticleStore, sim: Simulation, context?: unknown): void;
+    potentialEnergy?(store: ParticleStore, sim: Simulation): number | { [term: string]: number };
+    enabled?: boolean;
+}
+export interface PairStyleContext {
+    sim: Simulation;
+    /** Species entries in internal real units. */
+    species: { [species: string]: { mass: number; q?: number; [coefficient: string]: number | undefined } };
+    /** Cross terms keyed 'A-B', in internal real units. */
+    pairs: { [pair: string]: { [coefficient: string]: number } };
+    neighbor: { skin?: number };
+    /** Throws when rc plus the neighbor skin reaches half a periodic box length. */
+    checkCutoff(name: string, rc: number): void;
+}
+export interface PairStyle {
+    /** The pair command's keys (style implied) and their dimensions. */
+    keys?: { [key: string]: UnitDimension | null };
+    /** Per-species coefficients, also accepted in forceField.pairs entries. */
+    species?: { [coefficient: string]: UnitDimension | null };
+    /** Whether the style handles charges; charged species need one that does. */
+    coulomb?: boolean;
+    /** params: the pair input without style, in internal real units. */
+    make(params: { [key: string]: unknown }, context: PairStyleContext): SystemForce | SystemForce[];
+}
+export interface FixStyle {
+    keys?: { [key: string]: UnitDimension | null };
+    make(params: { [key: string]: unknown }, context: { sim: Simulation; rng: Rng; style: string }): SystemForce;
+}
+/** Adds a pair style createSystem can use by name; a registered name throws unless replace is true. */
+export function registerPairStyle(name: string, style: PairStyle, options?: { replace?: boolean }): void;
+/** Adds a fix style createSystem can use by name; a registered name throws unless replace is true. */
+export function registerFixStyle(name: string, style: FixStyle, options?: { replace?: boolean }): void;
 
 export const AU_ION_3D: { Na: { epsilon: number; sigma: number }; Cl: { epsilon: number; sigma: number } };
 export const AU_ION_2D: { Na: { epsilon: number; sigma: number }; Cl: { epsilon: number; sigma: number } };

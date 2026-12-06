@@ -21,6 +21,7 @@ mount(document.querySelector('canvas'), { scene: 'waterSlab', options: { potenti
 - [The water slab](#the-water-slab)
 - [The electrode slab](#the-electrode-slab)
 - [Building a system](#building-a-system)
+  - [Adding styles](#adding-styles)
 - [Reference](#reference)
   - [Simulation and ParticleStore](#simulation-and-particlestore)
   - [Forces by LAMMPS category](#forces-by-lammps-category)
@@ -290,6 +291,57 @@ const lj = createSystem({
 - Differences from LAMMPS: `lj/cut` is shifted so the energy is zero at the cutoff (LAMMPS `pair_modify shift yes`), so `energy().potential` differs from an unshifted LAMMPS `pe` by a constant; a non-periodic side (`f`) reflects atoms, like `fix wall/reflect`, instead of losing them; a pair cutoff plus the neighbor skin must stay under half of every periodic box length.
 - `velocity` draws Maxwell-Boltzmann velocities, zeroes the total momentum and rescales so `sim.temperature()` equals the target.
 - `sim.energy()` returns `{ kinetic, potential, total }` in kcal/mol, the potential summed over the enabled forces that have one; `sim.kineticEnergy()` stays in the internal amu Å²/fs².
+- A species takes `mass`, `q` and the per-species coefficients of the pair style (`epsilon` and `sigma` for the built-ins); `forceField.pairs` entries take the same coefficients. With `pair: null` only `mass` and `q`.
+
+### Adding styles
+
+Pair and fix styles are looked up by name in two registries, and the built-ins are registered the same way, so a style of your own is used exactly like them. `registerPairStyle(name, { keys, species, coulomb, make })` declares the pair command's keys and the per-species coefficients with their dimensions (`'length'`, `'energy'`, ... as in `createUnits`, or `null`), and whether the style handles charges. `createSystem` rejects keys and coefficients the style does not declare, converts them from the input's units style, and calls `make(params, { sim, species, pairs, neighbor, checkCutoff })` with everything in internal real units (`params` is the pair input without `style`, `pairs` the cross terms keyed `'A-B'`, `checkCutoff(name, rc)` throws when `rc` plus the skin reaches half a periodic length). `make` validates the values and returns a force or an array of forces. `registerFixStyle(name, { keys, make })` works the same way, with `make(params, { sim, rng, style })` returning one force. Registering a name twice throws unless the third argument is `{ replace: true }`.
+
+A force is any object with `apply(store, sim)`, which adds forces in kcal/(mol Å) to `store.fx` and `store.fy`, and optionally `potentialEnergy(store, sim)` in kcal/mol for `sim.energy()`. The LAMMPS `soft` pair style, brute force for brevity:
+
+```js
+import { createSystem, registerPairStyle } from 'jiggle.js';
+
+// LAMMPS pair_style soft: E = A (1 + cos(pi r / rc)), A per species mixed geometrically or set per pair
+registerPairStyle('soft', {
+    keys: { cutoff: 'length' },
+    species: { A: 'energy' },
+    make({ cutoff: rc }, { sim, species, pairs }) {
+        const A = (a, b) => (pairs[`${a}-${b}`] ?? pairs[`${b}-${a}`])?.A ?? Math.sqrt(species[a].A * species[b].A);
+        const each = (store, visit) => {
+            const { x, y, species: sp, count } = store;
+            for (let i = 0; i < count; i++) for (let j = i + 1; j < count; j++) {
+                const [dx, dy] = sim.boundary.minImage(x[i] - x[j], y[i] - y[j], sim);
+                const r = Math.hypot(dx, dy);
+                if (r > 0 && r < rc) visit(i, j, dx, dy, r, A(sp[i], sp[j]));
+            }
+        };
+        return {
+            apply(store) {
+                each(store, (i, j, dx, dy, r, a) => {
+                    const f = a * Math.PI / rc * Math.sin(Math.PI * r / rc) / r;
+                    store.fx[i] += f * dx; store.fy[i] += f * dy; store.fx[j] -= f * dx; store.fy[j] -= f * dy;
+                });
+            },
+            potentialEnergy(store) {
+                let e = 0;
+                each(store, (i, j, dx, dy, r, a) => { e += a * (1 + Math.cos(Math.PI * r / rc)); });
+                return e;
+            },
+        };
+    },
+});
+
+const sim = createSystem({
+    units: 'metal',
+    box: { width: 30, height: 30 },
+    timestep: 0.002,
+    forceField: { A: { mass: 40, A: 0.05 }, B: { mass: 80, A: 0.1 }, pairs: { 'A-B': { A: 0.02 } } },
+    atoms: { A: 40, B: 40 },
+    pair: { style: 'soft', cutoff: 3 },
+    velocity: { temperature: 300, seed: 1 },
+});
+```
 
 ## Reference
 
