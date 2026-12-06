@@ -3,11 +3,12 @@ import { createLatticeRenderer } from '../../renderers/LatticeRenderer.js';
 import { rejectUnknown } from '../../utils/validate.js';
 
 // A lattice Monte Carlo scene for mount. Options are createLattice's (sweep defaults to metropolis) plus
-// cursor: { field, radius } in the units style; the lattice fills the canvas width. One step is one sweep and dt is
-// 1, so the engine's clock and speed count sweeps. The cursor adds a Gaussian local field of that height and width
+// cursor: { field, radius } in the units style and staticSweeps (run before the single frame under reduced motion,
+// default 100); the lattice fills the canvas width. One step is one sweep and dt is 1, so the engine's clock and speed
+// count sweeps. The cursor adds a Gaussian local field of that height and width
 // to the Hamiltonian, so it acts through the model.
 export async function createScene(options = {}, view) {
-    const { cursor = {}, sweep = { style: 'metropolis' }, ...input } = options;
+    const { cursor = {}, sweep = { style: 'metropolis' }, staticSweeps = 100, ...input } = options;
     rejectUnknown('lattice scene cursor', cursor, ['field', 'radius']);
     const mc = createLattice({ ...input, sweep });
     const { lattice, units } = mc;
@@ -29,7 +30,7 @@ export async function createScene(options = {}, view) {
     };
 
     return {
-        mc, dt: 1, layout: box, fresh: false, warning: null,
+        mc, dt: 1, staticFs: staticSweeps, layout: box, fresh: false, warning: null,
         get timeFs() { return mc.sweeps; },
         step() { mc.run(1); },
         afterStep() {},

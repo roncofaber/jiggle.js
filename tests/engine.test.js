@@ -122,6 +122,19 @@ test('reduced motion: a call during a rebuild does not cancel it, and a failing 
     assert.ok(h.posts.some(p => p.type === 'error' && p.message.includes('blew up')), 'no error posted');
 });
 
+test('reduced motion runs staticFs of simulated time, as the scene asks, before the single frame', async () => {
+    const h = harness();
+    h.scene.staticFs = 20;
+    const engine = createEngine({
+        canvas: { width: 0, height: 0, getContext: () => ({}) }, reduced: true,
+        post: msg => h.posts.push(msg),
+        loadScene: async () => ({ createScene: async () => h.scene }),
+    });
+    engine.handle({ type: 'build', scene: 'fake', options: {}, view: { cssWidth: 200, cssHeight: 0, dpr: 1 } });
+    await new Promise(r => setTimeout(r, 50));
+    assert.equal(h.scene.timeFs, 20);
+});
+
 test('the probe keeps its place on the canvas when a rebuild changes the scale', async () => {
     const h = harness();
     const probes = [];

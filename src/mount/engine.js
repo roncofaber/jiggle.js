@@ -3,7 +3,7 @@ import { SimulationClock } from '../core/SimulationClock.js';
 const STALL_S = 0.25; // a frame after a longer gap runs at most this much real time of steps
 const STATS_MS = 250;
 const PROFILES_MS = 100; // extra canvases (profile strips) are redrawn at most this often
-const STATIC_FS = 8000; // reduced motion: simulated time run before the single frame
+const STATIC_FS = 8000; // reduced motion: simulated time run before the single frame, unless the scene sets staticFs
 const STATIC_SLICE_MS = 12;
 const STATIC_STEPS = 12; // steps between budget checks in a static slice
 const RELAX_SLICE = 10;
@@ -131,7 +131,7 @@ export function createEngine({
         profilesReady = false;
         renderer.drawProfiles?.({ ready: false });
         renderer.draw({ elapsedMs: 0 });
-        let left = Math.round(STATIC_FS / scene.dt);
+        let left = Math.round((scene.staticFs ?? STATIC_FS) / scene.dt);
         const samples = [];
         const ok = await slices(() => bid === buildId && sid === staticId, () => {
             for (let k = 0; k < STATIC_STEPS && left > 0; k++, left--) stepOnce(samples);
