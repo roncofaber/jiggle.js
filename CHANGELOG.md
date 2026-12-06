@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.19.0]
 
 ### Added
 - Water slab layout `maxScale` (px/Å, default no cap): past it the box keeps its zoom and sits in the middle of the canvas, `offsetPx` in from each side.
