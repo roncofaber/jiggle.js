@@ -1,6 +1,6 @@
 import { createWaterSlab } from '../../scenes/waterSlab.js';
 import { relaxGoldSlab }   from '../../scenes/gold.js';
-import { WATER_SLAB_FF } from '../../forcefields.js';
+import { WATER_SLAB_FF } from '../../scenes/forcefields.js';
 import { createWaterSlabRenderer } from '../../renderers/WaterSlabRenderer.js';
 
 export const LAYOUT = { boxWidth: 205, boxHeight: 74, minScale: 4, minHeightPx: 440, maxHeightPx: 640 };

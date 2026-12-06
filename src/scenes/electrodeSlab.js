@@ -6,7 +6,7 @@ import { ThermalForce }          from '../fix/ThermalForce.js';
 import { SlabBoundary }          from '../boundary/SlabBoundary.js';
 import { RollingProfile }        from '../compute/RollingProfile.js';
 import { createRng }             from '../utils/random.js';
-import { ELECTRODE_FF }          from '../forcefields.js';
+import { ELECTRODE_FF }          from './forcefields.js';
 import { rejectUnknown, positive, nonNegative } from '../utils/validate.js';
 import {
     checkElectrodeOptions, resolveSlabForceField, addElectrodes, fluidSlots, electrodeModes, electrodeCharges, relaxWith,

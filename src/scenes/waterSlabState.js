@@ -1,4 +1,4 @@
-import { TIP3P } from '../forcefields.js';
+import { TIP3P } from './forcefields.js';
 
 export const STATE_VERSION = 3;
 const OVERLAP = 0.7;

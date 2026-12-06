@@ -10,7 +10,7 @@ import { ConstantPotential }  from '../fix/ConstantPotential.js';
 import { ThermalForce }       from '../fix/ThermalForce.js';
 import { SlabBoundary }       from '../boundary/SlabBoundary.js';
 import { RollingProfile }     from '../compute/RollingProfile.js';
-import { TIP3P, WATER_SLAB_FF } from '../forcefields.js';
+import { TIP3P, WATER_SLAB_FF } from './forcefields.js';
 import { ljMix }              from '../utils/mixingRules.js';
 import { KB, FORCE_CONV }     from '../utils/units.js';
 import { createRng }          from '../utils/random.js';

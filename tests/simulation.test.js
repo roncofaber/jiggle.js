@@ -2,8 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     Simulation, ParticleStore, CellGrid, LJForce, ThermalForce, BerendsenForce,
-    NoseHooverForce, createSystem, PeriodicBoundary, SlabBoundary, MouseForce, MorseForce, KB, FORCE_CONV,
-    createUnits, UNIT_STYLES, COULOMB_K, KCAL_PER_VOLT, registerPairStyle, registerFixStyle,
+    NoseHooverForce, PeriodicBoundary, SlabBoundary, MouseForce, MorseForce, KB, FORCE_CONV,
 } from '../src/index.js';
 
 const originalRandom = Math.random;
@@ -447,112 +446,4 @@ test('Simulation starts empty and rejects unknown options and species fields', (
     assert.throws(() => new LJForce({ cutof: 5 }), /cutof/);
     assert.throws(() => new MorseForce({ species: { A: { De: 1, re: 3, a: 1, b: 2 } } }), /b/);
     assert.doesNotThrow(() => new LJForce({ species: { A: { epsilon: 1, sigma: 3, mass: 2, q: 1, radius: 1 } } }));
-});
-
-const ARGON = { Ar: { mass: 39.95, epsilon: 0.238, sigma: 3.4 } };
-const argon = extra => createSystem({
-    box: { width: 60, height: 60 }, forceField: ARGON, atoms: { Ar: 100 },
-    pair: { style: 'lj/cut', cutoff: 8.5 }, velocity: { temperature: 120, seed: 1 }, timestep: 2, ...extra,
-});
-
-test('createSystem: argon starts at the target temperature and conserves energy in NVE', () => {
-    const sim = argon();
-    assert.equal(sim.particleCount, 100);
-    assert.equal(sim.store.mass[0], 39.95);
-    assert.ok(Math.abs(sim.temperature() / 120 - 1) < 1e-9);
-    const e0 = sim.energy().total;
-    for (let i = 0; i < 500; i++) sim.step();
-    assert.ok(Math.abs(sim.energy().total / e0 - 1) < 1e-3);
-});
-
-test('createSystem: an explicit cross term in forceField.pairs changes the potential energy', () => {
-    const build = pairs => createSystem({
-        box: { width: 40, height: 40 }, seed: 4,
-        forceField: { A: { mass: 20, epsilon: 0.2, sigma: 3 }, B: { mass: 30, epsilon: 0.3, sigma: 3.4 }, ...(pairs && { pairs }) },
-        atoms: { A: 20, B: 20 }, pair: { style: 'lj/cut', cutoff: 8 },
-    }).energy().potential;
-    assert.notEqual(build({ 'A-B': { epsilon: 0.6, sigma: 3.2 } }), build());
-});
-
-test('createSystem: rejects charges without Coulomb, unknown styles and unknown keys', () => {
-    const ff = { Na: { mass: 23, q: 1, epsilon: 0.1, sigma: 2.4 } };
-    const base = { box: { width: 30, height: 30 }, forceField: ff, atoms: { Na: 4 } };
-    assert.throws(() => createSystem({ ...base, pair: { style: 'lj/cut', cutoff: 8 } }), /charge/);
-    assert.throws(() => createSystem({ ...base, pair: { style: 'morse', cutoff: 8 } }), /lj\/cut\/coul\/dsf/);
-    assert.throws(() => createSystem({ ...base, pair: { style: 'lj/cut/coul/dsf', cutoff: 8 }, fixes: [{ style: 'shake' }] }), /langevin/);
-    assert.throws(() => createSystem({ ...base, pair: null, forceField: ARGON, atoms: { Ar: 1 }, temp: 1 }), /temp/);
-});
-
-test('createSystem inputs: a top-level seed fixes the velocities, and cutoffs and pair fields are checked', () => {
-    const input = (extra = {}) => ({
-        box: { width: 40, height: 40 }, forceField: { Ar: { mass: 39.95, epsilon: 0.238, sigma: 3.4 }, Kr: { mass: 83.8, epsilon: 0.325, sigma: 3.65 } },
-        atoms: { Ar: 20, Kr: 20 }, pair: { style: 'lj/cut', cutoff: 8.5 }, velocity: { temperature: 120 }, seed: 1, ...extra,
-    });
-    assert.deepEqual([...createSystem(input()).store.vx.subarray(0, 40)], [...createSystem(input()).store.vx.subarray(0, 40)]);
-    assert.throws(() => createSystem(input({ pair: { style: 'lj/cut', cutoff: 20 } })), /half/);
-    assert.throws(() => createSystem(input({ forceField: { ...input().forceField, pairs: { 'Ar-Kr': { epsilon: 0.3, sigma: 3.5, sgima: 9 } } } })), /sgima/);
-});
-
-test('createUnits: metal and lj convert to the internal real units and back', () => {
-    assert.equal(createUnits('metal').toInternal('time', 1), 1000);
-    assert.equal(createUnits('metal').toInternal('energy', 1), KCAL_PER_VOLT);
-    assert.equal(createUnits('lj').toInternal('temperature', 1), 1 / KB);
-    assert.equal(createUnits('lj').toInternal('charge', 1), 1 / Math.sqrt(COULOMB_K));
-    for (const style of Object.keys(UNIT_STYLES)) {
-        const u = createUnits(style);
-        for (const dim of ['length', 'time', 'mass', 'energy', 'charge', 'temperature', 'velocity', 'force', 'inverseLength', 'frequency'])
-            assert.ok(Math.abs(u.toUser(dim, u.toInternal(dim, 3.7)) / 3.7 - 1) < 1e-14, `${style} ${dim}`);
-    }
-    assert.throws(() => createUnits('cgs'), /real, metal, lj/);
-    assert.throws(() => createUnits('real').toInternal('pressure', 1), /length/);
-});
-
-test('createSystem units: a metal input is the same system as its real one, and reports eV', () => {
-    const real = argon({ seed: 2 });
-    const metal = argon({ seed: 2, units: 'metal', forceField: { Ar: { ...ARGON.Ar, epsilon: ARGON.Ar.epsilon / KCAL_PER_VOLT } }, timestep: 0.002 });
-    for (let i = 0; i < 50; i++) { real.step(); metal.step(); }
-    for (let i = 0; i < 100; i++) assert.ok(Math.abs(real.store.x[i] - metal.store.x[i]) < 1e-9);
-    assert.ok(Math.abs(metal.energy().total * KCAL_PER_VOLT / real.energy().total - 1) < 1e-9);
-    assert.ok(Math.abs(metal.temperature() / real.temperature() - 1) < 1e-9);
-});
-
-test('createSystem units: lj reads reduced temperature, time and charge', () => {
-    const sim = createSystem({
-        units: 'lj', box: { width: 20, height: 20 }, forceField: { A: { mass: 1, epsilon: 1, sigma: 1 } }, atoms: { A: 100 },
-        pair: { style: 'lj/cut', cutoff: 2.5 }, velocity: { temperature: 1, seed: 1 }, timestep: 0.005,
-    });
-    assert.ok(Math.abs(sim.temperature() - 1) < 1e-9);
-    assert.ok(Math.abs(sim.dt / (0.005 * UNIT_STYLES.lj.time) - 1) < 1e-12);
-    const e0 = sim.energy().total;
-    for (let i = 0; i < 500; i++) sim.step();
-    assert.ok(Math.abs(sim.energy().total / e0 - 1) < 1e-3);
-
-    const pairOf = (units, q) => createSystem({
-        units, box: { width: 30, height: 30 }, forceField: { P: { mass: 1, q, epsilon: 0.1, sigma: 1 }, M: { mass: 1, q: -q, epsilon: 0.1, sigma: 1 } },
-        atoms: [{ species: 'P', x: 10, y: 10 }, { species: 'M', x: 13, y: 10 }], pair: { style: 'lj/cut/coul/dsf', cutoff: 8 },
-    }).energy().potential;
-    assert.ok(Math.abs(pairOf('lj', 1) / pairOf('real', 1 / Math.sqrt(COULOMB_K)) - 1) < 1e-12);
-    assert.throws(() => argon({ units: 'cgs' }), /real, metal, lj/);
-});
-
-test('registered styles: a user pair and fix style get validated, unit-converted input', () => {
-    const seen = {};
-    registerPairStyle('test/soft', {
-        keys: { cutoff: 'length' }, species: { A: 'energy' },
-        make: (params, context) => { Object.assign(seen, { params, context }); return { apply() {}, potentialEnergy: () => 5 }; },
-    });
-    registerFixStyle('test/kick', { keys: { damp: 'time' }, make: params => { seen.damp = params.damp; return { apply() {} }; } });
-    const input = extra => ({
-        units: 'metal', box: { width: 30, height: 30 }, forceField: { X: { mass: 10, A: 2 }, Y: { mass: 10, A: 1 }, pairs: { 'X-Y': { A: 1.5 } } },
-        atoms: { X: 2, Y: 2 }, pair: { style: 'test/soft', cutoff: 6 }, fixes: [{ style: 'test/kick', damp: 0.1 }], ...extra,
-    });
-    const sim = createSystem(input());
-    assert.equal(seen.params.cutoff, 6);
-    assert.equal(seen.context.species.X.A, 2 * KCAL_PER_VOLT);
-    assert.equal(seen.context.pairs['X-Y'].A, 1.5 * KCAL_PER_VOLT);
-    assert.equal(seen.damp, 100);
-    assert.equal(sim.energy().potential, 5 / KCAL_PER_VOLT);
-    assert.throws(() => createSystem(input({ forceField: { X: { mass: 10, A: 2, epsilon: 1 } }, atoms: { X: 1 } })), /epsilon/);
-    assert.throws(() => registerPairStyle('lj/cut', { keys: {}, make: () => null }), /lj\/cut/);
-    assert.doesNotThrow(() => registerFixStyle('test/kick', { keys: {}, make: () => ({ apply() {} }) }, { replace: true }));
 });

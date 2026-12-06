@@ -1,52 +1,77 @@
-// Sources follow LAMMPS categories: pair, bond, kspace, fix, compute, boundary.
+// Sources follow LAMMPS categories (core, pair, kspace, bond, fix, compute, boundary), with input (createSystem
+// and the style registries), scenes, effects (non-physical demo forces), renderers, mount and utils.
+
+// core
 export { Simulation }         from './core/Simulation.js';
 export { ParticleStore }      from './core/ParticleStore.js';
-export { SimulationClock }   from './core/Clock.js';
-export { ThermalForce }       from './fix/ThermalForce.js';
-export { BerendsenForce }    from './fix/BerendsenForce.js';
-export { AndersenForce }     from './fix/AndersenForce.js';
-export { NoseHooverForce }   from './fix/NoseHooverForce.js';
-export { RepulsionForce }     from './pair/RepulsionForce.js';
-export { MouseForce }         from './fix/MouseForce.js';
-export { MouseLJForce }       from './fix/MouseLJForce.js';
-export { GravityForce }       from './fix/GravityForce.js';
+export { SimulationClock }    from './core/SimulationClock.js';
+
+// input
+export { createSystem }       from './input/createSystem.js';
+export { registerPairStyle, registerFixStyle } from './input/registry.js';
+
+// pair
 export { LJForce }            from './pair/LJForce.js';
-export { ScreenedCoulomb2DForce } from './pair/ScreenedCoulomb2DForce.js';
+export { MorseForce }         from './pair/MorseForce.js';
+export { CoulombPairForce }   from './pair/CoulombPairForce.js';
 export { DSFKernel }          from './pair/DSFKernel.js';
 export { EwaldKernel }        from './pair/EwaldKernel.js';
+export { PackedPairForce }    from './pair/PackedPairForce.js';
+export { ScreenedCoulomb2DForce } from './pair/ScreenedCoulomb2DForce.js';
+
+// kspace
 export { EwaldForce }         from './kspace/EwaldForce.js';
 export { PPPMForce }          from './kspace/PPPMForce.js';
-export { CoulombPairForce }   from './pair/CoulombPairForce.js';
-export { FiniteFieldForce }   from './fix/FiniteFieldForce.js';
-export { PackedPairForce }    from './pair/PackedPairForce.js';
+
+// fix
+export { ThermalForce }       from './fix/ThermalForce.js';
+export { BerendsenForce }     from './fix/BerendsenForce.js';
+export { AndersenForce }      from './fix/AndersenForce.js';
+export { NoseHooverForce }    from './fix/NoseHooverForce.js';
 export { ConstantPotential }  from './fix/ConstantPotential.js';
-export { GroupRecenter }     from './fix/GroupRecenter.js';
-export { MorseForce }         from './pair/MorseForce.js';
-export { SpringForce }        from './bond/SpringForce.js';
-export { AttractorForce }     from './fix/AttractorForce.js';
-export { VortexForce }        from './fix/VortexForce.js';
-export { BoundaryForce }      from './fix/BoundaryForce.js';
-export { FlockForce }         from './fix/FlockForce.js';
-export { CanvasRenderer }     from './renderers/CanvasRenderer.js';
-export { createWaterSlabRenderer, WATER_SLAB_THEME, WATER_SLAB_SIZES } from './renderers/WaterSlabRenderer.js';
+export { FiniteFieldForce }   from './fix/FiniteFieldForce.js';
+export { GroupRecenter }      from './fix/GroupRecenter.js';
+export { GravityForce }       from './fix/GravityForce.js';
+export { MouseForce }         from './fix/MouseForce.js';
+export { MouseLJForce }       from './fix/MouseLJForce.js';
+
+// compute
+export { RollingProfile }     from './compute/RollingProfile.js';
+export { RadialDistribution } from './compute/RadialDistribution.js';
+export { MeanSquaredDisplacement } from './compute/MeanSquaredDisplacement.js';
+export { yAveragedKernel, potentialProfile } from './compute/potential.js';
+export { wham, harmonicRestraint } from './compute/wham.js';
+
+// boundary
 export { PeriodicBoundary }   from './boundary/PeriodicBoundary.js';
 export { SlabBoundary }       from './boundary/SlabBoundary.js';
 export { ReflectiveBoundary } from './boundary/ReflectiveBoundary.js';
 export { AbsorbingBoundary }  from './boundary/AbsorbingBoundary.js';
-export { CellGrid }           from './utils/CellGrid.js';
-export { RollingProfile }     from './compute/RollingProfile.js';
-export { createRng }          from './utils/random.js';
-export { yAveragedKernel, potentialProfile } from './compute/potential.js';
-export { RadialDistribution } from './compute/rdf.js';
-export { MeanSquaredDisplacement } from './compute/msd.js';
-export { wham, harmonicRestraint } from './compute/wham.js';
-export { createElectrodeSlab } from './scenes/electrodeSlab.js';
+
+// scenes
 export { createWaterSlab }    from './scenes/waterSlab.js';
+export { createElectrodeSlab } from './scenes/electrodeSlab.js';
 export { relaxGoldSlab }      from './scenes/gold.js';
-export { createSystem } from './scenes/system.js';
-export { registerPairStyle, registerFixStyle } from './scenes/styles.js';
-export { ELECTRODE_FF, TIP3P, AU_ION_2D, AU_ION_3D, WATER_SLAB_FF } from './forcefields.js';
-export { KB, FORCE_CONV, KCAL_PER_VOLT, COULOMB_K, UNIT_STYLES, createUnits } from './utils/units.js';
+export { ELECTRODE_FF, TIP3P, AU_ION_2D, AU_ION_3D, WATER_SLAB_FF } from './scenes/forcefields.js';
+
+// effects
+export { RepulsionForce }     from './effects/RepulsionForce.js';
+export { SpringForce }        from './effects/SpringForce.js';
+export { AttractorForce }     from './effects/AttractorForce.js';
+export { VortexForce }        from './effects/VortexForce.js';
+export { BoundaryForce }      from './effects/BoundaryForce.js';
+export { FlockForce }         from './effects/FlockForce.js';
+
+// renderers
+export { CanvasRenderer }     from './renderers/CanvasRenderer.js';
+export { createWaterSlabRenderer, WATER_SLAB_THEME, WATER_SLAB_SIZES } from './renderers/WaterSlabRenderer.js';
+
+// mount
 export { mount }              from './mount/mount.js';
 export { layout as waterSlabLayout } from './mount/scenes/waterSlab.js';
 import './mount/host.js';
+
+// utils
+export { CellGrid }           from './utils/CellGrid.js';
+export { createRng }          from './utils/random.js';
+export { KB, FORCE_CONV, KCAL_PER_VOLT, COULOMB_K, UNIT_STYLES, createUnits } from './utils/units.js';

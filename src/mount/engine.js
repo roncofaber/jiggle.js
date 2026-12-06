@@ -1,4 +1,4 @@
-import { SimulationClock } from '../core/Clock.js';
+import { SimulationClock } from '../core/SimulationClock.js';
 
 const STALL_S = 0.25; // a frame after a longer gap runs at most this much real time of steps
 const STATS_MS = 250;

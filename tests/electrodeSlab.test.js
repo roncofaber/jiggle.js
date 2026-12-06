@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createElectrodeSlab, KB, FORCE_CONV, KCAL_PER_VOLT } from '../src/index.js';
-import { ELECTRODE_FF } from '../src/forcefields.js';
+import { ELECTRODE_FF } from '../src/scenes/forcefields.js';
 
 const BOX = { width: 90, height: 36 };
 const stepsFor = ps => Math.round(ps * 1000 / 0.75);

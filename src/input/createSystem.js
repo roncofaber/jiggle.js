@@ -7,7 +7,8 @@ import { resolvePairs }        from '../utils/mixingRules.js';
 import { createRng }           from '../utils/random.js';
 import { rejectUnknown }       from '../utils/validate.js';
 import { createUnits }         from '../utils/units.js';
-import { pairStyle, fixStyle, pairStyleNames, fixStyleNames, positive } from './styles.js';
+import { pairStyle, fixStyle, pairStyleNames, fixStyleNames, positive } from './registry.js';
+import './builtinStyles.js';
 
 const TOP = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'neighbor', 'velocity', 'fixes', 'seed'];
 const BASE_SPECIES = { mass: 'mass', q: 'charge' };

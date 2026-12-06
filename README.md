@@ -434,7 +434,7 @@ function loop(now) {
 
 ### Forces by LAMMPS category
 
-The sources follow LAMMPS's categories: `src/pair`, `src/bond`, `src/kspace`, `src/fix`, `src/compute` and `src/boundary`. Everything is exported from the package root; the folders matter only for deep imports.
+The sources follow LAMMPS's categories: `src/pair`, `src/bond`, `src/kspace`, `src/fix`, `src/compute` and `src/boundary`, with the non-physical demo forces in `src/effects`. Everything is exported from the package root; the folders matter only for deep imports (see [Source layout](#source-layout)).
 
 #### pair (`src/pair`)
 
@@ -489,11 +489,7 @@ Morse pair potential, same species/mixing API: `{ De, re, a }` per species, `ove
 
 ##### Others
 
-`CoulombPairForce({ kernel })` (real-space Coulomb pairs for any `Simulation`, with a `DSFKernel` or `EwaldKernel`), `PackedPairForce` (the water slab's cell-sorted Verlet-list Coulomb and Lennard-Jones evaluation) and `RepulsionForce({ dist, strength, minDistFrac })`.
-
-#### bond (`src/bond`)
-
-`SpringForce({ bonds: [[i, j, restLength?]], stiffness, damping })`: harmonic bonds; a missing rest length is taken from the current positions by `calibrate(store)`.
+`CoulombPairForce({ kernel })` (real-space Coulomb pairs for any `Simulation`, with a `DSFKernel` or `EwaldKernel`), `PackedPairForce` (the water slab's cell-sorted Verlet-list Coulomb and Lennard-Jones evaluation).
 
 #### kspace (`src/kspace`)
 
@@ -549,7 +545,7 @@ canvas.addEventListener('mousemove', e => mouse.setPosition(px, py));   // sim u
 
 ##### Others
 
-`GravityForce({ gx, gy })`, `AttractorForce`, `VortexForce`, `BoundaryForce` and `FlockForce` (simple demo forces), `FiniteFieldForce` (a uniform field along x, as LAMMPS `fix efield`, which the long-range water slab uses for the potential difference), and `ConstantPotential` and `GroupRecenter`, described below.
+`GravityForce({ gx, gy })`, `FiniteFieldForce` (a uniform field along x, as LAMMPS `fix efield`, which the long-range water slab uses for the potential difference), and `ConstantPotential` and `GroupRecenter`, described below.
 
 ##### ConstantPotential
 
@@ -571,6 +567,10 @@ sim.addConstraint(recenter);
 #### compute (`src/compute`)
 
 Measurements: `RollingProfile`, `RadialDistribution`, `MeanSquaredDisplacement`, `wham`, `harmonicRestraint` and the potential helpers `yAveragedKernel` and `potentialProfile`; see [Analysis](#analysis).
+
+#### effects (`src/effects`)
+
+Demo forces with no physical model behind them, for playful scenes: `RepulsionForce({ dist, strength, minDistFrac })`, `SpringForce({ bonds: [[i, j, restLength?]], stiffness, damping })` (damped springs; a missing rest length is taken from the current positions by `calibrate(store)`), `AttractorForce`, `VortexForce`, `BoundaryForce` and `FlockForce`.
 
 #### boundary (`src/boundary`)
 
@@ -686,6 +686,20 @@ npm run build     # rollup -> dist/
 npm run dev       # watch mode
 npm run demo      # serve the demos on :3000
 ```
+
+### Source layout
+
+| Folder | Holds |
+|--------|-------|
+| `src/core` | `Simulation`, `ParticleStore`, `SimulationClock` |
+| `src/input` | `createSystem`, the style registries and the built-in styles |
+| `src/pair`, `src/kspace`, `src/bond`, `src/fix`, `src/compute`, `src/boundary` | The building blocks, by LAMMPS category |
+| `src/scenes` | Ready-made scenes (water slab, electrode slab) and their force fields |
+| `src/effects` | Non-physical demo forces |
+| `src/renderers`, `src/mount` | Drawing, and running a scene on a canvas with its worker |
+| `src/utils` | Units, random numbers, cell list, mixing rules, FFT and other helpers |
+
+A file holding a class is named after it in PascalCase (`LJForce.js`); a module of functions is named in camelCase after its main function or topic (`createSystem.js`, `wham.js`, `units.js`).
 
 The build writes three files to `dist/`: `jiggle.esm.js` (the whole library; also starts its own worker), `jiggle.umd.js` (script tag, main thread only) and `jiggle.worker.js` (the `jiggle.js/worker` entry for bundlers). `dist/jiggle.d.ts` is written by hand. CI (GitHub Actions) runs the test suite and the build on every push and PR and fails if `dist/` is not the fresh build, so run `npm run build` and commit `dist/` with any source change.
 

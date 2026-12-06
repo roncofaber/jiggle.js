@@ -5,36 +5,7 @@ import { ThermalForce }     from '../fix/ThermalForce.js';
 import { NoseHooverForce }  from '../fix/NoseHooverForce.js';
 import { BerendsenForce }   from '../fix/BerendsenForce.js';
 import { AndersenForce }    from '../fix/AndersenForce.js';
-import { rejectUnknown }    from '../utils/validate.js';
-
-const pairStyles = new Map();
-const fixStyles = new Map();
-
-function register(map, fn, name, spec, { replace = false } = {}) {
-    if (typeof name !== 'string' || !name) throw new RangeError(`${fn}: the name must be a non-empty string`);
-    if (typeof spec?.make !== 'function') throw new RangeError(`${fn} '${name}': make must be a function`);
-    if (map.has(name) && !replace) throw new RangeError(`${fn}: '${name}' is already registered; pass { replace: true } to replace it`);
-    map.set(name, spec);
-}
-
-export function registerPairStyle(name, spec, options) {
-    rejectUnknown(`registerPairStyle '${name}'`, spec ?? {}, ['keys', 'species', 'coulomb', 'make']);
-    register(pairStyles, 'registerPairStyle', name, spec && { keys: spec.keys ?? {}, species: spec.species ?? {}, coulomb: !!spec.coulomb, make: spec.make }, options);
-}
-
-export function registerFixStyle(name, spec, options) {
-    rejectUnknown(`registerFixStyle '${name}'`, spec ?? {}, ['keys', 'make']);
-    register(fixStyles, 'registerFixStyle', name, spec && { keys: spec.keys ?? {}, make: spec.make }, options);
-}
-
-export const pairStyle = name => pairStyles.get(name);
-export const fixStyle = name => fixStyles.get(name);
-export const pairStyleNames = (filter = () => true) => [...pairStyles].filter(([, s]) => filter(s)).map(([n]) => n);
-export const fixStyleNames = () => [...fixStyles.keys()];
-
-export const positive = (where, v) => {
-    if (!Number.isFinite(v) || v <= 0) throw new RangeError(`createSystem: ${where} must be finite and positive`);
-};
+import { registerPairStyle, registerFixStyle, positive } from './registry.js';
 
 function checkLJ(species, pairs) {
     for (const [name, sp] of Object.entries(species)) {

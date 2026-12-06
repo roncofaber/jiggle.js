@@ -1,4 +1,4 @@
-import { WATER_SLAB_FF } from '../forcefields.js';
+import { WATER_SLAB_FF } from './forcefields.js';
 import { positive, nonNegative, positiveInt } from '../utils/validate.js';
 
 const goldCache = new Map();
