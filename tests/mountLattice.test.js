@@ -22,3 +22,19 @@ test('the lattice scene runs one sweep per step, fills the canvas width, and its
     assert.ok(Math.abs(mean(false)) < 0.2, `elsewhere ${mean(false)}`);
     scene.renderer(fakeCtx(), {}, {}).draw({ elapsedMs: 0 });
 });
+
+test('stepsPerSweep splits a single-site sweep over steps, and cluster sweeps refuse it', async () => {
+    const view = { cssWidth: 100, cssHeight: 0, dpr: 1 };
+    const base = { units: 'lj', lattice: { style: 'sq', nx: 10, ny: 10 }, model: { style: 'ising', J: 1 }, temperature: 50, seed: 2 };
+    const scene = await createScene({ ...base, stepsPerSweep: 4 }, view);
+    const flips = [];
+    for (let k = 0; k < 6; k++) {
+        const before = scene.mc.state.slice();
+        scene.step();
+        flips.push(before.reduce((m, v, i) => m + (v !== scene.mc.state[i]), 0));
+    }
+    assert.deepEqual([scene.dt, scene.timeFs, scene.mc.sweeps], [0.25, 1.5, 1]);
+    assert.ok(flips.every(f => f > 0 && f <= 25), `flips per step ${flips}`);
+    await assert.rejects(createScene({ ...base, sweep: { style: 'wolff' }, stepsPerSweep: 4 }, view), /cannot be split/);
+});
+

@@ -644,8 +644,8 @@ export class LatticeGasModel extends LatticeModel {
     site(i: number, v: number, bias: Float64Array): number;
     order(state: Int8Array): number;
 }
-/** One sweep: moves on sim.state that add their energy change to sim.rawEnergy. */
-export type LatticeSweep = (sim: LatticeSimulation) => void;
+/** One sweep: moves on sim.state that add their energy change to sim.rawEnergy. Single-site sweeps (partial) take a move count, default one per site. */
+export type LatticeSweep = ((sim: LatticeSimulation, moves?: number) => void) & { partial?: boolean };
 export function metropolis(params?: object, context?: { model: LatticeModel }): LatticeSweep;
 export function glauber(params?: object, context?: { model: LatticeModel }): LatticeSweep;
 /** clusters: cluster flips per sweep, default 1. Needs a Potts-like pair (depending only on whether the states match, as ising and potts) with J >= 0. */
@@ -684,6 +684,8 @@ export class LatticeSimulation {
     readonly kT: number;
     random: () => number;
     run(sweeps?: number): this;
+    /** That many single-site moves, part of a sweep (metropolis, glauber, kawasaki only); sweeps counts whole sweeps. */
+    runMoves(moves: number): this;
     /** In the units style. */
     energy(): number;
     order(): number;

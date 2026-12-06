@@ -1,6 +1,6 @@
 import { KB, createUnits } from '../utils/units.js';
 import { createRng } from '../utils/random.js';
-import { positive } from '../utils/validate.js';
+import { positive, positiveInt0 } from '../utils/validate.js';
 
 // A lattice model at a temperature, advanced in sweeps. Internally real units like Simulation: rawEnergy and the
 // bias are in kcal/mol; energy(), temperature, setBias and averages() speak the units style.
@@ -23,6 +23,7 @@ export class LatticeSimulation {
         } else this.state.fill(model.values[0]);
         this.bias   = new Float64Array(n);
         this.sweeps = 0;
+        this._moves = 0;
         this.temperature = temperature;
         this.rawEnergy = model.energy(this.state, this.bias);
         this.resetAverages();
@@ -38,6 +39,19 @@ export class LatticeSimulation {
 
     run(sweeps = 1) {
         for (let k = 0; k < sweeps; k++) { this._sweep(this); this.sweeps++; }
+        return this;
+    }
+
+    // Part of a sweep: that many single-site moves, for the sweeps made of them (metropolis, glauber, kawasaki).
+    // sweeps counts the whole sweeps the moves add up to.
+    runMoves(moves) {
+        if (!this._sweep.partial) throw new RangeError('LatticeSimulation.runMoves: this sweep moves clusters, not single sites, so it cannot be split; use run');
+        positiveInt0('LatticeSimulation.runMoves moves', moves);
+        this._sweep(this, moves);
+        this._moves += moves;
+        const n = this.lattice.count;
+        this.sweeps += Math.floor(this._moves / n);
+        this._moves %= n;
         return this;
     }
 

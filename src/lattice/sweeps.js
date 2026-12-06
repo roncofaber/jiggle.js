@@ -1,21 +1,22 @@
 import { positiveInt } from '../utils/validate.js';
 
 // Sweep styles: make(params, { model }) returns sweep(sim), which attempts as many moves as there are sites and
-// adds the energy change of every accepted move to sim.rawEnergy.
+// adds the energy change of every accepted move to sim.rawEnergy. Single-site sweeps are marked partial and take a
+// move count, so a sweep can be split into parts.
 
 // One sweep of single-site moves accepted with accept(dE/kT, random).
-const singleSite = accept => () => sim => {
+const singleSite = accept => () => Object.assign((sim, moves = sim.state.length) => {
     const { state, bias, model, random } = sim;
     const n = state.length, beta = 1 / sim.kT;
     let e = 0;
-    for (let k = 0; k < n; k++) {
+    for (let k = 0; k < moves; k++) {
         const i = Math.floor(random() * n);
         const v = model.propose(state, i, random);
         const d = model.delta(state, i, v, bias);
         if (accept(beta * d, random)) { state[i] = v; e += d; }
     }
     sim.rawEnergy += e;
-};
+}, { partial: true });
 
 export const metropolis = singleSite((x, random) => x <= 0 || random() < Math.exp(-x));
 export const glauber = singleSite((x, random) => random() < 1 / (1 + Math.exp(x)));
@@ -23,12 +24,12 @@ export const glauber = singleSite((x, random) => random() < 1 / (1 + Math.exp(x)
 // Kawasaki exchange: a random site swaps its value with a random neighbour, with Metropolis acceptance, so the
 // number of sites in each state stays fixed.
 export function kawasaki() {
-    return sim => {
+    return Object.assign((sim, moves = sim.state.length) => {
         const { state, bias, model, random } = sim;
         const { offsets, neighbors } = model.lattice;
         const n = state.length, beta = 1 / sim.kT;
         let e = 0;
-        for (let k = 0; k < n; k++) {
+        for (let k = 0; k < moves; k++) {
             const i = Math.floor(random() * n);
             const j = neighbors[offsets[i] + Math.floor(random() * (offsets[i + 1] - offsets[i]))];
             const si = state[i], sj = state[j];
@@ -40,7 +41,7 @@ export function kawasaki() {
             else state[i] = si;
         }
         sim.rawEnergy += e;
-    };
+    }, { partial: true });
 }
 
 // Cluster moves need a bond energy that depends only on whether the two states match; returns the energy cost of
