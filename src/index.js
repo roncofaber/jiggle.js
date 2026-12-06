@@ -62,7 +62,7 @@ export { IsingModel }         from './lattice/IsingModel.js';
 export { PottsModel }         from './lattice/PottsModel.js';
 export { LatticeGasModel }    from './lattice/LatticeGasModel.js';
 export { LatticeSimulation }  from './lattice/LatticeSimulation.js';
-export { metropolis, glauber, wolff, kawasaki } from './lattice/sweeps.js';
+export { metropolis, glauber, wolff, swendsenWang, kawasaki } from './lattice/sweeps.js';
 
 // boundary
 export { PeriodicBoundary }   from './boundary/PeriodicBoundary.js';

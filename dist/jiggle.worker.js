@@ -40,7 +40,7 @@ class SimulationClock {
 const STALL_S = 0.25; // a frame after a longer gap runs at most this much real time of steps
 const STATS_MS = 250;
 const PROFILES_MS = 100; // extra canvases (profile strips) are redrawn at most this often
-const STATIC_FS = 8000; // reduced motion: simulated time run before the single frame
+const STATIC_FS = 8000; // reduced motion: simulated time run before the single frame, unless the scene sets staticFs
 const STATIC_SLICE_MS = 12;
 const STATIC_STEPS = 12; // steps between budget checks in a static slice
 const RELAX_SLICE = 10;
@@ -168,7 +168,7 @@ function createEngine({
         profilesReady = false;
         renderer.drawProfiles?.({ ready: false });
         renderer.draw({ elapsedMs: 0 });
-        let left = Math.round(STATIC_FS / scene.dt);
+        let left = Math.round((scene.staticFs ?? STATIC_FS) / scene.dt);
         const samples = [];
         const ok = await slices(() => bid === buildId && sid === staticId, () => {
             for (let k = 0; k < STATIC_STEPS && left > 0; k++, left--) stepOnce(samples);
@@ -4646,16 +4646,23 @@ function kawasaki() {
     };
 }
 
+// Cluster moves need a bond energy that depends only on whether the two states match; returns the energy cost of
+// breaking a matched bond, pair(a, b) - pair(a, a), which must be >= 0.
+function bondGap(style, model) {
+    const { values } = model, same = model.pair(values[0], values[0]), other = model.pair(values[0], values[1]);
+    for (const a of values) for (const b of values) {
+        if (model.pair(a, b) !== (a === b ? same : other)) throw new RangeError(`sweep '${style}' needs a bond energy that depends only on whether the two states match (ising, potts); ${model.constructor.name} has pair(${a}, ${b}) = ${model.pair(a, b)}`);
+    }
+    if (other < same) throw new RangeError(`sweep '${style}' needs a ferromagnetic coupling (J >= 0)`);
+    return other - same;
+}
+
 // Wolff clusters grow over bonds alone (the model's pair must be Potts-like and its propose symmetric), with p = 1 - exp(-(pair(a, b) - pair(a, a))/kT); the flip is then accepted
 // with the Metropolis probability of the site energies, which keeps fields and the bias exact. One sweep is a fixed
 // number of clusters: stopping once the flipped sites reach N would sample size-biased states.
 function wolff({ clusters = 1 }, { model }) {
     positiveInt("sweep 'wolff' clusters", clusters);
-    const { values } = model, same = model.pair(values[0], values[0]), other = model.pair(values[0], values[1]);
-    for (const a of values) for (const b of values) {
-        if (model.pair(a, b) !== (a === b ? same : other)) throw new RangeError(`sweep 'wolff' needs a bond energy that depends only on whether the two states match (ising, potts); ${model.constructor.name} has pair(${a}, ${b}) = ${model.pair(a, b)}`);
-    }
-    if (other < same) throw new RangeError("sweep 'wolff' needs a ferromagnetic coupling (J >= 0)");
+    bondGap('wolff', model);
     const n = model.lattice.count;
     const mark = new Int32Array(n), members = new Int32Array(n);
     let stamp = 0;
@@ -4690,6 +4697,56 @@ function wolff({ clusters = 1 }, { model }) {
     };
 }
 
+// Swendsen-Wang: bonds between matching neighbours are kept with p = 1 - exp(-gap/kT), and every cluster they join
+// takes a new value drawn with weights exp(-(sum of its site energies)/kT), so fields and the bias are exact and one
+// sweep resamples all N sites at any temperature.
+function swendsenWang(params, { model }) {
+    const gap = bondGap('swendsen-wang', model);
+    const n = model.lattice.count, q = model.values.length;
+    const parent = new Int32Array(n), weight = new Float64Array(n * q), choice = new Int32Array(n);
+    const find = i => {
+        while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; }
+        return i;
+    };
+    return sim => {
+        const { state, bias, random } = sim;
+        const { offsets, neighbors } = model.lattice;
+        const { values } = model;
+        const kT = sim.kT, p = 1 - Math.exp(-gap / kT);
+        for (let i = 0; i < n; i++) parent[i] = i;
+        for (let i = 0; i < n; i++) {
+            for (let k = offsets[i], end = offsets[i + 1]; k < end; k++) {
+                const j = neighbors[k];
+                if (j > i && state[j] === state[i] && random() < p) {
+                    const a = find(i), b = find(j);
+                    if (a !== b) parent[a] = b;
+                }
+            }
+        }
+        weight.fill(0);
+        for (let i = 0; i < n; i++) {
+            const r = find(i) * q;
+            for (let v = 0; v < q; v++) weight[r + v] += model.site(i, values[v], bias);
+        }
+        for (let i = 0; i < n; i++) {
+            if (parent[i] !== i) continue;
+            const r = i * q;
+            let min = Infinity, total = 0;
+            for (let v = 0; v < q; v++) min = Math.min(min, weight[r + v]);
+            for (let v = 0; v < q; v++) total += (weight[r + v] = Math.exp(-(weight[r + v] - min) / kT));
+            let u = random() * total, v = 0;
+            while (v < q - 1 && (u -= weight[r + v]) >= 0) v++;
+            choice[i] = values[v];
+        }
+        let e = 0;
+        for (let i = 0; i < n; i++) {
+            const v = choice[find(i)];
+            if (v !== state[i]) { e += model.delta(state, i, v, bias); state[i] = v; }
+        }
+        sim.rawEnergy += e;
+    };
+}
+
 const SIZE = { nx: null, ny: null, spacing: 'length' };
 registerLatticeStyle('sq', { keys: SIZE, make: squareLattice });
 registerLatticeStyle('tri', { keys: SIZE, make: triangularLattice });
@@ -4703,6 +4760,7 @@ registerModelStyle('latticegas', { keys: { epsilon: 'energy', mu: 'energy' }, ma
 registerSweepStyle('metropolis', { make: metropolis });
 registerSweepStyle('glauber', { make: glauber });
 registerSweepStyle('wolff', { keys: { clusters: null }, make: wolff });
+registerSweepStyle('swendsen-wang', { make: swendsenWang });
 registerSweepStyle('kawasaki', { make: kawasaki });
 
 const TOP = ['units', 'lattice', 'model', 'sweep', 'temperature', 'init', 'seed'];
@@ -4817,11 +4875,12 @@ function createLatticeRenderer(ctx, mc, { theme = {}, dpr = 1, scale } = {}) {
 }
 
 // A lattice Monte Carlo scene for mount. Options are createLattice's (sweep defaults to metropolis) plus
-// cursor: { field, radius } in the units style; the lattice fills the canvas width. One step is one sweep and dt is
-// 1, so the engine's clock and speed count sweeps. The cursor adds a Gaussian local field of that height and width
+// cursor: { field, radius } in the units style and staticSweeps (run before the single frame under reduced motion,
+// default 100); the lattice fills the canvas width. One step is one sweep and dt is 1, so the engine's clock and speed
+// count sweeps. The cursor adds a Gaussian local field of that height and width
 // to the Hamiltonian, so it acts through the model.
 async function createScene(options = {}, view) {
-    const { cursor = {}, sweep = { style: 'metropolis' }, ...input } = options;
+    const { cursor = {}, sweep = { style: 'metropolis' }, staticSweeps = 100, ...input } = options;
     rejectUnknown('lattice scene cursor', cursor, ['field', 'radius']);
     const mc = createLattice({ ...input, sweep });
     const { lattice, units } = mc;
@@ -4843,7 +4902,7 @@ async function createScene(options = {}, view) {
     };
 
     return {
-        mc, dt: 1, layout: box, fresh: false, warning: null,
+        mc, dt: 1, staticFs: staticSweeps, layout: box, fresh: false, warning: null,
         get timeFs() { return mc.sweeps; },
         step() { mc.run(1); },
         afterStep() {},

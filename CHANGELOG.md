@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.18.0]
+
+### Added
+- The `swendsen-wang` sweep (`swendsenWang`), which resamples every cluster each sweep and so keeps changing the lattice above the critical temperature, where a Wolff sweep of one cluster changes almost nothing.
+- `staticFs` on a mount scene sets the simulated time run before the single reduced-motion frame; the `lattice` scene uses its `staticSweeps` option (default 100) instead of 8000 sweeps.
+
 ## [0.17.0]
 
 ### Added

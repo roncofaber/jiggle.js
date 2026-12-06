@@ -650,6 +650,8 @@ export function metropolis(params?: object, context?: { model: LatticeModel }): 
 export function glauber(params?: object, context?: { model: LatticeModel }): LatticeSweep;
 /** clusters: cluster flips per sweep, default 1. Needs a Potts-like pair (depending only on whether the states match, as ising and potts) with J >= 0. */
 export function wolff(params: { clusters?: number }, context: { model: LatticeModel }): LatticeSweep;
+/** Swendsen-Wang: all clusters of the bond configuration resampled each sweep; same models as wolff. */
+export function swendsenWang(params: object, context: { model: LatticeModel }): LatticeSweep;
 export function kawasaki(params?: object, context?: { model: LatticeModel }): LatticeSweep;
 
 export interface LatticeAverages {
@@ -698,7 +700,7 @@ export interface LatticeInput {
     lattice: { style: string; nx?: number; ny?: number; spacing?: number; [key: string]: unknown };
     /** 'ising' (J, h), 'potts' (q, J, h), 'latticegas' (epsilon, mu) or a registered style; energies in the style's units. */
     model: { style: string; [key: string]: unknown };
-    /** 'metropolis', 'glauber', 'wolff' (clusters), 'kawasaki' or a registered style. */
+    /** 'metropolis', 'glauber', 'wolff' (clusters), 'swendsen-wang', 'kawasaki' or a registered style. */
     sweep: { style: string; [key: string]: unknown };
     temperature: number;
     /** Default random with every value equally likely; fraction (two-state models only) is the share of the second value (spin up, occupied). */
@@ -1391,6 +1393,8 @@ export interface MountView { cssWidth: number; cssHeight: number; dpr: number; e
 /** What a scene module's `createScene` returns; the engine drives it one fixed step at a time. */
 export interface MountScene {
     dt: number;
+    /** Simulated time run before the single frame under reduced motion; default 8000. */
+    staticFs?: number;
     readonly timeFs: number;
     layout: { width: number; height: number; scale: number; heightPx: number };
     fresh: boolean;
@@ -1417,7 +1421,7 @@ export interface MountScene {
 export interface MountOptions {
     /** 'waterSlab', 'lattice', or the URL of a module exporting createScene(options, view). */
     scene: string;
-    /** Structured-cloneable options for the scene; for the water slab, createWaterSlab options plus start (URL or exported state), layout, sampleEveryFs, profileWindowFs, rampKPerPs; for 'lattice', createLattice input (sweep defaults to metropolis) plus cursor { field, radius }, one step per sweep. */
+    /** Structured-cloneable options for the scene; for the water slab, createWaterSlab options plus start (URL or exported state), layout, sampleEveryFs, profileWindowFs, rampKPerPs; for 'lattice', createLattice input (sweep defaults to metropolis) plus cursor { field, radius } and staticSweeps, one step per sweep. */
     options?: object;
     /** Structured-cloneable renderer data, for the water slab { theme, sizes }, for 'lattice' { theme }. */
     renderer?: object;
