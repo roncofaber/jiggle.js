@@ -3,7 +3,7 @@ import { relaxGoldSlab }   from '../../scenes/gold.js';
 import { WATER_SLAB_FF } from '../../scenes/forcefields.js';
 import { createWaterSlabRenderer } from '../../renderers/WaterSlabRenderer.js';
 
-export const LAYOUT = { boxWidth: 205, boxHeight: 74, minScale: 4, minHeightPx: 440, maxHeightPx: 640 };
+export const LAYOUT = { boxWidth: 205, boxHeight: 74, minScale: 4, maxScale: Infinity, minHeightPx: 440, maxHeightPx: 640 };
 const RELAX_STEPS = 500;
 
 const rowCache = new Map();
@@ -15,15 +15,17 @@ function goldRow(auLayers, ljCutoff, gold) {
 
 // The box is at most boxWidth wide and drawn at no less than minScale px/Å; its height is a whole number of relaxed
 // gold rows, so the gold starts unstrained. Width and height are computed in Å directly: cssWidth / (cssWidth / boxWidth)
-// can round to just above boxWidth, larger than a stored start.
+// can round to just above boxWidth, larger than a stored start. Past maxScale the box stops growing and sits in the
+// middle of the canvas, offsetPx in from each side; the renderer fills those bands with more gold, drawn but not simulated.
 export function layout({ cssWidth }, limits = {}, { auLayers = 3, ljCutoff = 6, latticeA = null, forceField = {} } = {}) {
-    const { boxWidth, boxHeight, minScale, minHeightPx, maxHeightPx } = { ...LAYOUT, ...limits };
-    const scale = Math.max(minScale, cssWidth / boxWidth);
+    const { boxWidth, boxHeight, minScale, maxScale, minHeightPx, maxHeightPx } = { ...LAYOUT, ...limits };
+    const scale = Math.max(minScale, Math.min(maxScale, cssWidth / boxWidth));
     const width = cssWidth >= boxWidth * minScale ? boxWidth : cssWidth / minScale;
     const target = Math.min(maxHeightPx, Math.max(minHeightPx, boxHeight * scale));
     const row = latticeA ?? goldRow(auLayers, ljCutoff, forceField.Au ?? WATER_SLAB_FF.Au);
     const height = Math.round(target / scale / row) * row;
-    return { width, height, scale, heightPx: height * scale };
+    const offsetPx = Math.max(0, (cssWidth - width * scale) / 2);
+    return { width, height, scale, heightPx: height * scale, offsetPx };
 }
 
 async function loadStart(start) {
@@ -90,6 +92,6 @@ export async function createScene(options = {}, view) {
             setTemperature: T => { goal = T; },
             setCursorCharge: q => slab.setCursorCharge(q),
         },
-        renderer: (ctx, extras = {}, data = {}) => createWaterSlabRenderer(ctx, slab, { ...data, dpr: view.dpr, scale: box.scale, profiles: extras.profiles ?? null }),
+        renderer: (ctx, extras = {}, data = {}) => createWaterSlabRenderer(ctx, slab, { ...data, dpr: view.dpr, scale: box.scale, offsetPx: box.offsetPx, profiles: extras.profiles ?? null }),
     };
 }

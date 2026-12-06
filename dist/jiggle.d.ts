@@ -1354,6 +1354,8 @@ export interface WaterSlabRendererOptions {
     dpr?: number;
     /** Pixels per Å. */
     scale: number;
+    /** CSS px from the left of the canvas to the box; the bands beside the box get more gold, drawn but not simulated. Default 0. */
+    offsetPx?: number;
     /** A second context for the concentration profiles. */
     profiles?: Context2D | null;
     makeCanvas?: (size: number) => HTMLCanvasElement | OffscreenCanvas;
@@ -1381,12 +1383,13 @@ export interface LatticeRenderer {
 export function createLatticeRenderer(ctx: Context2D, mc: LatticeSimulation, options: { theme?: Partial<LatticeTheme>; dpr?: number; scale: number }): LatticeRenderer;
 
 export interface WaterSlabLayoutLimits {
-    boxWidth?: number; boxHeight?: number; minScale?: number; minHeightPx?: number; maxHeightPx?: number;
+    boxWidth?: number; boxHeight?: number; minScale?: number; maxScale?: number; minHeightPx?: number; maxHeightPx?: number;
 }
 
-/** Box size in Å and scale in px/Å for a canvas width: at most boxWidth wide, at least minScale px/Å, height in whole gold rows. */
+/** Box size in Å and scale in px/Å for a canvas width: at most boxWidth wide, between minScale and maxScale px/Å, height in
+ *  whole gold rows; offsetPx is the band on each side when the box at maxScale is narrower than the canvas. */
 export function waterSlabLayout(view: { cssWidth: number }, limits?: WaterSlabLayoutLimits, slab?: { auLayers?: number; ljCutoff?: number; latticeA?: number | null; forceField?: Partial<WaterSlabForceField> }):
-    { width: number; height: number; scale: number; heightPx: number };
+    { width: number; height: number; scale: number; heightPx: number; offsetPx: number };
 
 export interface MountView { cssWidth: number; cssHeight: number; dpr: number; extras: Record<string, { cssWidth: number; cssHeight: number }> }
 

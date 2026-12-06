@@ -65,7 +65,9 @@ export function createEngine({
             const owed = clock.tick(t);
             const t0 = now(), samples = [];
             const { scale } = scene.layout;
-            if (probePx) scene.setProbe({ x: probePx.x / scale, y: probePx.y / scale }, Math.max(1, owed)); else scene.setProbe(null);
+            // Over the bands beside a box narrower than the canvas the cursor is over drawn gold, not the simulation
+            const x = probePx && (probePx.x - (scene.layout.offsetPx ?? 0)) / scale;
+            if (probePx && x >= 0 && x <= scene.layout.width) scene.setProbe({ x, y: probePx.y / scale }, Math.max(1, owed)); else scene.setProbe(null);
             let ran = 0;
             for (; ran < owed; ran++) {
                 if (ran > 0) { const used = now() - t0; if (used + used / ran > budgetMs) break; }

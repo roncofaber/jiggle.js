@@ -26,6 +26,12 @@ test('layout follows the hero rule: whole gold rows, at least 4 px per Å, heigh
     }
 });
 
+test('past maxScale the box keeps its zoom and width and sits in the middle, with the rest as side bands', () => {
+    const got = layout({ cssWidth: 2560 }, { maxScale: 7 });
+    assert.deepEqual([got.scale, got.width, got.offsetPx], [7, 205, (2560 - 205 * 7) / 2]);
+    assert.equal(layout({ cssWidth: 1440 }).offsetPx, 0);
+});
+
 test('layout stacks whole rows of the gold the scene will use', () => {
     const whole = (h, row) => Math.abs(h / row - Math.round(h / row)) < 1e-9;
     const gold = { ...WATER_SLAB_FF.Au, sigma: 2.8 };

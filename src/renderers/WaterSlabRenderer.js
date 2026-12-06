@@ -39,7 +39,7 @@ const defaultMakeCanvas = size => {
 
 // Draws a createWaterSlab scene: sprites per species, gold charge halos, periodic copies across y, the cursor probe,
 // and, on an optional second context, the concentration profiles relative to the middle of the cell.
-export function createWaterSlabRenderer(ctx, scene, { theme = {}, sizes = {}, dpr = 1, scale, profiles = null, makeCanvas = defaultMakeCanvas } = {}) {
+export function createWaterSlabRenderer(ctx, scene, { theme = {}, sizes = {}, dpr = 1, scale, offsetPx = 0, profiles = null, makeCanvas = defaultMakeCanvas } = {}) {
     let COL, N;
     const setLook = look => { COL = { ...WATER_SLAB_THEME, ...look.theme }; N = { ...WATER_SLAB_SIZES, ...look.sizes }; };
     setLook({ theme, sizes });
@@ -132,9 +132,30 @@ export function createWaterSlabRenderer(ctx, scene, { theme = {}, sizes = {}, dp
     }
 
     // Sprites land on whole device pixels; at a fractional position the browser resamples them and the outlines go soft
-    const px = (a, half) => Math.round((a * scale - half) * dpr);
-    const blit = (s, xA, yA) => ctx.drawImage(s.c, px(xA, s.half), px(yA, s.half));
-    const blitHalo = (s, xA, yA) => ctx.drawImage(s.c, px(xA, s.half), px(yA, s.half), s.px, s.px);
+    const px = (a, half, shift = 0) => Math.round((a * scale - half + shift) * dpr);
+    const blit = (s, xA, yA) => ctx.drawImage(s.c, px(xA, s.half, offsetPx), px(yA, s.half));
+    const blitHalo = (s, xA, yA) => ctx.drawImage(s.c, px(xA, s.half, offsetPx), px(yA, s.half), s.px, s.px);
+
+    // Gold beyond each electrode, drawn but not simulated, fills the bands beside a box narrower than the canvas: each
+    // electrode's two outer layers repeat outward at their spacing, alternating as the lattice does, until past the edge.
+    const backing = [];
+    if (offsetPx > 0) {
+        const s = scene.store, mid = scene.sim.width / 2;
+        for (const side of [-1, 1]) {
+            const atoms = scene.indices.Au.filter(i => (s.x[i] < mid) === (side < 0)).sort((a, b) => side * (s.x[b] - s.x[a]));
+            const layers = [];
+            for (const i of atoms) {
+                const last = layers[layers.length - 1];
+                if (last && Math.abs(s.x[i] - last.x) < 1) { last.ys.push(s.y[i]); last.x += (s.x[i] - last.x) / last.ys.length; }
+                else layers.push({ x: s.x[i], ys: [s.y[i]] });
+            }
+            if (layers.length < 2) continue;
+            const step = Math.abs(layers[0].x - layers[1].x), count = Math.ceil(offsetPx / (step * scale)) + 1;
+            for (let k = 1; k <= count; k++) {
+                for (const y of layers[k % 2].ys) backing.push({ x: layers[0].x + side * k * step, y });
+            }
+        }
+    }
 
     function drawSpecies(sp) {
         const s = scene.store, set = sprites[sp], n = set.length, idx = scene.indices[sp], rr = set[0].half / scale;
@@ -144,6 +165,16 @@ export function createWaterSlabRenderer(ctx, scene, { theme = {}, sizes = {}, dp
             if (s.y[i] < rr) blit(spr, s.x[i], s.y[i] + H);
             if (s.y[i] > H - rr) blit(spr, s.x[i], s.y[i] - H);
         }
+    }
+
+    function drawBacking() {
+        const set = sprites.Au, n = set.length, rr = set[0].half / scale;
+        backing.forEach(({ x, y }, k) => {
+            const spr = set[k % n];
+            blit(spr, x, y);
+            if (y < rr) blit(spr, x, y + H);
+            if (y > H - rr) blit(spr, x, y - H);
+        });
     }
 
     function drawHalos(elapsedMs) {
@@ -171,6 +202,7 @@ export function createWaterSlabRenderer(ctx, scene, { theme = {}, sizes = {}, dp
         drawSpecies('O'); drawSpecies('H'); drawSpecies('Na'); drawSpecies('Cl');
         drawHalos(elapsedMs);
         drawSpecies('Au');
+        drawBacking();
         if (scene.cursor.active) {
             const q = scene.cursor.charge;
             blit(sprites.probe[q > 0 ? '+' : q < 0 ? '-' : 0], scene.cursor.x, scene.cursor.y);
@@ -179,7 +211,7 @@ export function createWaterSlabRenderer(ctx, scene, { theme = {}, sizes = {}, dp
 
     function drawProfiles({ ready = true } = {}) {
         if (!profiles) return;
-        const h = profiles.canvas.height, xPx = xA => xA * scale * dpr;
+        const h = profiles.canvas.height, xPx = xA => (xA * scale + offsetPx) * dpr;
         profiles.setTransform(1, 0, 0, 1, 0, 0);
         profiles.clearRect(0, 0, profiles.canvas.width, h);
         if (!ready) return;

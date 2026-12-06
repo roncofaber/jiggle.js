@@ -168,3 +168,14 @@ test('a view message resizes the canvases and the renderer without rebuilding th
     h.engine.handle({ type: 'view', view: { cssWidth: 200, cssHeight: 0, dpr: 2 } });
     assert.deepEqual([h.canvas.width, h.canvas.height, resized, h.creates], [400, 240, [2], 1]);
 });
+
+test('the probe is off over the side bands and offset into the box between them', async () => {
+    const h = harness();
+    const probes = [];
+    h.scene.setProbe = p => probes.push(p);
+    h.scene.layout = { ...h.scene.layout, offsetPx: 20 };
+    await h.build();
+    for (const x of [10, 60, 260]) { h.engine.handle({ type: 'probe', x, y: 20 }); h.frames(1, 0); }
+    assert.deepEqual(probes.map(p => p && [p.x, p.y]), [null, [10, 5], null]);
+});
+

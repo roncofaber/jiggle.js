@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- Water slab layout `maxScale` (px/Å, default no cap): past it the box keeps its zoom and sits in the middle of the canvas, `offsetPx` in from each side.
+- Water slab renderer `offsetPx`: the box and the profiles shift right by it, and the bands beside the box get more gold that continues each electrode's lattice, drawn but not simulated; the mount cursor is off over those bands.
+
 ## [0.18.0]
 
 ### Added

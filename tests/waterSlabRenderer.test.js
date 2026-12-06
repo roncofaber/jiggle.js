@@ -111,3 +111,17 @@ test('at a fractional zoom and pixel ratio every sprite and halo lands on whole 
     assert.ok(blits.length > 0);
     for (const { args: [, x, y] } of blits) assert.ok(Number.isInteger(x) && Number.isInteger(y), `blit at ${x}, ${y}`);
 });
+
+test('with side bands the box shifts right by offsetPx and drawn gold fills each band out past the canvas edge', () => {
+    const sc = scene(), offsetPx = 60;
+    const plain = fakeContext(), banded = fakeContext();
+    createWaterSlabRenderer(plain, sc, { scale: SCALE, makeCanvas }).draw();
+    createWaterSlabRenderer(banded, sc, { scale: SCALE, offsetPx, makeCanvas }).draw();
+    const xs = ctx => spriteBlits(ctx).map(c => c.args[1]);
+    const right = offsetPx + sc.sim.width * SCALE;
+    assert.deepEqual(xs(plain).map(x => x + offsetPx), xs(banded).slice(0, xs(plain).length));
+    const extra = xs(banded).slice(xs(plain).length);
+    assert.ok(extra.some(x => x < 0) && extra.some(x => x > right - 10), 'backing gold reaches past both edges');
+    assert.ok(extra.every(x => x < offsetPx || x > right - 20), 'backing gold stays in the bands');
+});
+
