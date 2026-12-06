@@ -22,6 +22,7 @@ export class LatticeSimulation {
             }
         } else this.state.fill(model.values[0]);
         this.bias   = new Float64Array(n);
+        this.heat   = null;
         this.sweeps = 0;
         this._moves = 0;
         this.temperature = temperature;
@@ -68,6 +69,22 @@ export class LatticeSimulation {
             bias[i] = units.toInternal('energy', v);
         }
         this.rawEnergy = this.model.energy(this.state, bias);
+        return this;
+    }
+
+    // A per-site temperature factor (an array, a function of the site index, or null to clear): a move at site i is
+    // accepted at heat[i] times the temperature, so a factor above 1 is a hot spot. The energy is unchanged, and
+    // averages() still divide by the uniform temperature. Single-site sweeps only: a cluster has no one temperature.
+    setHeat(values) {
+        if (values == null) { this.heat = null; return this; }
+        if (!this._sweep.partial) throw new RangeError('LatticeSimulation.setHeat: this sweep moves clusters, which have no per-site temperature; use metropolis, glauber or kawasaki');
+        const heat = new Float64Array(this.lattice.count);
+        for (let i = 0; i < heat.length; i++) {
+            const v = typeof values === 'function' ? values(i) : values[i];
+            if (!(v > 0) || !Number.isFinite(v)) throw new RangeError(`LatticeSimulation.setHeat: site ${i} got ${v}, need a finite factor > 0`);
+            heat[i] = v;
+        }
+        this.heat = heat;
         return this;
     }
 

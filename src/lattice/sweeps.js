@@ -2,18 +2,18 @@ import { positiveInt } from '../utils/validate.js';
 
 // Sweep styles: make(params, { model }) returns sweep(sim), which attempts as many moves as there are sites and
 // adds the energy change of every accepted move to sim.rawEnergy. Single-site sweeps are marked partial and take a
-// move count, so a sweep can be split into parts.
+// move count, so a sweep can be split into parts, and they honour sim.heat, a per-site temperature factor.
 
 // One sweep of single-site moves accepted with accept(dE/kT, random).
 const singleSite = accept => () => Object.assign((sim, moves = sim.state.length) => {
-    const { state, bias, model, random } = sim;
+    const { state, bias, model, random, heat } = sim;
     const n = state.length, beta = 1 / sim.kT;
     let e = 0;
     for (let k = 0; k < moves; k++) {
         const i = Math.floor(random() * n);
         const v = model.propose(state, i, random);
         const d = model.delta(state, i, v, bias);
-        if (accept(beta * d, random)) { state[i] = v; e += d; }
+        if (accept((heat ? beta / heat[i] : beta) * d, random)) { state[i] = v; e += d; }
     }
     sim.rawEnergy += e;
 }, { partial: true });
@@ -21,11 +21,11 @@ const singleSite = accept => () => Object.assign((sim, moves = sim.state.length)
 export const metropolis = singleSite((x, random) => x <= 0 || random() < Math.exp(-x));
 export const glauber = singleSite((x, random) => random() < 1 / (1 + Math.exp(x)));
 
-// Kawasaki exchange: a random site swaps its value with a random neighbour, with Metropolis acceptance, so the
-// number of sites in each state stays fixed.
+// Kawasaki exchange: a random site swaps its value with a random neighbour, with Metropolis acceptance (at the mean
+// heat of the two sites), so the number of sites in each state stays fixed.
 export function kawasaki() {
     return Object.assign((sim, moves = sim.state.length) => {
-        const { state, bias, model, random } = sim;
+        const { state, bias, model, random, heat } = sim;
         const { offsets, neighbors } = model.lattice;
         const n = state.length, beta = 1 / sim.kT;
         let e = 0;
@@ -37,7 +37,8 @@ export function kawasaki() {
             const d1 = model.delta(state, i, sj, bias);
             state[i] = sj;
             const d = d1 + model.delta(state, j, si, bias);
-            if (d <= 0 || random() < Math.exp(-beta * d)) { state[j] = si; e += d; }
+            const b = heat ? 2 * beta / (heat[i] + heat[j]) : beta;
+            if (d <= 0 || random() < Math.exp(-b * d)) { state[j] = si; e += d; }
             else state[i] = si;
         }
         sim.rawEnergy += e;

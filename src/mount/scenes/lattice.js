@@ -3,19 +3,24 @@ import { createLatticeRenderer } from '../../renderers/LatticeRenderer.js';
 import { rejectUnknown, positiveInt } from '../../utils/validate.js';
 
 // A lattice Monte Carlo scene for mount. Options are createLattice's (sweep defaults to metropolis) plus
-// cursor: { field, radius } in the units style and staticSweeps (run before the single frame under reduced motion,
-// default 100) and stepsPerSweep (default 1); the lattice fills the canvas width. One step is 1/stepsPerSweep of a sweep
-// and dt the same, so the engine's clock and speed count sweeps; more steps per sweep spread a single-site sweep over
-// frames, so a slow lattice changes a little every frame instead of all at once. The cursor adds a Gaussian local
-// field of that height and width to the Hamiltonian, so it acts through the model.
+// cursor: { field, heat, radius } (field and radius in the units style), staticSweeps (run before the single frame
+// under reduced motion, default 100) and stepsPerSweep (default 1); the lattice fills the canvas width. One step is
+// 1/stepsPerSweep of a sweep and dt the same, so the engine's clock and speed count sweeps; more steps per sweep spread
+// a single-site sweep over frames, so a slow lattice changes a little every frame instead of all at once. The cursor
+// adds a Gaussian local field of that height and width to the Hamiltonian, so it acts through the model, and with heat
+// a Gaussian hot spot: the temperature under it rises to (1 + heat) times the lattice's, which melts the order there.
+// Field defaults to 1, or to 0 when heat is given.
 export async function createScene(options = {}, view) {
     const { cursor = {}, sweep = { style: 'metropolis' }, staticSweeps = 100, stepsPerSweep = 1, ...input } = options;
-    rejectUnknown('lattice scene cursor', cursor, ['field', 'radius']);
+    rejectUnknown('lattice scene cursor', cursor, ['field', 'heat', 'radius']);
     positiveInt('lattice scene stepsPerSweep', stepsPerSweep);
     const mc = createLattice({ ...input, sweep });
     if (stepsPerSweep > 1 && !mc._sweep.partial) throw new RangeError(`lattice scene stepsPerSweep: sweep '${sweep.style}' moves clusters and cannot be split; use metropolis, glauber or kawasaki`);
     const { lattice, units } = mc;
-    const field = cursor.field ?? 1;
+    const heat = cursor.heat ?? 0;
+    if (!(heat >= 0) || !Number.isFinite(heat)) throw new RangeError(`lattice scene cursor heat: need a finite number >= 0, got ${cursor.heat}`);
+    if (heat > 0 && !mc._sweep.partial) throw new RangeError(`lattice scene cursor heat: sweep '${sweep.style}' moves clusters, which have no local temperature; use metropolis, glauber or kawasaki`);
+    const field = cursor.field ?? (heat > 0 ? 0 : 1);
     const radius = units.toInternal('length', cursor.radius ?? 3 * units.toUser('length', lattice.spacing));
     const scale = view.cssWidth / lattice.width;
     const box = { width: lattice.width, height: lattice.height, scale, heightPx: lattice.height * scale };
@@ -23,14 +28,16 @@ export async function createScene(options = {}, view) {
     let probe = null, steps = 0;
 
     const applyProbe = point => {
-        if (!point) { mc.setBias(null); return; }
+        if (!point) { if (field) mc.setBias(null); if (heat) mc.setHeat(null); return; }
         const { x, y, width, height } = lattice;
-        mc.setBias(i => {
+        const bump = i => {
             let dx = Math.abs(x[i] - point.x), dy = Math.abs(y[i] - point.y);
             dx = Math.min(dx, width - dx); dy = Math.min(dy, height - dy);
             const r2 = (dx * dx + dy * dy) / (radius * radius);
-            return r2 < 9 ? field * Math.exp(-r2 / 2) : 0;
-        });
+            return r2 < 9 ? Math.exp(-r2 / 2) : 0;
+        };
+        if (field) mc.setBias(i => field * bump(i));
+        if (heat) mc.setHeat(i => 1 + heat * bump(i));
     };
 
     return {

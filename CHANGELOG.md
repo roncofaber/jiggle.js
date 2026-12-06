@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- `LatticeSimulation.setHeat(values)`: a per-site temperature factor for the single-site sweeps, so part of a lattice can run hotter.
+- `cursor.heat` on the `lattice` mount scene: the cursor is a Gaussian hot spot that melts the order under it, instead of or as well as a field.
+
 ## [0.21.0]
 
 ### Added

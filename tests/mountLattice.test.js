@@ -38,3 +38,21 @@ test('stepsPerSweep splits a single-site sweep over steps, and cluster sweeps re
     await assert.rejects(createScene({ ...base, sweep: { style: 'wolff' }, stepsPerSweep: 4 }, view), /cannot be split/);
 });
 
+
+test('cursor heat melts the order under it and leaves the rest ordered, and cluster sweeps refuse it', async () => {
+    const view = { cssWidth: 320, cssHeight: 0, dpr: 1 };
+    const base = { units: 'lj', lattice: { style: 'sq', nx: 32, ny: 32 }, model: { style: 'ising', J: 1 }, temperature: 1, init: { style: 'uniform', value: 1 }, seed: 4 };
+    const scene = await createScene({ ...base, cursor: { heat: 9, radius: 3 } }, view);
+    const { lattice, state } = scene.mc;
+    const mean = near => {
+        let s = 0, n = 0;
+        for (let i = 0; i < lattice.count; i++) if ((Math.hypot(lattice.x[i] - 16, lattice.y[i] - 16) < 2) === near) { s += state[i]; n++; }
+        return s / n;
+    };
+    scene.setProbe({ x: 16, y: 16 }, 1);
+    let under = 0;
+    for (let k = 0; k < 200; k++) { scene.step(); if (k >= 100) under += Math.abs(mean(true)) / 100; }
+    assert.ok(under < 0.5, `|m| under the cursor ${under}`);
+    assert.ok(mean(false) > 0.9, `elsewhere ${mean(false)}`);
+    await assert.rejects(createScene({ ...base, sweep: { style: 'wolff' }, cursor: { heat: 1 } }, view), /no local temperature/);
+});

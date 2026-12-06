@@ -698,6 +698,10 @@ export class LatticeSimulation {
     order(): number;
     /** A per-site field in energy units (array, function of the site index, or null to clear). */
     setBias(values: ArrayLike<number> | ((i: number) => number) | null): this;
+    /** Per-site temperature factor (> 0; array, function of the site index, or null to clear): moves at site i are accepted at heat[i] times the temperature. Single-site sweeps only. */
+    setHeat(values: ArrayLike<number> | ((i: number) => number) | null): this;
+    /** The per-site temperature factors set by setHeat, or null. */
+    readonly heat: Float64Array | null;
     sample(): this;
     resetAverages(): this;
     /** Over the samples since resetAverages, divided by the current kT: reset after changing the temperature. */
