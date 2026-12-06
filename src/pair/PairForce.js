@@ -48,6 +48,9 @@ export class PairForce {
         this._lastSkin = 0;
     }
 
+    // The largest pair cutoff.
+    get maxCutoff() { return this._maxRc; }
+
     // special: a SpecialPairs (or anything with level(i, j) giving 0 for ordinary pairs and 1 to 3 for 1-2, 1-3 and
     // 1-4 pairs); weights: the factors of those three levels.
     setSpecial(special, weights) {

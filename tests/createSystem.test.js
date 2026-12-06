@@ -42,7 +42,7 @@ test('createSystem: rejects charges without Coulomb, unknown styles and unknown 
     const ff = { Na: { mass: 23, q: 1, epsilon: 0.1, sigma: 2.4 } };
     const base = { box: { width: 30, height: 30 }, forceField: ff, atoms: { Na: 4 } };
     assert.throws(() => createSystem({ ...base, pair: { style: 'lj/cut', cutoff: 8 } }), /charge/);
-    assert.throws(() => createSystem({ ...base, pair: { style: 'morse', cutoff: 8 } }), /lj\/cut\/coul\/dsf/);
+    assert.throws(() => createSystem({ ...base, pair: { style: 'tersoff', cutoff: 8 } }), /lj\/cut\/coul\/dsf/);
     assert.throws(() => createSystem({ ...base, pair: { style: 'lj/cut/coul/dsf', cutoff: 8 }, fixes: [{ style: 'shake' }] }), /langevin/);
     assert.throws(() => createSystem({ ...base, pair: null, forceField: ARGON, atoms: { Ar: 1 }, temp: 1 }), /temp/);
 });
