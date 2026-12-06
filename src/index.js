@@ -5,10 +5,11 @@
 export { Simulation }         from './core/Simulation.js';
 export { ParticleStore }      from './core/ParticleStore.js';
 export { SimulationClock }    from './core/SimulationClock.js';
+export { SpecialPairs }       from './core/SpecialPairs.js';
 
 // input
 export { createSystem }       from './input/createSystem.js';
-export { registerPairStyle, registerFixStyle } from './input/registry.js';
+export { registerPairStyle, registerFixStyle, registerBondStyle, registerAngleStyle } from './input/registry.js';
 
 // pair
 export { LJForce }            from './pair/LJForce.js';
@@ -18,10 +19,19 @@ export { DSFKernel }          from './pair/DSFKernel.js';
 export { EwaldKernel }        from './pair/EwaldKernel.js';
 export { PackedPairForce }    from './pair/PackedPairForce.js';
 export { ScreenedCoulomb2DForce } from './pair/ScreenedCoulomb2DForce.js';
+export { PairForce }          from './pair/PairForce.js';
+export { BuckinghamForce }    from './pair/BuckinghamForce.js';
+export { YukawaForce }        from './pair/YukawaForce.js';
+export { SoftForce }          from './pair/SoftForce.js';
 
 // kspace
 export { EwaldForce }         from './kspace/EwaldForce.js';
 export { PPPMForce }          from './kspace/PPPMForce.js';
+
+// bond, angle
+export { HarmonicBondForce }  from './bond/HarmonicBondForce.js';
+export { FENEBondForce }      from './bond/FENEBondForce.js';
+export { HarmonicAngleForce } from './angle/HarmonicAngleForce.js';
 
 // fix
 export { ThermalForce }       from './fix/ThermalForce.js';

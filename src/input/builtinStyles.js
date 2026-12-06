@@ -9,7 +9,10 @@ import { ThermalForce }     from '../fix/ThermalForce.js';
 import { NoseHooverForce }  from '../fix/NoseHooverForce.js';
 import { BerendsenForce }   from '../fix/BerendsenForce.js';
 import { AndersenForce }    from '../fix/AndersenForce.js';
-import { registerPairStyle, registerFixStyle, positive } from './registry.js';
+import { HarmonicBondForce } from '../bond/HarmonicBondForce.js';
+import { FENEBondForce }    from '../bond/FENEBondForce.js';
+import { HarmonicAngleForce } from '../angle/HarmonicAngleForce.js';
+import { registerPairStyle, registerFixStyle, registerBondStyle, registerAngleStyle, positive } from './registry.js';
 
 function checkLJ(species, pairs) {
     for (const [name, sp] of Object.entries(species)) {
@@ -105,3 +108,35 @@ registerFixStyle('langevin', thermostat({ temperature: 'temperature', damp: 'tim
 registerFixStyle('nvt', thermostat({ temperature: 'temperature', damp: 'time' }, f => new NoseHooverForce({ temperature: f.temperature, tau: f.damp })));
 registerFixStyle('temp/berendsen', thermostat({ temperature: 'temperature', damp: 'time' }, f => new BerendsenForce({ temperature: f.temperature, tau: f.damp })));
 registerFixStyle('andersen', thermostat({ temperature: 'temperature', nu: 'frequency' }, (f, { rng }) => new AndersenForce({ temperature: f.temperature, nu: f.nu, rng })));
+
+const nonNegative = (where, v) => {
+    if (!Number.isFinite(v) || v < 0) throw new RangeError(`createSystem: ${where} must be finite and non-negative`);
+};
+const eachType = (types, kind, check) => { for (const [name, c] of Object.entries(types)) check(`forceField.${kind} '${name}'`, c); };
+
+registerBondStyle('harmonic', {
+    coeffs: { K: 'energy/length^2', r0: 'length' },
+    make(params, { types, bonds }) {
+        eachType(types, 'bonds', (where, c) => { nonNegative(`${where} K`, c.K); nonNegative(`${where} r0`, c.r0); });
+        return new HarmonicBondForce({ bonds });
+    },
+});
+
+registerBondStyle('fene', {
+    coeffs: { K: 'energy/length^2', R0: 'length', epsilon: 'energy', sigma: 'length' },
+    make(params, { types, bonds }) {
+        eachType(types, 'bonds', (where, c) => { nonNegative(`${where} K`, c.K); positive(`${where} R0`, c.R0); nonNegative(`${where} epsilon`, c.epsilon); positive(`${where} sigma`, c.sigma); });
+        return new FENEBondForce({ bonds });
+    },
+});
+
+registerAngleStyle('harmonic', {
+    coeffs: { K: 'energy', theta0: null },
+    make(params, { types, angles }) {
+        eachType(types, 'angles', (where, c) => {
+            nonNegative(`${where} K`, c.K);
+            if (!Number.isFinite(c.theta0) || c.theta0 < 0 || c.theta0 > 180) throw new RangeError(`createSystem: ${where} theta0 must be between 0 and 180 degrees`);
+        });
+        return new HarmonicAngleForce({ angles: angles.map(a => ({ ...a, theta0: a.theta0 * Math.PI / 180 })) });
+    },
+});

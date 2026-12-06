@@ -8,17 +8,29 @@ export class CoulombPairForce {
         this.exclude = exclude;
         this._head = null;
         this._next = null;
+        this._special = null;
+        this._weights = null;
+    }
+
+    // special: a SpecialPairs; coul: the factors of its 1-2, 1-3 and 1-4 levels. A kernel with exclusion tables
+    // (EwaldKernel) corrects only whole exclusions, so it takes weights of 0 or 1.
+    setSpecial(special, { coul }) {
+        if (special && this.kernel.exclusionFOverR && coul.some(w => w !== 0 && w !== 1)) throw new RangeError('CoulombPairForce: with this kernel special weights must be 0 or 1');
+        this._special = special;
+        this._weights = special ? [1, ...coul] : null;
+        return this;
     }
 
     _pairs(store, sim, visit) {
         const { x, y, charge, count } = store, { rc2 } = this.kernel, bc = sim.boundary;
         const rc = this.kernel.rc, W = sim.width, H = sim.height;
         const nx = Math.max(1, Math.floor(W / rc)), ny = Math.max(1, Math.floor(H / rc));
-        const exclude = this.exclude, corrected = !!this.kernel.exclusionFOverR;
+        const exclude = this.exclude, corrected = !!this.kernel.exclusionFOverR, special = this._special, w = this._weights;
         const check = (i, j) => {
             const mi = bc.minImage(x[i] - x[j], y[i] - y[j], sim), dx = mi[0], dy = mi[1], r2 = dx * dx + dy * dy;
-            if (exclude && exclude(i, j)) { if (corrected) visit(i, j, dx, dy, r2, true); return; }
-            if (r2 < rc2) visit(i, j, dx, dy, r2, false);
+            const s = special ? w[special.level(i, j)] : 1;
+            if (s === 0 || (exclude && exclude(i, j))) { if (corrected) visit(i, j, dx, dy, r2, true, 1); return; }
+            if (r2 < rc2) visit(i, j, dx, dy, r2, false, s);
         };
         if (nx < 3 || ny < 3) {
             for (let i = 0; i < count; i++) {
@@ -54,8 +66,8 @@ export class CoulombPairForce {
 
     apply(store, sim) {
         const { charge, fx, fy } = store, k = this.kernel;
-        this._pairs(store, sim, (i, j, dx, dy, r2, excluded) => {
-            const f = charge[i] * charge[j] * (excluded ? k.exclusionFOverR(r2) : k.fOverR(r2));
+        this._pairs(store, sim, (i, j, dx, dy, r2, excluded, s) => {
+            const f = s * charge[i] * charge[j] * (excluded ? k.exclusionFOverR(r2) : k.fOverR(r2));
             fx[i] += f * dx; fy[i] += f * dy; fx[j] -= f * dx; fy[j] -= f * dy;
         });
     }
@@ -63,8 +75,8 @@ export class CoulombPairForce {
     potentialEnergy(store, sim) {
         const { charge } = store, k = this.kernel;
         let e = 0;
-        this._pairs(store, sim, (i, j, dx, dy, r2, excluded) => {
-            e += charge[i] * charge[j] * (excluded ? k.exclusionEnergyR2(r2) : k.energyR2(r2));
+        this._pairs(store, sim, (i, j, dx, dy, r2, excluded, s) => {
+            e += s * charge[i] * charge[j] * (excluded ? k.exclusionEnergyR2(r2) : k.energyR2(r2));
         });
         return e;
     }

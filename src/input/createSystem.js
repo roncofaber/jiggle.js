@@ -9,8 +9,9 @@ import { rejectUnknown }       from '../utils/validate.js';
 import { createUnits }         from '../utils/units.js';
 import { pairStyle, fixStyle, pairStyleNames, fixStyleNames, positive } from './registry.js';
 import './builtinStyles.js';
+import { TERMS, findTermStyle, readTerms, readSpecial, specialPairs } from './topology.js';
 
-const TOP = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'neighbor', 'velocity', 'fixes', 'seed'];
+const TOP = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'bond', 'angle', 'bonds', 'angles', 'special', 'neighbor', 'velocity', 'fixes', 'seed'];
 const BASE_SPECIES = { mass: 'mass', q: 'charge' };
 const ATOM_FIELDS = { x: 'length', y: 'length', vx: 'velocity', vy: 'velocity' };
 const BOUNDARIES = { 'p p': PeriodicBoundary, 'f p': SlabBoundary, 'f f': ReflectiveBoundary };
@@ -36,7 +37,7 @@ function findPairStyle(pair) {
 
 function readForceField(forceField, coeffs) {
     if (!forceField || typeof forceField !== 'object') throw new RangeError('createSystem: forceField is required');
-    const { pairs = {}, ...species } = forceField;
+    const { pairs = {}, bonds, angles, ...species } = forceField;
     const names = Object.keys(species);
     if (!names.length) throw new RangeError('createSystem: forceField needs at least one species');
     const allowed = [...Object.keys(BASE_SPECIES), ...Object.keys(coeffs)];
@@ -78,7 +79,7 @@ function placeAtoms(sim, atoms, species, box, rng) {
     for (const [name, n] of entries) for (let i = 0; i < n; i++, k++) add(name, positions[k][0], positions[k][1]);
 }
 
-function addPair(sim, pair, spec, species, pairs, neighbor) {
+function addPair(sim, pair, spec, species, pairs, neighbor, special, weights) {
     const charged = Object.values(species).some(sp => sp.q);
     const coulombStyles = () => pairStyleNames(s => s.coulomb).join(', ');
     if (spec === null) {
@@ -97,8 +98,14 @@ function addPair(sim, pair, spec, species, pairs, neighbor) {
         const L = sim.units, len = v => `${L.toUser('length', v)} ${L.label('length')}`;
         throw new RangeError(`createSystem: ${name} plus neighbor skin (${len(reach)}) must be less than half the periodic box length (${len(half)})`);
     };
-    const forces = spec.make(params, { sim, species, pairs, neighbor, checkCutoff });
-    for (const force of [forces].flat()) if (force) sim.addForce(force);
+    const forces = [spec.make(params, { sim, species, pairs, neighbor, checkCutoff })].flat().filter(Boolean);
+    if (special && [...weights.lj, ...weights.coul].some(w => w !== 1)) {
+        for (const force of forces) {
+            if (typeof force.setSpecial !== 'function') throw new RangeError(`createSystem: pair style '${style}' made a force without setSpecial, so it cannot weight bonded pairs`);
+            force.setSpecial(special, weights);
+        }
+    }
+    for (const force of forces) sim.addForce(force);
 }
 
 function setTemperature(sim, { temperature, seed }) {
@@ -112,16 +119,19 @@ function setTemperature(sim, { temperature, seed }) {
 
 // Converts every dimensioned number of an input from its units style to the internal real units, once, using the
 // dimensions the pair and fix styles declare; anything else passes through for the checks below to judge.
-function toInternal(input, u, pairSpec) {
+function toInternal(input, u, pairSpec, termSpecs) {
     const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
     const map = (o, dims) => isObj(o) ? Object.fromEntries(Object.entries(o).map(([k, v]) => [k, dims[k] && typeof v === 'number' ? u.toInternal(dims[k], v) : v])) : o;
-    const { forceField, atoms, box, timestep, pair, neighbor, velocity, fixes } = input;
+    const { forceField, atoms, box, timestep, pair, neighbor, velocity, fixes, bond, angle } = input;
     const coeffs = pairSpec?.species ?? {}, speciesDims = { ...BASE_SPECIES, ...coeffs };
     let ff = forceField;
     if (isObj(forceField)) {
-        const { pairs, ...species } = forceField;
+        const { pairs, bonds, angles, ...species } = forceField;
+        const byType = (types, dims) => isObj(types) ? Object.fromEntries(Object.entries(types).map(([k, c]) => [k, map(c, dims)])) : types;
         ff = Object.fromEntries(Object.entries(species).map(([n, sp]) => [n, map(sp, speciesDims)]));
-        if (pairs !== undefined) ff.pairs = isObj(pairs) ? Object.fromEntries(Object.entries(pairs).map(([k, p]) => [k, map(p, coeffs)])) : pairs;
+        if (pairs !== undefined) ff.pairs = byType(pairs, coeffs);
+        if (bonds !== undefined) ff.bonds = byType(bonds, termSpecs.bond?.coeffs ?? {});
+        if (angles !== undefined) ff.angles = byType(angles, termSpecs.angle?.coeffs ?? {});
     }
     return {
         ...input,
@@ -130,6 +140,8 @@ function toInternal(input, u, pairSpec) {
         box: map(box, { width: 'length', height: 'length' }),
         timestep: typeof timestep === 'number' ? u.toInternal('time', timestep) : timestep,
         pair: map(pair, pairSpec?.keys ?? {}),
+        bond: map(bond, termSpecs.bond?.keys ?? {}),
+        angle: map(angle, termSpecs.angle?.keys ?? {}),
         neighbor: map(neighbor, { skin: 'length' }),
         velocity: map(velocity, { temperature: 'temperature' }),
         fixes: Array.isArray(fixes) ? fixes.map(f => map(f, fixStyle(f?.style)?.keys ?? {})) : fixes,
@@ -142,7 +154,10 @@ export function createSystem(input = {}) {
     rejectUnknown('createSystem', input, TOP);
     const u = createUnits(input.units);
     const pairSpec = findPairStyle(input.pair);
-    const { units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed } = toInternal(input, u, pairSpec);
+    const termSpecs = { bond: findTermStyle('bond', input.bond, input.bonds), angle: findTermStyle('angle', input.angle, input.angles) };
+    const {
+        units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed, bond, angle, bonds, angles, special,
+    } = toInternal(input, u, pairSpec, termSpecs);
     if (!box || typeof box !== 'object') throw new RangeError('createSystem: box { width, height } is required');
     rejectUnknown('createSystem box', box, ['width', 'height']);
     positive('box width', box.width);
@@ -156,7 +171,18 @@ export function createSystem(input = {}) {
     const rng = createRng(seed);
     const sim = new Simulation({ width: box.width, height: box.height, boundary: makeBoundary(boundary), rng, units, ...(timestep !== undefined && { dt: timestep }) });
     placeAtoms(sim, atoms, species, box, rng);
-    addPair(sim, pair, pairSpec, species, pairs, neighbor);
+    if ((bonds?.length || angles?.length) && !Array.isArray(atoms)) throw new RangeError('createSystem: bonds and angles need explicit atoms (an array), whose order gives the indices');
+    const terms = {
+        bond: readTerms('bond', termSpecs.bond, bond, forceField.bonds, bonds, sim.store.count),
+        angle: readTerms('angle', termSpecs.angle, angle, forceField.angles, angles, sim.store.count),
+    };
+    const weights = readSpecial(special);
+    addPair(sim, pair, pairSpec, species, pairs, neighbor, specialPairs(sim.store.count, terms.bond), weights);
+    for (const [kind, t] of Object.entries(terms)) {
+        if (!t) continue;
+        const force = termSpecs[kind].make(t.params, { sim, types: t.types, [TERMS[kind].list]: t.entries });
+        if (force) sim.addForce(force);
+    }
 
     for (const fix of fixes) {
         const spec = fixStyle(fix?.style);

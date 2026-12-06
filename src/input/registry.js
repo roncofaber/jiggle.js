@@ -2,6 +2,8 @@ import { rejectUnknown } from '../utils/validate.js';
 
 const pairStyles = new Map();
 const fixStyles = new Map();
+const bondStyles = new Map();
+const angleStyles = new Map();
 
 function register(map, fn, name, spec, { replace = false } = {}) {
     if (typeof name !== 'string' || !name) throw new RangeError(`${fn}: the name must be a non-empty string`);
@@ -20,6 +22,20 @@ export function registerFixStyle(name, spec, options) {
     register(fixStyles, 'registerFixStyle', name, spec && { keys: spec.keys ?? {}, make: spec.make }, options);
 }
 
+export function registerBondStyle(name, spec, options) {
+    rejectUnknown(`registerBondStyle '${name}'`, spec ?? {}, ['keys', 'coeffs', 'make']);
+    register(bondStyles, 'registerBondStyle', name, spec && { keys: spec.keys ?? {}, coeffs: spec.coeffs ?? {}, make: spec.make }, options);
+}
+
+export function registerAngleStyle(name, spec, options) {
+    rejectUnknown(`registerAngleStyle '${name}'`, spec ?? {}, ['keys', 'coeffs', 'make']);
+    register(angleStyles, 'registerAngleStyle', name, spec && { keys: spec.keys ?? {}, coeffs: spec.coeffs ?? {}, make: spec.make }, options);
+}
+
+export const bondStyle = name => bondStyles.get(name);
+export const angleStyle = name => angleStyles.get(name);
+export const bondStyleNames = () => [...bondStyles.keys()];
+export const angleStyleNames = () => [...angleStyles.keys()];
 export const pairStyle = name => pairStyles.get(name);
 export const fixStyle = name => fixStyles.get(name);
 export const pairStyleNames = (filter = () => true) => [...pairStyles].filter(([, s]) => filter(s)).map(([n]) => n);
