@@ -69,6 +69,10 @@ test('createUnits: metal and lj convert to the internal real units and back', ()
     }
     assert.throws(() => createUnits('cgs'), /real, metal, lj/);
     assert.throws(() => createUnits('real').toInternal('pressure', 1), /length/);
+    assert.equal(createUnits('metal').toInternal('energy/length^2', 1), KCAL_PER_VOLT);
+    assert.equal(createUnits('metal').toInternal('energy*length^6', 2), 2 * KCAL_PER_VOLT);
+    assert.ok(Math.abs(createUnits('lj').toInternal('length/time', 1) - createUnits('lj').toInternal('velocity', 1)) < 1e-15);
+    assert.throws(() => createUnits('real').toInternal('energy*volume', 1), /volume/);
 });
 
 test('createSystem units: a metal input is the same system as its real one, and reports eV', () => {

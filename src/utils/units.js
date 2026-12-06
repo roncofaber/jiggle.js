@@ -29,11 +29,24 @@ export function createUnits(style = 'real') {
         factors[dim] = parts.reduce((f, [d, p]) => f * base[d] ** p, 1);
         labels[dim] = parts.map(([d, p]) => p === 1 ? base.labels[d] : `${base.labels[d]}${p === -1 ? '⁻¹' : `^${p}`}`).join(' ');
     }
-    const factor = dim => {
-        const f = factors[dim];
-        if (f === undefined) throw new RangeError(`units: unknown dimension '${dim}'; known: ${Object.keys(factors).join(', ')}`);
+    const known = name => {
+        if (!(name in factors)) throw new RangeError(`units: unknown dimension '${name}'; known: ${Object.keys(factors).join(', ')}, combined with * and / and integer powers such as 'energy/length^2'`);
+        return factors[name];
+    };
+    // A dimension is a name or a product of names with integer powers, such as 'energy*length^6' or 'energy/length^2'.
+    const parse = dim => {
+        if (typeof dim !== 'string') return known(dim);
+        let f = 1, label = '';
+        for (const [, op, name, pow] of dim.matchAll(/(^|[*/])\s*([A-Za-z]+)\s*(?:\^\s*(-?\d+))?\s*/g)) {
+            const p = (op === '/' ? -1 : 1) * (pow === undefined ? 1 : Number(pow));
+            f *= known(name) ** p;
+            label += `${label ? ' ' : ''}${labels[name]}${p === 1 ? '' : `^${p}`}`;
+        }
+        if (!/^\s*[A-Za-z]+\s*(\^\s*-?\d+\s*)?(\s*[*/]\s*[A-Za-z]+\s*(\^\s*-?\d+\s*)?)*$/.test(dim)) throw new RangeError(`units: cannot read dimension '${dim}'`);
+        factors[dim] = f; labels[dim] = label;
         return f;
     };
+    const factor = dim => factors[dim] ?? parse(dim);
     return {
         style,
         toInternal: (dim, v) => v * factor(dim),
