@@ -131,8 +131,10 @@ export function createWaterSlabRenderer(ctx, scene, { theme = {}, sizes = {}, dp
         };
     }
 
-    const blit = (s, xA, yA) => ctx.drawImage(s.c, (xA * scale - s.half) * dpr, (yA * scale - s.half) * dpr);
-    const blitHalo = (s, xA, yA) => ctx.drawImage(s.c, (xA * scale - s.half) * dpr, (yA * scale - s.half) * dpr, s.px, s.px);
+    // Sprites land on whole device pixels; at a fractional position the browser resamples them and the outlines go soft
+    const px = (a, half) => Math.round((a * scale - half) * dpr);
+    const blit = (s, xA, yA) => ctx.drawImage(s.c, px(xA, s.half), px(yA, s.half));
+    const blitHalo = (s, xA, yA) => ctx.drawImage(s.c, px(xA, s.half), px(yA, s.half), s.px, s.px);
 
     function drawSpecies(sp) {
         const s = scene.store, set = sprites[sp], n = set.length, idx = scene.indices[sp], rr = set[0].half / scale;

@@ -5,7 +5,7 @@ export async function createScene(options, view) {
     let timeFs = 0;
     return {
         dt: 2, fresh: false, warning: null,
-        layout: { width: 50, height: 30, scale: view.cssWidth / 50, heightPx: 120 },
+        layout: { width: 50, height: 30, scale: view.cssWidth / 50, heightPx: options.heightPx ?? 120 },
         get timeFs() { return timeFs; },
         step() { timeFs += 2; },
         afterStep() {},

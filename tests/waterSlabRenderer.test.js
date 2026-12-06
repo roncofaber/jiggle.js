@@ -103,3 +103,11 @@ test('with a reference scale, stroke widths follow the zoom down to a 1 px floor
     assert.deepEqual(strokes(2, { line: 1.5, lineGlyph: 2, referenceScale: 4 }), new Set([1]));
     assert.deepEqual(strokes(2, { line: 1.5, lineGlyph: 2 }), new Set([1.5, 2]));
 });
+
+test('at a fractional zoom and pixel ratio every sprite and halo lands on whole device pixels', () => {
+    const ctx = fakeContext();
+    createWaterSlabRenderer(ctx, scene(), { scale: 4.37, dpr: 1.5, makeCanvas }).draw();
+    const blits = ctx.calls.filter(c => c.name === 'drawImage');
+    assert.ok(blits.length > 0);
+    for (const { args: [, x, y] } of blits) assert.ok(Number.isInteger(x) && Number.isInteger(y), `blit at ${x}, ${y}`);
+});

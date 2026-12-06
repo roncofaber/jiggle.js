@@ -49,7 +49,13 @@ export function mount(canvas, {
     function onMessage(msg) {
         switch (msg.type) {
         case 'ready': ready = true; emit('ready'); break;
-        case 'layout': canvas.style.height = msg.heightPx + 'px'; emit('layout', msg); break;
+        case 'layout': {
+            // The engine rounds the backing height to whole device pixels; the CSS height must match it, or the page rescales the canvas
+            const { dpr } = view();
+            canvas.style.height = Math.round(msg.heightPx * dpr) / dpr + 'px';
+            emit('layout', msg);
+            break;
+        }
         case 'stats': emit('stats', msg); break;
         case 'samples': observer?.(msg); break;
         case 'warning': emit('warning', msg.message); break;

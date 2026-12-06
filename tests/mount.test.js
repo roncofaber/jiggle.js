@@ -205,3 +205,13 @@ test('setTheme restyles the renderer being built, the running one, and the one a
     assert.deepEqual(globalThis.__looks, [['new', 'b'], ['set', 'c'], ['new', 'c']]);
     sim.destroy();
 });
+
+test('the canvas CSS height matches its backing height, so the page does not rescale it', async () => {
+    globalThis.__sceneCalls = [];
+    const { canvas } = fakePage(200);
+    window.devicePixelRatio = 1.5;
+    const sim = mount(canvas, { scene: FIXTURE, options: { heightPx: 100.3 }, worker: false });
+    await once(sim, 'ready');
+    assert.equal(parseFloat(canvas.style.height) * 1.5, canvas.height);
+    sim.destroy();
+});
