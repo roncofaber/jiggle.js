@@ -49,7 +49,7 @@ export function honeycombLattice({ nx, ny, spacing = 1 }) {
     const x = [], y = [], neighbors = [];
     for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
         const up = (ix + iy) % 2 === 0;
-        x.push((ix + 0.5) * spacing * Math.sqrt(3) / 2); y.push((1.5 * iy + (up ? 0.75 : 0.25)) * spacing);
+        x.push((ix + 0.5) * spacing * Math.sqrt(3) / 2); y.push((1.5 * iy + (up ? 1 : 0.5)) * spacing);
         neighbors.push([id(ix + 1, iy), id(ix - 1, iy), id(ix, up ? iy + 1 : iy - 1)]);
     }
     return new Lattice({ style: 'hex', x, y, width: nx * spacing * Math.sqrt(3) / 2, height: 1.5 * ny * spacing, spacing, neighbors });

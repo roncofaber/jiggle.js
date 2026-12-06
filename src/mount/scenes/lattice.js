@@ -1,5 +1,6 @@
 import { createLattice } from '../../input/createLattice.js';
 import { createLatticeRenderer } from '../../renderers/LatticeRenderer.js';
+import { rejectUnknown } from '../../utils/validate.js';
 
 // A lattice Monte Carlo scene for mount. Options are createLattice's (sweep defaults to metropolis) plus
 // cursor: { field, radius } in the units style; the lattice fills the canvas width. One step is one sweep and dt is
@@ -7,6 +8,7 @@ import { createLatticeRenderer } from '../../renderers/LatticeRenderer.js';
 // to the Hamiltonian, so it acts through the model.
 export async function createScene(options = {}, view) {
     const { cursor = {}, sweep = { style: 'metropolis' }, ...input } = options;
+    rejectUnknown('lattice scene cursor', cursor, ['field', 'radius']);
     const mc = createLattice({ ...input, sweep });
     const { lattice, units } = mc;
     const field = cursor.field ?? 1;

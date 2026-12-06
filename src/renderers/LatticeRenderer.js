@@ -3,7 +3,7 @@ export const LATTICE_THEME = { bg: '#141A26', states: ['#2E5E8C', '#F2C230'] };
 const hues = q => Array.from({ length: q }, (_, k) => `hsl(${Math.round(360 * k / q)}, 65%, 58%)`);
 
 // Draws a LatticeSimulation: square cells for 'sq', discs one spacing across otherwise, one colour per state value
-// (theme.states, in the order of model.values; generated hues when the model has more states than colours). Sites
+// (theme.states, in the order of model.values, extended with generated hues when the model has more states). Sites
 // near an edge are drawn again across it, as the lattice is periodic.
 export function createLatticeRenderer(ctx, mc, { theme = {}, dpr = 1, scale } = {}) {
     const { lattice, model } = mc;
@@ -12,7 +12,8 @@ export function createLatticeRenderer(ctx, mc, { theme = {}, dpr = 1, scale } = 
     let col, px;
     const setLook = look => {
         col = { ...LATTICE_THEME, ...look.theme };
-        if (col.states.length < model.values.length) col = { ...col, states: hues(model.values.length) };
+        const n = model.values.length;
+        if (col.states.length < n) col = { ...col, states: [...col.states, ...hues(n).slice(col.states.length)] };
     };
     setLook({ theme });
     const setScale = () => { px = scale * dpr; };

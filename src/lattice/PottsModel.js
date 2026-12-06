@@ -13,7 +13,6 @@ export class PottsModel extends LatticeModel {
         this.J = J;
         this.h = h;
         this.values = Array.from({ length: q }, (_, k) => k);
-        this.clusterMoves = true;
         this._counts = new Int32Array(q);
     }
 

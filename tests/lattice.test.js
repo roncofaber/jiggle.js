@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createLattice } from '../src/index.js';
+import { createLattice, IsingModel, LatticeModel, LatticeSimulation, squareLattice, wolff } from '../src/index.js';
 
 const ONSAGER_T2 = { order: 0.9113, energyPerSite: -1.7455 };
 
@@ -88,6 +88,22 @@ for (const [style, z] of [['sq', 4], ['tri', 6], ['hex', 3]]) {
         }
     });
 }
+
+test('wolff refuses a model whose bond energy is not Potts-like', () => {
+    class Spin1 extends LatticeModel {
+        constructor(lattice) { super(lattice); this.values = [-1, 0, 1]; }
+        pair(a, b) { return -a * b; }
+        site() { return 0; }
+        order() { return 0; }
+    }
+    assert.throws(() => wolff({}, { model: new Spin1(squareLattice({ nx: 4, ny: 4 })) }), /wolff/);
+});
+
+test('a model whose values do not fit the int8 state throws', () => {
+    const model = new IsingModel({ lattice: squareLattice({ nx: 4, ny: 4 }), J: 1 });
+    model.values = [-0.5, 0.5];
+    assert.throws(() => new LatticeSimulation({ model, sweep: () => {}, temperature: 1, state: new Array(16).fill(0.5) }), /integers/);
+});
 
 test('wolff refuses an antiferromagnetic coupling', () => {
     assert.throws(() => createLattice({ units: 'lj', lattice: { style: 'sq', nx: 8, ny: 8 }, model: { style: 'ising', J: -1 }, sweep: { style: 'wolff' }, temperature: 1 }), /wolff/);

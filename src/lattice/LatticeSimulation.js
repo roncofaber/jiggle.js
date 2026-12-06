@@ -12,6 +12,7 @@ export class LatticeSimulation {
         this.random  = rng.random;
         this._sweep  = sweep;
         const n = this.lattice.count;
+        if (!model.values.every(v => Number.isInteger(v) && v >= -128 && v <= 127)) throw new RangeError(`LatticeSimulation: model values must be integers from -128 to 127 (the state is an Int8Array), got ${model.values.join(', ')}`);
         this.state = new Int8Array(n);
         if (state) {
             if (state.length !== n) throw new RangeError(`LatticeSimulation: state needs ${n} entries, got ${state.length}`);

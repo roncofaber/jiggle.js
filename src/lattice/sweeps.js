@@ -43,14 +43,16 @@ export function kawasaki() {
     };
 }
 
-// Wolff clusters grow over bonds alone, with p = 1 - exp(-(pair(a, b) - pair(a, a))/kT); the flip is then accepted
+// Wolff clusters grow over bonds alone (the model's pair must be Potts-like and its propose symmetric), with p = 1 - exp(-(pair(a, b) - pair(a, a))/kT); the flip is then accepted
 // with the Metropolis probability of the site energies, which keeps fields and the bias exact. One sweep is a fixed
 // number of clusters: stopping once the flipped sites reach N would sample size-biased states.
 export function wolff({ clusters = 1 }, { model }) {
     positiveInt("sweep 'wolff' clusters", clusters);
-    if (!model.clusterMoves) throw new RangeError(`sweep 'wolff' needs a model with cluster moves (ising, potts), not ${model.constructor.name}`);
-    const [a, b] = model.values;
-    if (model.pair(a, b) - model.pair(a, a) < 0) throw new RangeError("sweep 'wolff' needs a ferromagnetic coupling (J >= 0)");
+    const { values } = model, same = model.pair(values[0], values[0]), other = model.pair(values[0], values[1]);
+    for (const a of values) for (const b of values) {
+        if (model.pair(a, b) !== (a === b ? same : other)) throw new RangeError(`sweep 'wolff' needs a bond energy that depends only on whether the two states match (ising, potts); ${model.constructor.name} has pair(${a}, ${b}) = ${model.pair(a, b)}`);
+    }
+    if (other < same) throw new RangeError("sweep 'wolff' needs a ferromagnetic coupling (J >= 0)");
     const n = model.lattice.count;
     const mark = new Int32Array(n), members = new Int32Array(n);
     let stamp = 0;

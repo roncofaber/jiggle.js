@@ -10,7 +10,6 @@ export class IsingModel extends LatticeModel {
         this.J = J;
         this.h = h;
         this.values = [-1, 1];
-        this.clusterMoves = true;
     }
 
     pair(a, b) { return -this.J * a * b; }
