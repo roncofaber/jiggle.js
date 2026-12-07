@@ -26,6 +26,20 @@ export class SpecialPairs {
         this.levels   = Uint8Array.from(levels);
     }
 
+    // The same layout from per-atom rows: rows[i] a Map from partner to level, or empty for atoms with none.
+    static fromRows(count, rows) {
+        const start = new Int32Array(count + 1);
+        for (let a = 0; a < count; a++) start[a + 1] = start[a] + (rows[a]?.size ?? 0);
+        const partners = new Int32Array(start[count]), levels = new Uint8Array(start[count]);
+        for (let a = 0; a < count; a++) {
+            let k = start[a];
+            for (const [b, level] of rows[a] ?? []) { partners[k] = b; levels[k++] = level; }
+        }
+        const s = Object.create(SpecialPairs.prototype);
+        s.count = count; s.start = start; s.partners = partners; s.levels = levels;
+        return s;
+    }
+
     // Three weights from 0 to 1 for the 1-2, 1-3 and 1-4 levels.
     static checkWeights(where, w) {
         if (!Array.isArray(w) || w.length !== 3 || w.some(v => !Number.isFinite(v) || v < 0 || v > 1))

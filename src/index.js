@@ -7,6 +7,7 @@ export { ParticleStore }      from './core/ParticleStore.js';
 export { SimulationClock }    from './core/SimulationClock.js';
 export { SpecialPairs }       from './core/SpecialPairs.js';
 export { TermTable }          from './core/TermTable.js';
+export { Topology }           from './core/Topology.js';
 export { Force }              from './force/Force.js';
 export { BondedForce }        from './force/BondedForce.js';
 

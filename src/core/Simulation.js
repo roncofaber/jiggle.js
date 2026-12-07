@@ -7,6 +7,7 @@ import { jitteredGrid }      from '../utils/placement.js';
 import { Group }             from './Group.js';
 import { Constraint }        from '../constrain/Constraint.js';
 import { EnergyLedger }      from './EnergyLedger.js';
+import { Topology }          from './Topology.js';
 import { AtomSet }           from '../integrate/AtomSet.js';
 import { BAOABIntegrator }   from '../integrate/BAOABIntegrator.js';
 import { LangevinThermostat } from '../thermostat/LangevinThermostat.js';
@@ -50,6 +51,7 @@ export class Simulation {
         this._topologyStale  = true;
         this._seen           = { count: -1, vx: null, sets: 0 };
         this.store           = new ParticleStore(Math.max(count, 32));
+        this.topology        = new Topology(this);
         for (let i = 0; i < count; i++) this.store.add(this._mkDesc());
     }
 
