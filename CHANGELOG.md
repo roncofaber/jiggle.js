@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-07
+
 ### Added
 - `dist/jiggle.esm.min.js`, the ESM build minified, with its source map `dist/jiggle.esm.min.js.map`.
 - `createSystem` `dielectric`, as LAMMPS `dielectric`: a relative permittivity dividing every Coulomb interaction, for implicit solvent.
