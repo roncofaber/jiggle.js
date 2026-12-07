@@ -1218,6 +1218,8 @@ export class TermTable {
     /** The index of the term on these atoms in order or reversed (a bond either way, an angle with its ends swapped), or -1. */
     find(atoms: ArrayLike<number>): number;
     termsOf(i: number): number[];
+    /** The number of terms atom i is in. */
+    countOf(i: number): number;
     /** Atom from becomes to; atom to must have no terms. */
     renumber(from: number, to: number): void;
     /** Removes and returns the terms of atom i. */
@@ -1274,7 +1276,8 @@ export class Topology {
     special(): SpecialPairs | null;
     /** The current index of the atom with this store.id, or -1. */
     indexOf(id: number): number;
-    partners(i: number): number[];
+    /** The atoms bonded to i; with out, into that array (emptied first), allocating nothing. */
+    partners(i: number, out?: number[]): number[];
     bondCount(i: number): number;
     has(kind: 'bond' | 'angle', ...atoms: number[]): boolean;
     terms(kind: 'bond' | 'angle', i: number): { type: string; atoms: number[] }[];

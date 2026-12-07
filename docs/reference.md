@@ -199,7 +199,7 @@ Built with an explicit list, a bonded force keeps a private table, and its field
 | `table.kind`, `arity`, `count`, `version` | Bond tables have arity 2, angle tables arity 3 with the vertex in the middle |
 | `table.atoms`, `table.type` | Flat `Int32Array`s: the atoms of term `t` at `atoms[t * arity ...]` and its type index at `type[t]`; valid below `count` |
 | `table.add(type, atoms)`, `removeAt(t)` | Add a term, or swap-remove one (the last term takes index `t`) |
-| `table.find(atoms)`, `termsOf(i)` | The index of the term on those atoms (a bond in either order, an angle with its vertex in the middle), or -1; the terms an atom is in |
+| `table.find(atoms)`, `termsOf(i)`, `countOf(i)` | The index of the term on those atoms (a bond in either order, an angle with its vertex in the middle), or -1; the terms an atom is in (a copy); their number |
 | `table.renumber(from, to)`, `removeAtom(i)` | What atom removal uses: atom `from` becomes `to`, and the terms of an atom are removed |
 
 A `ConstantPotential` also has `resolve(store, sim)`, which solves the electrode charges for the present positions, charges and topology at once, keeping a `'thermo'` mode's charge instead of stepping its thermostat; a transaction with `{ energy: true }` calls it. `saveState()` and `restoreState(state)` keep and put back the solver's whole state, which a rolled-back energy transaction uses so that the next steps are as if it had never begun. A transaction finds the solvers as the forces with `resolve` (and `gold`, the indices of the atoms whose charges they set).

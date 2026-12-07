@@ -84,6 +84,8 @@ export class TermTable {
 
     termsOf(i) { return (this._inc[i] ?? []).slice(); }
 
+    countOf(i) { return this._inc[i]?.length ?? 0; }
+
     // Atom index `from` becomes `to`; atom `to` must have no terms left.
     renumber(from, to) {
         if (from === to) return;

@@ -34,6 +34,8 @@ export class Topology {
         this._rigidAtoms    = 0;
         this._snapshot      = null;
         this._compiled      = { key: -1, count: -1 };
+        this._find          = { bond: [0, 0], angle: [0, 0, 0] };
+        this._near1         = [];
         this._clock         = 0;
         this._specialKey    = 0;
         this._speciesKey    = 0;
@@ -99,18 +101,29 @@ export class Topology {
         this._idsNext = nextId;
     }
 
-    partners(i) {
-        const b = this.tables.bond, out = [];
-        for (const t of b.termsOf(i)) {
-            const j = b.atoms[2 * t] === i ? b.atoms[2 * t + 1] : b.atoms[2 * t];
-            if (!out.includes(j)) out.push(j);
+    // With out, into it (emptied first), which allocates nothing.
+    partners(i, out = []) {
+        const b = this.tables.bond, A = b.atoms, l = b._inc[i];
+        let n = 0;
+        if (l) for (let k = 0; k < l.length; k++) {
+            const t = l[k], j = A[2 * t] === i ? A[2 * t + 1] : A[2 * t];
+            let m = 0;
+            while (m < n && out[m] !== j) m++;
+            if (m === n) out[n++] = j;
         }
+        if (out.length !== n) out.length = n;
         return out;
     }
 
-    bondCount(i) { return this.tables.bond.termsOf(i).length; }
+    bondCount(i) { return this.tables.bond.countOf(i); }
 
-    has(kind, ...atoms) { return this.tables[kind].find(atoms) >= 0; }
+    has(kind, a, b, c) {
+        const atoms = this._find[kind];
+        if (!atoms) return this.tables[kind].find([a, b, c]) >= 0;
+        atoms[0] = a; atoms[1] = b;
+        if (atoms.length > 2) atoms[2] = c;
+        return this.tables[kind].find(atoms) >= 0;
+    }
 
     terms(kind, i) {
         const table = this.tables[kind], n = table.arity, names = this._types[kind].names;
@@ -345,7 +358,7 @@ export class Topology {
         let front = [...near];
         for (let d = 1; d <= 3 && front.length; d++) {
             const next = [];
-            for (const b of front) for (const c of this.partners(b)) if (!near.has(c)) { near.add(c); next.push(c); }
+            for (const b of front) for (const c of this.partners(b, this._near1)) if (!near.has(c)) { near.add(c); next.push(c); }
             front = next;
         }
         return near;
@@ -357,7 +370,7 @@ export class Topology {
     }
 
     _row(a) {
-        const row = specialRow(a, b => this.partners(b), this._rigid[a]);
+        const row = specialRow(a, b => this.partners(b, this._near1), this._rigid[a]);
         return row.size ? row : undefined;
     }
 }
