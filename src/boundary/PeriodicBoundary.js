@@ -8,8 +8,11 @@ export class PeriodicBoundary {
     }
 
     applyPosition(store, i, sim) {
-        store.x[i] = ((store.x[i] % sim.width)  + sim.width)  % sim.width;
-        store.y[i] = ((store.y[i] % sim.height) + sim.height) % sim.height;
+        const x = store.x[i], y = store.y[i];
+        store.x[i] = ((x % sim.width)  + sim.width)  % sim.width;
+        store.y[i] = ((y % sim.height) + sim.height) % sim.height;
+        if (store.x[i] !== x) store.imageX[i] += Math.round((x - store.x[i]) / sim.width);
+        if (store.y[i] !== y) store.imageY[i] += Math.round((y - store.y[i]) / sim.height);
     }
 
     // Returns a reused Float64Array - read immediately, do not store the reference.

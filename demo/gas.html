@@ -27,7 +27,7 @@
 <a class="back" href="index.html">← demos</a>
 
 <script type="module">
-import { Simulation, ThermalForce, LJForce, CanvasRenderer, ReflectiveBoundary, SimulationClock }
+import { Simulation, LangevinThermostat, LJForce, CanvasRenderer, ReflectiveBoundary, SimulationClock }
     from '../src/index.js';
 import { fullscreenCanvas, statsOverlay } from './demo.js';
 
@@ -45,8 +45,8 @@ const sim = Simulation.fromMixture(
 );
 
 const lj      = new LJForce({ species: { Ar: { epsilon: 0.238, sigma: SIGMA } }, cutoff: 12 });
-const thermal = new ThermalForce({ temperature: 800, gamma: 0.002 });
-sim.addForce(lj).addForce(thermal);
+const thermal = new LangevinThermostat({ temperature: 800, gamma: 0.002 });
+sim.addForce(lj).addThermostat(thermal);
 
 // ── Renderer ──────────────────────────────────────────────────────────
 const scale = Math.min(window.innerWidth / simW, window.innerHeight / simH) * 0.92;

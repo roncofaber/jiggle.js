@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-    Simulation, ParticleStore, CellGrid, LJForce, ThermalForce, BerendsenForce,
-    NoseHooverForce, PeriodicBoundary, SlabBoundary, MouseForce, MorseForce, KB, FORCE_CONV,
+    Simulation, ParticleStore, CellGrid, LJForce, LangevinThermostat, BerendsenForce,
+    NoseHooverForce, PeriodicBoundary, SlabBoundary, AbsorbingBoundary, MouseForce, MorseForce, KB, FORCE_CONV,
+    createSystem, createRng,
 } from '../src/index.js';
 
 const originalRandom = Math.random;
@@ -270,7 +271,7 @@ test('Langevin thermostat: temperature relaxes to the target', () => {
         [{ species: 'A', count: 60 }],
         { width: 200, height: 200, dt: 1 },
     );
-    sim.addForce(new ThermalForce({ temperature: 300, gamma: 0.05 }));
+    sim.addThermostat(new LangevinThermostat({ temperature: 300, gamma: 0.05 }));
     for (let s = 0; s < 2000; s++) sim.step();
     const T = sim.temperature();
     assert.ok(T > 180 && T < 460, `temperature ${T} K outside the fluctuation band`);
@@ -325,7 +326,7 @@ test('Simulation: fixed particles do not move under forces and Langevin', () => 
     sim.store.add({ x: 25, y: 25, mass: 197, species: 'A', fixed: true });
     sim.store.add({ x: 28, y: 25, mass: 18, species: 'A' });
     sim.addForce(new LJForce({ species: { A: { epsilon: 1, sigma: 3 } } }))
-       .addForce(new ThermalForce({ temperature: 300, gamma: 0.1 }));
+       .addThermostat(new LangevinThermostat({ temperature: 300, gamma: 0.1 }));
     for (let k = 0; k < 500; k++) sim.step();
     assert.equal(sim.store.x[0], 25);
     assert.equal(sim.store.y[0], 25);
@@ -353,7 +354,7 @@ function ljPair(skin) {
     const sim = new Simulation({ count: 0, width: 60, height: 40, dt: 1, boundary: new SlabBoundary() });
     for (let i = 0; i < 160; i++) sim.store.add({ x: Math.random() * 60, y: Math.random() * 40, species: 'A', mass: 20 });
     const lj = new LJForce({ species: { A: { epsilon: 0.05, sigma: 3 } }, skin });
-    sim.addForce(lj).addForce(new ThermalForce({ temperature: 300, gamma: 0.05 }));
+    sim.addForce(lj).addThermostat(new LangevinThermostat({ temperature: 300, gamma: 0.05 }));
     const step = () => { Math.random = rng; sim.step(); };
     return { sim, lj, step };
 }
@@ -458,4 +459,49 @@ test('a per-atom property keeps its values as the store grows and swap-removes',
     assert.deepEqual([...store.properties.w.subarray(0, store.count)], [0.5, 0.5, 0.5, 0.5]);
     assert.throws(() => store.addProperty('spin'), /spin/);
     assert.throws(() => store.addProperty('charge'), /charge/);
+});
+
+const argonFluid = extra => createSystem({
+    box: { width: 60, height: 60 }, forceField: { Ar: { mass: 39.95, epsilon: 0.238, sigma: 3.4 } }, atoms: { Ar: 100 },
+    pair: { style: 'lj/cut', cutoff: 8.5 }, velocity: { temperature: 120 }, seed: 2, timestep: 1, ...extra,
+});
+
+test('Langevin keeps an ideal gas at temperature', () => {
+    const rng = createRng(3), sim = new Simulation({ width: 100, height: 100, rng });
+    for (let i = 0; i < 200; i++) sim.addParticle({ x: 100 * rng.random(), y: 100 * rng.random(), mass: 18 });
+    sim.addThermostat(new LangevinThermostat({ temperature: 300, gamma: 0.05 }));
+    let sum = 0;
+    for (let k = 0; k < 4000; k++) { sim.step(); if (k >= 2000) sum += sim.temperature(); }
+    assert.ok(Math.abs(sum / 2000 / 300 - 1) < 0.03, `mean temperature ${sum / 2000} K`);
+});
+
+test('heat tallies the energy the thermostat exchanged', () => {
+    const sim = argonFluid({ fixes: [{ style: 'langevin', temperature: 300, damp: 100 }] });
+    const c0 = sim.energy().conserved;
+    let kin = 0;
+    for (let k = 0; k < 2000; k++) { sim.step(); kin += sim.energy().kinetic; }
+    const e = sim.energy();
+    assert.ok(Math.abs(e.heat) > 0.1 * kin / 2000, `heat ${e.heat} too small to test the tally`);
+    assert.ok(Math.abs(e.conserved - c0) < 0.01 * kin / 2000, `conserved drifted ${e.conserved - c0} kcal/mol`);
+});
+
+test('an absorbing boundary removes atoms while a thermostat on a group runs', () => {
+    const rng = createRng(4), sim = new Simulation({ width: 100, height: 100, rng, boundary: new AbsorbingBoundary() });
+    for (let i = 0; i < 100; i++) sim.addParticle({ x: 10 + 80 * rng.random(), y: 10 + 80 * rng.random(), vx: 0.2, mass: 18 });
+    const group = sim.addGroup('first', Array.from({ length: 50 }, (_, i) => i));
+    sim.addThermostat(new LangevinThermostat({ temperature: 300, gamma: 0.001, group: 'first' }));
+    for (let k = 0; k < 300; k++) sim.step();
+    const { x, y, count } = sim.store;
+    assert.ok(count > 0 && count < 100, `${count} atoms left`);
+    for (let i = 0; i < count; i++) assert.ok(x[i] >= 0 && x[i] <= 100 && y[i] >= 0 && y[i] <= 100);
+    assert.ok(group.size > 0 && group.size < 50);
+    assert.ok(group.indices.every(i => i < count));
+});
+
+test('velocity Verlet conserves energy', () => {
+    const sim = argonFluid({ integrator: 'verlet', timestep: 0.5, fixes: [{ style: 'langevin', temperature: 300, damp: 100 }] });
+    const e0 = sim.energy().total;
+    let kin = 0;
+    for (let k = 0; k < 2000; k++) { sim.step(); kin += sim.energy().kinetic; }
+    assert.ok(Math.abs(sim.energy().total - e0) < 1e-4 * kin / 2000, `drift ${sim.energy().total - e0} kcal/mol`);
 });

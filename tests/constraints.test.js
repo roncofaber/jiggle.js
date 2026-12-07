@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-    Simulation, GroupRecenter, LJForce, ThermalForce, SlabBoundary,
+    Simulation, GroupRecenter, LJForce, LangevinThermostat, SlabBoundary,
 } from '../src/index.js';
 
 test('GroupRecenter holds the COM within 1e-6 Å over 10^4 steps', () => {
@@ -22,7 +22,7 @@ test('GroupRecenter holds the COM within 1e-6 Å over 10^4 steps', () => {
     }
     const recenter = new GroupRecenter({ indices });
     sim.addForce(new LJForce({ species: { Au: { epsilon: 5.29, sigma: 1.35 } } }))
-       .addForce(new ThermalForce({ temperature: 300, gamma: 0.01 }))
+       .addThermostat(new LangevinThermostat({ temperature: 300, gamma: 0.01 }))
        .addConstraint(recenter);
 
     for (let step = 0; step < 10000; step++) {

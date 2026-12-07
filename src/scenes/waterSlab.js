@@ -7,7 +7,8 @@ import { FiniteFieldForce }   from '../fix/FiniteFieldForce.js';
 import { PeriodicBoundary }   from '../boundary/PeriodicBoundary.js';
 import { PackedPairForce }    from '../pair/PackedPairForce.js';
 import { ConstantPotential }  from '../fix/ConstantPotential.js';
-import { ThermalForce }       from '../fix/ThermalForce.js';
+import { LangevinThermostat } from '../thermostat/LangevinThermostat.js';
+import { AtomSet }            from '../integrate/AtomSet.js';
 import { SlabBoundary }       from '../boundary/SlabBoundary.js';
 import { RollingProfile }     from '../compute/RollingProfile.js';
 import { TIP3P, WATER_SLAB_FF } from './forcefields.js';
@@ -199,7 +200,7 @@ export function createWaterSlab({
     const pairs = new PackedPairForce({
         kernel: coulomb, ljCutoff, skin, shellEvery, ljType, ljTypes: LJ_TYPES, ljPairs, molId, alwaysCharged, anchored,
     });
-    const thermostat = new ThermalForce({ temperature, gamma: ionGamma, rng });
+    const thermostat = new LangevinThermostat({ temperature, gamma: ionGamma, rng });
     const meanX = list => list.reduce((t, i) => t + store.x[i], 0) / list.length;
     const cpm = chargeMode !== 'uniform'
         ? new ConstantPotential({
@@ -346,7 +347,9 @@ export function createWaterSlab({
     const thermalizeVelocities = () => {
         const dtT = sim.dt * thermostatEvery, kBT = KB * thermostat.temperature * FORCE_CONV;
         if (state.thermostat === 'langevin') {
-            thermostat.apply(store, { dt: dtT, _fconv: FORCE_CONV });
+            const free = [];
+            for (let i = 0; i < nPoint; i++) if (!fixed[i]) free.push(i);
+            thermostat.apply(new AtomSet(store, free).channels(), dtT);
             const c1 = Math.exp(-state.gamma * dtT), g = 1 - c1 * c1;
             const sv = Math.sqrt(g * kBT / M), sw = Math.sqrt(g * kBT / Iz);
             for (let b = 0; b < nW; b++) {

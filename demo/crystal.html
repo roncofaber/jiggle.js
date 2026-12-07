@@ -27,7 +27,7 @@
 <a class="back" href="index.html">← demos</a>
 
 <script type="module">
-import { Simulation, ThermalForce, LJForce, CanvasRenderer, PeriodicBoundary, SimulationClock }
+import { Simulation, LangevinThermostat, LJForce, CanvasRenderer, PeriodicBoundary, SimulationClock }
     from '../src/index.js';
 import { fullscreenCanvas, statsOverlay } from './demo.js';
 
@@ -52,8 +52,8 @@ const sim = Simulation.fromGrid(COLS, ROWS, {
 sim.dt = 0.5;   // fs — small step for stability at high density
 
 const lj      = new LJForce({ species: { Ar: { epsilon: 0.238, sigma: SIGMA } }, cutoff: 12 });
-const thermal = new ThermalForce({ temperature: 10, gamma: 0.05 });
-sim.addForce(lj).addForce(thermal);
+const thermal = new LangevinThermostat({ temperature: 10, gamma: 0.05 });
+sim.addForce(lj).addThermostat(thermal);
 
 // ── Renderer ──────────────────────────────────────────────────────────
 const scale = Math.min(window.innerWidth / simW, window.innerHeight / simH) * 0.92;

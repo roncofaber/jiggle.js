@@ -90,7 +90,8 @@ export function electrodeModes({ sim, store, electrodes, back, anchored = null }
             oneOf('electrode mode', mode, ELECTRODE_MODES);
             for (const constraint of constraints) sim.removeConstraint(constraint);
             constraints = [];
-            for (const i of gold) { store.fixed[i] = 0; if (anchored) anchored[i] = 0; }
+            sim.setFixed(gold, false);
+            if (anchored) for (const i of gold) anchored[i] = 0;
             if (mode === 'recenter') {
                 for (const indices of [electrodes.left, electrodes.right]) {
                     const constraint = new GroupRecenter({ indices });
@@ -100,7 +101,7 @@ export function electrodeModes({ sim, store, electrodes, back, anchored = null }
                 return;
             }
             for (const i of mode === 'frozen' ? gold : back) {
-                store.fixed[i] = 1; store.vx[i] = 0; store.vy[i] = 0;
+                sim.setFixed(i, true);
                 if (anchored) anchored[i] = 1;
             }
         },

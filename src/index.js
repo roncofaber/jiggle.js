@@ -40,7 +40,16 @@ export { HarmonicAngleForce } from './angle/HarmonicAngleForce.js';
 export { GroupRecenter }      from './constrain/GroupRecenter.js';
 
 // fix
-export { ThermalForce }       from './fix/ThermalForce.js';
+export { Integrator }         from './integrate/Integrator.js';
+export { BAOABIntegrator }    from './integrate/BAOABIntegrator.js';
+export { VelocityVerletIntegrator } from './integrate/VelocityVerletIntegrator.js';
+export { IntegrableSet }      from './integrate/IntegrableSet.js';
+export { AtomSet }            from './integrate/AtomSet.js';
+export { Channel }            from './integrate/Channel.js';
+export { Group }              from './core/Group.js';
+export { EnergyLedger }       from './core/EnergyLedger.js';
+export { Thermostat }         from './thermostat/Thermostat.js';
+export { LangevinThermostat } from './thermostat/LangevinThermostat.js';
 export { BerendsenForce }     from './fix/BerendsenForce.js';
 export { AndersenForce }      from './fix/AndersenForce.js';
 export { NoseHooverForce }    from './fix/NoseHooverForce.js';

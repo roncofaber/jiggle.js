@@ -4,16 +4,24 @@ import { FORCE_CONV, KB, createUnits } from '../utils/units.js';
 import { createRng }         from '../utils/random.js';
 import { rejectUnknown }     from '../utils/validate.js';
 import { jitteredGrid }      from '../utils/placement.js';
+import { Group }             from './Group.js';
+import { EnergyLedger }      from './EnergyLedger.js';
+import { AtomSet }           from '../integrate/AtomSet.js';
+import { BAOABIntegrator }   from '../integrate/BAOABIntegrator.js';
 
-const SIM_OPTIONS = ['count', 'width', 'height', 'boundary', 'maxSpeed', 'dt', 'rng', 'units'];
+const SIM_OPTIONS = ['count', 'width', 'height', 'boundary', 'maxSpeed', 'dt', 'rng', 'units', 'integrator'];
 const MIXTURE_OPTIONS = ['width', 'height', 'boundary', 'dt', 'maxSpeed', 'rng'];
 const MIXTURE_GROUP = ['species', 'count', 'radius', 'radiusMin', 'radiusMax', 'radiusSampler', 'mass'];
 
 
+// The state of a simulation and the parts that act on it: the atoms (store), the boundary, forces, integrable sets,
+// thermostats, constraints, groups, hooks and the energy ledger. The integrator (BAOAB by default) owns the order in
+// which the parts run; step() delegates to it. Atoms that are fixed or owned by another set are not integrated; every
+// other atom belongs to a default AtomSet, rebuilt whenever the topology changes.
 export class Simulation {
     constructor(options = {}) {
         rejectUnknown('Simulation', options, SIM_OPTIONS);
-        const { count = 0, width = 800, height = 600, boundary = new PeriodicBoundary(), maxSpeed = 50, dt = 1, rng = createRng(), units = 'real' } = options;
+        const { count = 0, width = 800, height = 600, boundary = new PeriodicBoundary(), maxSpeed = 50, dt = 1, rng = createRng(), units = 'real', integrator = new BAOABIntegrator() } = options;
         this.units           = createUnits(units); // the style energy() and temperature() report in; everything else is internal real
         this.rng             = rng;
         this.width           = width;
@@ -24,8 +32,21 @@ export class Simulation {
         this._fconv          = FORCE_CONV;
         this.forces          = [];
         this.constraints     = [];
+        this.thermostats     = [];
+        this.groups          = new Map();
+        this.hooks           = { postForce: [], endOfStep: [] };
+        this.ledger          = new EnergyLedger();
+        this.integrator      = integrator;
+        this.timeFs          = 0;
+        this.stats           = { speedCaps: 0, omegaCaps: 0, bodyResets: 0 };
+        this.sets            = [];
+        this.topologyVersion = 0;
         this.zeroCOMVelocity = false; // subtract COM drift every step (only meaningful without periodic boundaries)
         this._forcesStale    = true;
+        this._userSets       = [];
+        this._atoms          = null;
+        this._topologyStale  = true;
+        this._seen           = { count: -1, vx: null };
         this.store           = new ParticleStore(Math.max(count, 32));
         for (let i = 0; i < count; i++) this.store.add(this._mkDesc());
     }
@@ -115,6 +136,18 @@ export class Simulation {
     addParticle(descriptor) {
         this.store.add(descriptor);
         this._forcesStale = true;
+        this._topologyStale = true;
+        return this;
+    }
+
+    // Fixes or frees atom i (or each of an array of indices); a fixed atom keeps zero velocity and is not integrated.
+    setFixed(indices, on = true) {
+        const { fixed, vx, vy } = this.store;
+        for (const i of typeof indices === 'number' ? [indices] : indices) {
+            fixed[i] = on ? 1 : 0;
+            if (on) { vx[i] = 0; vy[i] = 0; }
+        }
+        this._topologyStale = true;
         return this;
     }
 
@@ -123,10 +156,101 @@ export class Simulation {
         const last = this.store.count - 1;
         // Forces first: a bonded force refuses by throwing, before any constraint has renumbered its indices.
         for (const f of this.forces) f.onRemove?.(index, last, this.store);
+        for (const set of this._userSets) set.onRemove(index, last, this.store);
         for (const c of this.constraints) c.onRemove?.(index, last, this.store);
+        for (const g of this.groups.values()) g.onRemove(index, last);
         this.store.remove(index);
         this._forcesStale = true;
+        this._topologyStale = true;
         return this;
+    }
+
+    // ── Integrable sets, thermostats, groups and hooks ─────────────────
+
+    addSet(set) {
+        this._userSets.push(set);
+        this._topologyStale = true;
+        this._forcesStale = true;
+        return this;
+    }
+
+    removeSet(set) {
+        this._userSets = this._userSets.filter(s => s !== set);
+        this._topologyStale = true;
+        return this;
+    }
+
+    addThermostat(thermostat) {
+        this.thermostats.push(thermostat);
+        return this;
+    }
+
+    removeThermostat(thermostat) {
+        if (this.thermostats.includes(thermostat)) this.ledger.retire(thermostat);
+        this.thermostats = this.thermostats.filter(t => t !== thermostat);
+        return this;
+    }
+
+    addGroup(name, indices) {
+        const group = new Group(name, indices);
+        this.groups.set(name, group);
+        this.topologyVersion++;
+        return group;
+    }
+
+    markTopologyStale() {
+        this._topologyStale = true;
+        return this;
+    }
+
+    // Rebuilds the default atom set when the topology changed: atoms added, removed or fixed, sets added, or the store
+    // grown. Integrators call it at the start of a step and after a boundary removes atoms.
+    refresh() {
+        const store = this.store;
+        if (!this._topologyStale && this._seen.count === store.count && this._seen.vx === store.vx) return;
+        const owned = new Uint8Array(store.count);
+        for (const set of this._userSets) for (let i = 0; i < store.count; i++) if (set.owns(i)) owned[i] = 1;
+        const free = [];
+        for (let i = 0; i < store.count; i++) if (!store.fixed[i] && !owned[i]) free.push(i);
+        this._atoms = new AtomSet(store, free);
+        this.sets = [this._atoms, ...this._userSets];
+        this._topologyStale = false;
+        this._seen = { count: store.count, vx: store.vx };
+        this.topologyVersion++;
+    }
+
+    computeForces(context = {}) {
+        this.store.resetForces();
+        for (const force of this.forces) {
+            if (force.enabled === false || force.isLangevin) continue;
+            force.apply(this.store, this, context);
+        }
+        for (const hook of this.hooks.postForce) hook(this);
+        for (const set of this.sets) set.gatherForces(this);
+        this._forcesStale = false;
+    }
+
+    // Subtracts the centre-of-mass velocity and the rigid rotation about the centre of mass of the free atoms.
+    removeDrift() {
+        const { x, y, vx, vy, mass } = this.store, idx = this._atoms?.indices ?? [];
+        if (!idx.length) return;
+        let px = 0, py = 0, M = 0;
+        for (const i of idx) { px += mass[i] * vx[i]; py += mass[i] * vy[i]; M += mass[i]; }
+        const vcx = px / M, vcy = py / M;
+        for (const i of idx) { vx[i] -= vcx; vy[i] -= vcy; }
+        let comX = 0, comY = 0;
+        for (const i of idx) { comX += mass[i] * x[i]; comY += mass[i] * y[i]; }
+        comX /= M; comY /= M;
+        let L = 0, I = 0;
+        for (const i of idx) {
+            const rx = x[i] - comX, ry = y[i] - comY;
+            L += mass[i] * (rx * vy[i] - ry * vx[i]);
+            I += mass[i] * (rx * rx + ry * ry);
+        }
+        if (I > 1e-12) {
+            const omega = L / I;
+            for (const i of idx) { vx[i] += omega * (y[i] - comY); vy[i] -= omega * (x[i] - comX); }
+        }
     }
 
     // ── Force management ──────────────────────────────────────────────
@@ -161,17 +285,15 @@ export class Simulation {
 
     // In amu Å²/fs², the integrator's internal units; energy() gives kcal/mol.
     kineticEnergy() {
-        const { vx, vy, mass, fixed, count } = this.store;
+        this.refresh();
         let ke = 0;
-        for (let i = 0; i < count; i++) {
-            if (fixed[i]) continue;
-            ke += 0.5 * mass[i] * (vx[i] * vx[i] + vy[i] * vy[i]);
-        }
+        for (const set of this.sets) ke += set.kinetic();
         return ke;
     }
 
-    // Kinetic, potential and total energy in the units style (kcal/mol for real). The potential sums every enabled
-    // force that has a potentialEnergy(store, sim); thermostat reservoirs are not included.
+    // Kinetic, potential and total energy in the units style (kcal/mol for real), and the ledger: heat the thermostats
+    // exchanged, work done by sites moved by code, and conserved = kinetic + potential - heat - work + reservoir, which
+    // stays constant up to integration error while epoch stays the same. The potential sums every enabled force.
     energy() {
         const kinetic = this.kineticEnergy() / FORCE_CONV;
         let potential = 0;
@@ -182,17 +304,22 @@ export class Simulation {
             else for (const v of Object.values(u)) if (typeof v === 'number') potential += v;
         }
         const e = v => this.units.toUser('energy', v);
-        return { kinetic: e(kinetic), potential: e(potential), total: e(kinetic + potential) };
+        const heat = this.ledger.heat(this.thermostats), work = this.ledger.work, reservoir = this.ledger.reservoir(this.thermostats);
+        return {
+            kinetic: e(kinetic), potential: e(potential), total: e(kinetic + potential),
+            heat: e(heat), work: e(work), conserved: e(kinetic + potential - heat - work + reservoir), epoch: this.ledger.epoch,
+        };
     }
 
     // Two per free particle, less the two of the total momentum, which is conserved only in a fully periodic
     // box with nothing pinned (forces that break it, such as a Langevin bath, are not detected).
     degreesOfFreedom() {
-        const { fixed, count } = this.store;
-        let n = 0;
-        for (let i = 0; i < count; i++) if (!fixed[i]) n++;
+        this.refresh();
+        let dof = 0;
+        for (const set of this.sets) for (const c of set.channels()) dof += c.dof;
+        const n = this._atoms.indices.length, count = this.store.count;
         const bc = this.boundary, momentum = !!(bc?.periodicX && bc?.periodicY) && n === count && n > 1;
-        return 2 * n - (momentum ? 2 : 0);
+        return dof - (momentum ? 2 : 0);
     }
 
     // Instantaneous temperature from 2D equipartition, KE = dof kBT / 2, in the units style (K for real).
@@ -206,26 +333,18 @@ export class Simulation {
     // Each component drawn from N(0, √(kBT/m)).  COM velocity is zeroed afterward
     // so the system starts with no bulk drift.
     initVelocities(temperature, rng = this.rng) {
+        this.refresh();
         const { vx, vy, mass, fixed, count } = this.store;
         const kBT = KB * temperature * FORCE_CONV; // amu·(Å/fs)²
-        for (let i = 0; i < count; i++) {
-            if (fixed[i]) { vx[i] = 0; vy[i] = 0; continue; }
-            const sig = Math.sqrt(kBT / mass[i]);
-            vx[i] = sig * rng.gaussian();
-            vy[i] = sig * rng.gaussian();
-        }
-        // subtract COM velocity
+        for (let i = 0; i < count; i++) if (fixed[i] && !this._userSets.some(s => s.owns(i))) { vx[i] = 0; vy[i] = 0; }
+        for (const set of this.sets) set.initVelocities(kBT, rng);
+        // subtract the free atoms' COM velocity
+        const idx = this._atoms.indices;
         let px = 0, py = 0, M = 0;
-        for (let i = 0; i < count; i++) {
-            if (fixed[i]) continue;
-            px += mass[i] * vx[i]; py += mass[i] * vy[i]; M += mass[i];
-        }
+        for (const i of idx) { px += mass[i] * vx[i]; py += mass[i] * vy[i]; M += mass[i]; }
         if (M > 0) {
             const vcx = px / M, vcy = py / M;
-            for (let i = 0; i < count; i++) {
-                if (fixed[i]) continue;
-                vx[i] -= vcx; vy[i] -= vcy;
-            }
+            for (const i of idx) { vx[i] -= vcx; vy[i] -= vcy; }
         }
         return this;
     }
@@ -242,128 +361,9 @@ export class Simulation {
         for (const c of this.constraints) c.onResize?.(sx, sy);
     }
 
-    // ── Step (BAOAB Langevin integrator) ─────────────────────────────
-    //
-    // B  v += ½ F/m            (half-kick, forces carried from previous step)
-    // A  x += ½ v              (half-drift)
-    // O  Ornstein-Uhlenbeck    (ThermalForce; isLangevin = true)
-    // A  x += ½ v  + boundary  (half-drift)
-    // [recompute conservative forces at new positions]
-    // B  v += ½ F/m            (half-kick)
-    //
-    // The first step, and the first after particles or forces change, evaluates the forces before the first B.
+    // ── Step ─────────────────────────────────────────────────────────
 
-    _computeForces(context) {
-        this.store.resetForces();
-        for (const force of this.forces) {
-            if (force.enabled === false || force.isLangevin) continue;
-            force.apply(this.store, this, context);
-        }
-        this._forcesStale = false;
-    }
-
-    step(context = {}) {
-        const store = this.store;
-        const { x, y, vx, vy, fx, fy, mass, fixed } = store;
-        const n     = store.count;
-        const dt    = this.dt;
-        const fconv = this._fconv;
-
-        if (this._forcesStale) this._computeForces(context);
-
-        // ── B: first half-kick ───────────────────────────────────────
-        for (let i = 0; i < n; i++) {
-            if (fixed[i]) { vx[i] = 0; vy[i] = 0; continue; }
-            vx[i] += 0.5 * dt * fconv * fx[i] / mass[i];
-            vy[i] += 0.5 * dt * fconv * fy[i] / mass[i];
-        }
-
-        // ── A: first half-drift ──────────────────────────────────────
-        for (let i = 0; i < n; i++) {
-            if (fixed[i]) continue;
-            x[i] += 0.5 * dt * vx[i];
-            y[i] += 0.5 * dt * vy[i];
-        }
-
-        // ── O: Langevin thermostat ───────────────────────────────────
-        for (const force of this.forces) {
-            if (force.enabled === false || !force.isLangevin) continue;
-            force.apply(store, this, context);
-        }
-
-        // ── A: second half-drift + boundary ──────────────────────────
-        for (let i = 0; i < n; i++) {
-            if (fixed[i]) continue;
-            x[i] += 0.5 * dt * vx[i];
-            y[i] += 0.5 * dt * vy[i];
-            this.boundary.applyPosition(store, i, this);
-        }
-
-        if (this.boundary.filterParticles) {
-            this.boundary.filterParticles(store, this);
-        }
-
-        // ── Recompute conservative forces at new positions ────────────
-        this._computeForces(context);
-
-        // ── B: second half-kick + guards ─────────────────────────────
-        const maxSpeed2 = this.maxSpeed * this.maxSpeed;
-        const n2 = store.count; // may differ after filterParticles
-        let nFree = 0;
-        for (let i = 0; i < n2; i++) {
-            if (fixed[i]) { vx[i] = 0; vy[i] = 0; continue; }
-            nFree++;
-            vx[i] += 0.5 * dt * fconv * fx[i] / mass[i];
-            vy[i] += 0.5 * dt * fconv * fy[i] / mass[i];
-
-            if (!isFinite(vx[i]) || !isFinite(vy[i])) { vx[i] = 0; vy[i] = 0; }
-
-            const s2 = vx[i] * vx[i] + vy[i] * vy[i];
-            if (s2 > maxSpeed2) {
-                const inv = this.maxSpeed / Math.sqrt(s2);
-                vx[i] *= inv; vy[i] *= inv;
-            }
-        }
-
-        // ── COM velocity + angular momentum removal ───────────────────
-        if (this.zeroCOMVelocity && nFree > 0) {
-            // 1. Linear momentum: subtract COM velocity
-            let px = 0, py = 0, M = 0;
-            for (let i = 0; i < n2; i++) {
-                if (fixed[i]) continue;
-                px += mass[i] * vx[i]; py += mass[i] * vy[i]; M += mass[i];
-            }
-            const vcx = px / M, vcy = py / M;
-            for (let i = 0; i < n2; i++) {
-                if (fixed[i]) continue;
-                vx[i] -= vcx; vy[i] -= vcy;
-            }
-
-            // 2. Angular momentum: subtract rigid-body rotation about COM
-            let comX = 0, comY = 0;
-            for (let i = 0; i < n2; i++) {
-                if (fixed[i]) continue;
-                comX += mass[i] * x[i]; comY += mass[i] * y[i];
-            }
-            comX /= M; comY /= M;
-            let L = 0, I = 0;
-            for (let i = 0; i < n2; i++) {
-                if (fixed[i]) continue;
-                const rx = x[i] - comX, ry = y[i] - comY;
-                L += mass[i] * (rx * vy[i] - ry * vx[i]);
-                I += mass[i] * (rx * rx   + ry * ry);
-            }
-            if (I > 1e-12) {
-                const omega = L / I;
-                for (let i = 0; i < n2; i++) {
-                    if (fixed[i]) continue;
-                    const rx = x[i] - comX, ry = y[i] - comY;
-                    vx[i] += omega * ry;
-                    vy[i] -= omega * rx;
-                }
-            }
-        }
-
-        for (const c of this.constraints) c.apply(this.store, this);
+    step() {
+        this.integrator.step(this);
     }
 }

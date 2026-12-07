@@ -9,9 +9,13 @@ import { rejectUnknown }       from '../utils/validate.js';
 import { createUnits }         from '../utils/units.js';
 import { pairStyle, fixStyle, pairStyleNames, fixStyleNames, positive } from './registry.js';
 import './builtinStyles.js';
+import { Thermostat }          from '../thermostat/Thermostat.js';
+import { BAOABIntegrator }     from '../integrate/BAOABIntegrator.js';
+import { VelocityVerletIntegrator } from '../integrate/VelocityVerletIntegrator.js';
 import { TERMS, findTermStyle, readTerms, readSpecial, specialPairs } from './topology.js';
 
-const TOP = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'bond', 'angle', 'bonds', 'angles', 'special', 'neighbor', 'velocity', 'fixes', 'seed', 'properties'];
+const TOP = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'bond', 'angle', 'bonds', 'angles', 'special', 'neighbor', 'velocity', 'fixes', 'seed', 'properties', 'integrator'];
+const INTEGRATORS = { baoab: BAOABIntegrator, verlet: VelocityVerletIntegrator };
 const BASE_SPECIES = { mass: 'mass', q: 'charge' };
 const ATOM_FIELDS = { x: 'length', y: 'length', vx: 'velocity', vy: 'velocity' };
 const BOUNDARIES = { 'p p': PeriodicBoundary, 'f p': SlabBoundary, 'f f': ReflectiveBoundary };
@@ -173,7 +177,7 @@ export function createSystem(input = {}) {
     const pairSpec = findPairStyle(input.pair);
     const termSpecs = { bond: findTermStyle('bond', input.bond, input.bonds), angle: findTermStyle('angle', input.angle, input.angles) };
     const {
-        units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed, bond, angle, bonds, angles, special, properties,
+        units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed, bond, angle, bonds, angles, special, properties, integrator = 'baoab',
     } = toInternal(input, u, pairSpec, termSpecs);
     if (!box || typeof box !== 'object') throw new RangeError('createSystem: box { width, height } is required');
     rejectUnknown('createSystem box', box, ['width', 'height']);
@@ -186,7 +190,9 @@ export function createSystem(input = {}) {
 
     const { species, pairs } = readForceField(forceField, pairSpec?.species ?? {});
     const rng = createRng(seed);
-    const sim = new Simulation({ width: box.width, height: box.height, boundary: makeBoundary(boundary), rng, units, ...(timestep !== undefined && { dt: timestep }) });
+    const Integrator = INTEGRATORS[integrator];
+    if (!Integrator) throw new RangeError(`createSystem: unknown integrator '${integrator}'; known: ${Object.keys(INTEGRATORS).join(', ')}`);
+    const sim = new Simulation({ width: box.width, height: box.height, boundary: makeBoundary(boundary), rng, units, integrator: new Integrator(), ...(timestep !== undefined && { dt: timestep }) });
     placeAtoms(sim, atoms, species, box, rng, addProperties(sim.store, properties));
     if ((bonds?.length || angles?.length) && !Array.isArray(atoms)) throw new RangeError('createSystem: bonds and angles need explicit atoms (an array), whose order gives the indices');
     const terms = {
@@ -207,9 +213,10 @@ export function createSystem(input = {}) {
         if (!spec) throw new RangeError(`createSystem: unknown fix style '${fix?.style}'; known: ${fixStyleNames().join(', ')}`);
         const { style, ...params } = fix;
         rejectUnknown(`createSystem fix '${style}'`, params, Object.keys(spec.keys));
-        const force = spec.make(params, { sim, rng, style });
-        force.enabled = true;
-        sim.addForce(force);
+        const part = spec.make(params, { sim, rng, style });
+        if (part instanceof Thermostat) { sim.addThermostat(part); continue; }
+        part.enabled = true;
+        sim.addForce(part);
     }
 
     if (velocity) setTemperature(sim, velocity);

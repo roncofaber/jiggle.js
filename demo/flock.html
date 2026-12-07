@@ -27,7 +27,7 @@
 <a class="back" href="index.html">← demos</a>
 
 <script type="module">
-import { Simulation, ThermalForce, FlockForce, CanvasRenderer, PeriodicBoundary, SimulationClock }
+import { Simulation, LangevinThermostat, FlockForce, CanvasRenderer, PeriodicBoundary, SimulationClock }
     from '../src/index.js';
 import { fullscreenCanvas, statsOverlay } from './demo.js';
 
@@ -42,8 +42,8 @@ const sim = Simulation.fromMixture(
 );
 
 const flock   = new FlockForce({ separationWeight: 0.002, alignmentWeight: 0.1, cohesionWeight: 0.0002 });
-const thermal = new ThermalForce({ temperature: 30, gamma: 0.02 });
-sim.addForce(flock).addForce(thermal);
+const thermal = new LangevinThermostat({ temperature: 30, gamma: 0.02 });
+sim.addForce(flock).addThermostat(thermal);
 
 // ── Custom particle drawing: oriented triangles ───────────────────────
 function drawBoid(ctx, p) {

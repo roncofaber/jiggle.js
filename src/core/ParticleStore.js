@@ -15,6 +15,8 @@ export class ParticleStore {
         this.mass    = new Float64Array(capacity);
         this.charge  = new Float64Array(capacity);
         this.fixed   = new Uint8Array(capacity);
+        this.imageX  = new Int32Array(capacity);   // box lengths each atom has wrapped through, as LAMMPS image flags
+        this.imageY  = new Int32Array(capacity);
         this.species = new Array(capacity).fill('');
         this.properties = {};
         this._props     = [];
@@ -46,6 +48,8 @@ export class ParticleStore {
         this.mass    = grow(this.mass);
         this.charge  = grow(this.charge);
         this.fixed   = grow(this.fixed);
+        this.imageX  = grow(this.imageX);
+        this.imageY  = grow(this.imageY);
         for (const { name } of this._props) this.properties[name] = grow(this.properties[name]);
         this.species.length = cap2;
         this.species.fill('', this._cap);
@@ -66,6 +70,8 @@ export class ParticleStore {
         this.mass[i]    = mass;
         this.charge[i]  = charge;
         this.fixed[i]   = fixed;
+        this.imageX[i]  = 0;
+        this.imageY[i]  = 0;
         this.species[i] = species;
         for (const { name, value } of this._props) this.properties[name][i] = descriptor[name] ?? value;
         return i;
@@ -85,6 +91,8 @@ export class ParticleStore {
         this.mass[i]    = this.mass[last];
         this.charge[i]  = this.charge[last];
         this.fixed[i]   = this.fixed[last];
+        this.imageX[i]  = this.imageX[last];
+        this.imageY[i]  = this.imageY[last];
         this.species[i] = this.species[last];
         for (const { name } of this._props) this.properties[name][i] = this.properties[name][last];
     }

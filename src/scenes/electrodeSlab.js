@@ -2,7 +2,7 @@ import { Simulation }            from '../core/Simulation.js';
 import { LJForce }               from '../pair/LJForce.js';
 import { ScreenedCoulomb2DForce } from '../pair/ScreenedCoulomb2DForce.js';
 import { ConstantPotential }     from '../fix/ConstantPotential.js';
-import { ThermalForce }          from '../fix/ThermalForce.js';
+import { LangevinThermostat }    from '../thermostat/LangevinThermostat.js';
 import { SlabBoundary }          from '../boundary/SlabBoundary.js';
 import { RollingProfile }        from '../compute/RollingProfile.js';
 import { createRng }             from '../utils/random.js';
@@ -66,7 +66,7 @@ export function createElectrodeSlab(options = {}) {
     const lj = new LJForce({ species: speciesOnly, overrides: ff.pairs, cutoff: ljCutoff, skin: ljSkin });
     const coulomb = new ScreenedCoulomb2DForce({ coupling, lambda });
     coulomb.probeRepulsionSkip = new Set([...electrodes.left, ...electrodes.right]);
-    const thermostat = new ThermalForce({ temperature, gamma, rng });
+    const thermostat = new LangevinThermostat({ temperature, gamma, rng });
     const meanX = list => list.reduce((t, i) => t + store.x[i], 0) / list.length;
     const cpm = chargeMode === 'potential'
         ? new ConstantPotential({
@@ -77,7 +77,7 @@ export function createElectrodeSlab(options = {}) {
         : null;
     sim.addForce(lj);
     if (cpm) sim.addForce(cpm);
-    sim.addForce(coulomb).addForce(thermostat);
+    sim.addForce(coulomb).addThermostat(thermostat);
 
     const profiles = {
         ions: new RollingProfile({

@@ -473,7 +473,7 @@
 
 <script type="module">
 import {
-    Simulation, ThermalForce, BerendsenForce, AndersenForce, NoseHooverForce,
+    Simulation, LangevinThermostat, BerendsenForce, AndersenForce, NoseHooverForce,
     LJForce, MouseForce, GravityForce, CanvasRenderer,
     AttractorForce, VortexForce, BoundaryForce, FlockForce,
     PeriodicBoundary, ReflectiveBoundary, AbsorbingBoundary, SimulationClock,
@@ -534,7 +534,7 @@ let speciesList = [
 let activeSpeciesIdx = 0;
 
 // ── Forces ────────────────────────────────────────────────────────────
-const thermal    = new ThermalForce({ temperature: 300, gamma: 0.01 });
+const thermal    = new LangevinThermostat({ temperature: 300, gamma: 0.01 });
 const berendsen  = new BerendsenForce({ temperature: 300, tau: 100 });
 const andersen   = new AndersenForce({ temperature: 300, nu: 0.01 });
 const noseHoover = new NoseHooverForce({ temperature: 300, tau: 100 });
@@ -705,7 +705,7 @@ function buildSim() {
         })),
         { width: boxW, height: boxH, dt: 1 }
     );
-    s.addForce(thermal).addForce(berendsen).addForce(andersen).addForce(noseHoover)
+    s.addThermostat(thermal).addForce(berendsen).addForce(andersen).addForce(noseHoover)
      .addForce(lj).addForce(mouse).addForce(gravity)
      .addForce(boundary_f).addForce(attractor).addForce(vortex).addForce(flock);
     s.initVelocities(thermal.temperature);

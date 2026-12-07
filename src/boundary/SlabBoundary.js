@@ -21,7 +21,9 @@ export class SlabBoundary {
             store.vx[i] = 0;
         }
         if (Number.isFinite(store.y[i])) {
-            store.y[i] = ((store.y[i] % sim.height) + sim.height) % sim.height;
+            const y = store.y[i];
+            store.y[i] = ((y % sim.height) + sim.height) % sim.height;
+            if (store.y[i] !== y) store.imageY[i] += Math.round((y - store.y[i]) / sim.height);
         } else {
             this.resets++;
             store.y[i] = sim.height / 2;

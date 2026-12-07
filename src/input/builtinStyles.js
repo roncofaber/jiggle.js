@@ -5,7 +5,7 @@ import { YukawaForce }      from '../pair/YukawaForce.js';
 import { SoftForce }        from '../pair/SoftForce.js';
 import { DSFKernel }        from '../pair/DSFKernel.js';
 import { CoulombPairForce } from '../pair/CoulombPairForce.js';
-import { ThermalForce }     from '../fix/ThermalForce.js';
+import { LangevinThermostat } from '../thermostat/LangevinThermostat.js';
 import { NoseHooverForce }  from '../fix/NoseHooverForce.js';
 import { BerendsenForce }   from '../fix/BerendsenForce.js';
 import { AndersenForce }    from '../fix/AndersenForce.js';
@@ -107,7 +107,7 @@ const thermostat = (keys, build) => ({
     },
 });
 
-registerFixStyle('langevin', thermostat({ temperature: 'temperature', damp: 'time' }, (f, { rng }) => new ThermalForce({ temperature: f.temperature, gamma: 1 / f.damp, rng })));
+registerFixStyle('langevin', thermostat({ temperature: 'temperature', damp: 'time' }, (f, { rng }) => new LangevinThermostat({ temperature: f.temperature, gamma: 1 / f.damp, rng })));
 registerFixStyle('nvt', thermostat({ temperature: 'temperature', damp: 'time' }, f => new NoseHooverForce({ temperature: f.temperature, tau: f.damp })));
 registerFixStyle('temp/berendsen', thermostat({ temperature: 'temperature', damp: 'time' }, f => new BerendsenForce({ temperature: f.temperature, tau: f.damp })));
 registerFixStyle('andersen', thermostat({ temperature: 'temperature', nu: 'frequency' }, (f, { rng }) => new AndersenForce({ temperature: f.temperature, nu: f.nu, rng })));
