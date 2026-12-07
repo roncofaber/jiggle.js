@@ -316,6 +316,8 @@ class Transaction {
         this._atoms(where, [i]);
         const sp = this._top._species.get(name);
         if (!sp) throw new RangeError(`${where}: unknown species '${name}'; defined: ${[...this._top._species.keys()].join(', ') || 'none'}`);
+        const body = this._body(i);
+        if (body && sp.mass !== store.mass[i]) throw new RangeError(`${where}: atom ${i} is a member of rigid body ${body.b}, whose mass the new species would change; dissolve the body first`);
         const old = { species: store.species[i], mass: store.mass[i], charge: store.charge[i] };
         store.species[i] = name;
         store.mass[i] = sp.mass;
@@ -352,6 +354,11 @@ class Transaction {
         if (differs(set.bodyMass, M) || differs(set.bodyInertia, I)) throw new RangeError(`${where}: the set's body mass or inertia differs from its template's sums, so its bodies cannot pass their momentum and energy to free atoms exactly`);
     }
 
+    _templateMass(where, set, i, p) {
+        const m = this._top.sim.store.mass[i], want = set.template[p].mass;
+        if (Math.abs(m - want) > 1e-12 * want) throw new RangeError(`${where}: atom ${i} has mass ${m}, template member ${p} has ${want}`);
+    }
+
     _keep(atoms) {
         const store = this._top.sim.store, keys = ['x', 'y', 'vx', 'vy', 'imageX', 'imageY', 'fixed'];
         const old = keys.map(k => atoms.map(i => store[k][i]));
@@ -368,6 +375,7 @@ class Transaction {
         if (rows.some(r => r !== rows[0]) || (rigid && (rows[0].length !== t || !rows[0].every(a => members.includes(a))))) {
             throw new RangeError(`${where}: the topology's same-body pairs do not match the members of body ${b}`);
         }
+        members.forEach((i, p) => this._templateMass(where, set, i, p));
         const restore = this._keep(members);
         set._place(b, top.sim);
         const removed = set.remove(b);
@@ -393,7 +401,7 @@ class Transaction {
             if (owner) throw new RangeError(`${where}: atom ${i} already belongs to ${store.body[i] >= 0 ? `rigid body ${store.body[i]}` : `a ${owner.constructor.name}`}`);
             const want = template[p].species;
             if (want !== undefined && store.species[i] !== want) throw new RangeError(`${where}: atom ${i} is species '${store.species[i]}', template member ${p} is '${want}'`);
-            if (Math.abs(store.mass[i] - template[p].mass) > 1e-12 * template[p].mass) throw new RangeError(`${where}: atom ${i} has mass ${store.mass[i]}, template member ${p} has ${template[p].mass}`);
+            this._templateMass(where, set, i, p);
             if (store.fixed[i]) throw new RangeError(`${where}: atom ${i} is fixed; free it before adopting it`);
             if (top._rigid[i]) throw new RangeError(`${where}: atom ${i} still has the same-body pairs of a rigid body; remove bodies with topology.dissolve`);
         });

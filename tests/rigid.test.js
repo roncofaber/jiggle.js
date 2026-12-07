@@ -247,4 +247,10 @@ test('dissolve and adopt refuse what they cannot hand over exactly', () => {
     sim.store.mass[3] = 10;
     sim.setFixed(4);
     assert.throws(() => sim.topology.adopt(set, [3, 4, 5]), /atom 4 is fixed/);
+    sim.setFixed(4, false);
+    sim.topology.adopt(set, [3, 4, 5]);
+    sim.topology.defineSpecies('B', { mass: 20 });
+    assert.throws(() => sim.topology.setSpecies(3, 'B'), /rigid body 0.*dissolve the body first/);
+    sim.store.mass[3] = 12;
+    assert.throws(() => sim.topology.dissolve(set, 0), /atom 3 has mass 12/);
 });
