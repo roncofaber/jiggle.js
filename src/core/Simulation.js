@@ -317,9 +317,14 @@ export class Simulation {
         this.refresh();
         let dof = 0;
         for (const set of this.sets) for (const c of set.channels()) dof += c.dof;
-        const n = this._atoms.indices.length, count = this.store.count;
-        const bc = this.boundary, momentum = !!(bc?.periodicX && bc?.periodicY) && n === count && n > 1;
-        return dof - (momentum ? 2 : 0);
+        return dof - this.momentumDof();
+    }
+
+    // 2 when every atom is free in a fully periodic box, so the integrator conserves the total momentum, else 0.
+    momentumDof() {
+        this.refresh();
+        const n = this._atoms.indices.length, bc = this.boundary;
+        return bc?.periodicX && bc?.periodicY && n === this.store.count && n > 1 ? 2 : 0;
     }
 
     // Instantaneous temperature from 2D equipartition, KE = dof kBT / 2, in the units style (K for real).

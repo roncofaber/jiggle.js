@@ -6,9 +6,11 @@ import { SoftForce }        from '../pair/SoftForce.js';
 import { DSFKernel }        from '../pair/DSFKernel.js';
 import { CoulombPairForce } from '../pair/CoulombPairForce.js';
 import { LangevinThermostat } from '../thermostat/LangevinThermostat.js';
-import { NoseHooverForce }  from '../fix/NoseHooverForce.js';
-import { BerendsenForce }   from '../fix/BerendsenForce.js';
-import { AndersenForce }    from '../fix/AndersenForce.js';
+import { CSVRThermostat }     from '../thermostat/CSVRThermostat.js';
+import { RegionalCSVRThermostat } from '../thermostat/RegionalCSVRThermostat.js';
+import { NoseHooverChainThermostat } from '../thermostat/NoseHooverChainThermostat.js';
+import { BerendsenThermostat } from '../thermostat/BerendsenThermostat.js';
+import { AndersenThermostat } from '../thermostat/AndersenThermostat.js';
 import { HarmonicBondForce } from '../bond/HarmonicBondForce.js';
 import { FENEBondForce }    from '../bond/FENEBondForce.js';
 import { HarmonicAngleForce } from '../angle/HarmonicAngleForce.js';
@@ -99,18 +101,23 @@ registerPairStyle('morse', {
     })),
 });
 
+// Every thermostat style also takes an optional group (a name from the input's groups) and every (act every n steps).
 const thermostat = (keys, build) => ({
-    keys,
+    keys: { ...keys, group: null, every: null },
     make(params, context) {
         for (const k of Object.keys(keys)) positive(`fix '${context.style}' ${k}`, params[k]);
-        return build(params, context);
+        const { group = null, every = 1 } = params;
+        if (group !== null && !context.sim.groups.has(group)) throw new RangeError(`createSystem fix '${context.style}': unknown group '${group}'`);
+        return build(params, { ...context, scope: { group, every, rng: context.rng } });
     },
 });
 
-registerFixStyle('langevin', thermostat({ temperature: 'temperature', damp: 'time' }, (f, { rng }) => new LangevinThermostat({ temperature: f.temperature, gamma: 1 / f.damp, rng })));
-registerFixStyle('nvt', thermostat({ temperature: 'temperature', damp: 'time' }, f => new NoseHooverForce({ temperature: f.temperature, tau: f.damp })));
-registerFixStyle('temp/berendsen', thermostat({ temperature: 'temperature', damp: 'time' }, f => new BerendsenForce({ temperature: f.temperature, tau: f.damp })));
-registerFixStyle('andersen', thermostat({ temperature: 'temperature', nu: 'frequency' }, (f, { rng }) => new AndersenForce({ temperature: f.temperature, nu: f.nu, rng })));
+registerFixStyle('langevin', thermostat({ temperature: 'temperature', damp: 'time' }, (f, { scope }) => new LangevinThermostat({ temperature: f.temperature, gamma: 1 / f.damp, ...scope })));
+registerFixStyle('nvt', thermostat({ temperature: 'temperature', damp: 'time' }, (f, { scope }) => new NoseHooverChainThermostat({ temperature: f.temperature, tau: f.damp, ...scope })));
+registerFixStyle('temp/berendsen', thermostat({ temperature: 'temperature', damp: 'time' }, (f, { scope }) => new BerendsenThermostat({ temperature: f.temperature, tau: f.damp, ...scope })));
+registerFixStyle('temp/csvr', thermostat({ temperature: 'temperature', damp: 'time' }, (f, { scope }) => new CSVRThermostat({ temperature: f.temperature, tau: f.damp, ...scope })));
+registerFixStyle('temp/csvr/regional', thermostat({ temperature: 'temperature', damp: 'time', region: 'length' }, (f, { scope }) => new RegionalCSVRThermostat({ temperature: f.temperature, tau: f.damp, region: f.region, ...scope })));
+registerFixStyle('andersen', thermostat({ temperature: 'temperature', nu: 'frequency' }, (f, { scope }) => new AndersenThermostat({ temperature: f.temperature, nu: f.nu, ...scope })));
 
 const eachType = (types, kind, check) => { for (const [name, c] of Object.entries(types)) check(`forceField.${kind} '${name}'`, c); };
 

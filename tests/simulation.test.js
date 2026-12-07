@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-    Simulation, ParticleStore, CellGrid, LJForce, LangevinThermostat, BerendsenForce,
-    NoseHooverForce, PeriodicBoundary, SlabBoundary, AbsorbingBoundary, MouseForce, MorseForce, KB, FORCE_CONV,
+    Simulation, ParticleStore, CellGrid, LJForce, LangevinThermostat, BerendsenThermostat,
+    NoseHooverChainThermostat, CSVRThermostat, RegionalCSVRThermostat, AndersenThermostat, PeriodicBoundary, SlabBoundary, AbsorbingBoundary, MouseForce, MorseForce, KB, FORCE_CONV,
     createSystem, createRng,
 } from '../src/index.js';
 
@@ -194,9 +194,9 @@ test('NVE: total energy drifts negligibly without a thermostat', () => {
     assert.ok(drift < 0.01, `energy drift ${drift * 100}% over 500 steps`);
 });
 
-test('NoseHooverForce: nRespa must be a positive integer', () => {
-    assert.throws(() => new NoseHooverForce({ nRespa: 2.5 }), RangeError);
-    assert.throws(() => new NoseHooverForce({ nRespa: 0 }), RangeError);
+test('NoseHooverChainThermostat: nRespa must be a positive integer', () => {
+    assert.throws(() => new NoseHooverChainThermostat({ nRespa: 2.5 }), RangeError);
+    assert.throws(() => new NoseHooverChainThermostat({ nRespa: 0 }), RangeError);
 });
 
 function thermostatSimulation(fixedCount = 0) {
@@ -210,11 +210,9 @@ function thermostatSimulation(fixedCount = 0) {
     return sim.initVelocities(600);
 }
 
-test('BerendsenForce: relaxes monotonically from 600 K to 300 K', () => {
+test('BerendsenThermostat: relaxes monotonically from 600 K to 300 K', () => {
     const sim = thermostatSimulation();
-    const thermostat = new BerendsenForce({ temperature: 300, tau: 100 });
-    thermostat.enabled = true;
-    sim.addForce(thermostat);
+    sim.addThermostat(new BerendsenThermostat({ temperature: 300, tau: 100 }));
     let previous = sim.temperature();
     let temperature = previous;
     for (let checkpoint = 0; checkpoint < 10; checkpoint++) {
@@ -226,12 +224,11 @@ test('BerendsenForce: relaxes monotonically from 600 K to 300 K', () => {
     assert.ok(Math.abs(temperature - 300) <= 15, `final temperature ${temperature} K`);
 });
 
-test('NoseHooverForce: the chain conserves kinetic plus thermostat energy while it cools the gas', () => {
+test('NoseHooverChainThermostat: the chain conserves kinetic plus thermostat energy while it cools the gas', () => {
     const sim = thermostatSimulation();
-    const thermostat = new NoseHooverForce({ temperature: 300, tau: 50 });
-    thermostat.enabled = true;
-    sim.addForce(thermostat);
-    const total = () => sim.kineticEnergy() / FORCE_CONV + thermostat.energy();
+    const thermostat = new NoseHooverChainThermostat({ temperature: 300, tau: 50 });
+    sim.addThermostat(thermostat);
+    const total = () => sim.kineticEnergy() / FORCE_CONV + thermostat.reservoir();
     const e0 = total(), k0 = sim.kineticEnergy() / FORCE_CONV;
     let worst = 0;
     for (let step = 0; step < 3000; step++) {
@@ -242,11 +239,9 @@ test('NoseHooverForce: the chain conserves kinetic plus thermostat energy while 
     assert.ok(worst < 1e-4 * k0, `kinetic plus thermostat energy moved ${worst} against ${k0}`);
 });
 
-test('NoseHooverForce: thermalizes with four sub-steps and fixed particles', () => {
+test('NoseHooverChainThermostat: thermalizes with four sub-steps and fixed particles', () => {
     const sim = thermostatSimulation(50);
-    const thermostat = new NoseHooverForce({ temperature: 300, tau: 100, nRespa: 4 });
-    thermostat.enabled = true;
-    sim.addForce(thermostat);
+    sim.addThermostat(new NoseHooverChainThermostat({ temperature: 300, tau: 100, nRespa: 4 }));
     let temperatureSum = 0;
     for (let step = 0; step < 4000; step++) {
         sim.step();
@@ -504,4 +499,82 @@ test('velocity Verlet conserves energy', () => {
     let kin = 0;
     for (let k = 0; k < 2000; k++) { sim.step(); kin += sim.energy().kinetic; }
     assert.ok(Math.abs(sim.energy().total - e0) < 1e-4 * kin / 2000, `drift ${sim.energy().total - e0} kcal/mol`);
+});
+
+const THERMOSTATS = {
+    langevin: o => new LangevinThermostat({ gamma: 0.01, ...o }),
+    csvr: o => new CSVRThermostat({ tau: 100, ...o }),
+    regional: o => new RegionalCSVRThermostat({ tau: 100, region: 25, ...o }),
+    'nose-hoover': o => new NoseHooverChainThermostat({ tau: 100, ...o }),
+    berendsen: o => new BerendsenThermostat({ tau: 100, ...o }),
+    andersen: o => new AndersenThermostat({ nu: 0.01, ...o }),
+};
+
+function idealGas(seed, count = 200, width = 100, height = 100) {
+    const rng = createRng(seed), sim = new Simulation({ width, height, rng });
+    for (let i = 0; i < count; i++) sim.addParticle({ x: width * rng.random(), y: height * rng.random(), mass: 18 });
+    return sim.initVelocities(300);
+}
+
+test('every thermostat holds an ideal gas at temperature', () => {
+    for (const [name, make] of Object.entries(THERMOSTATS)) {
+        const sim = idealGas(6, 800, 200, 200).addThermostat(make({ temperature: 300 }));
+        let sum = 0;
+        for (let k = 0; k < 6000; k++) { sim.step(); if (k >= 3000) sum += sim.temperature(); }
+        const tolerance = name === 'berendsen' || name === 'andersen' ? 0.05 : 0.03;
+        assert.ok(Math.abs(sum / 3000 / 300 - 1) < tolerance, `${name}: mean temperature ${sum / 3000} K`);
+    }
+});
+
+test('Nose-Hoover chain conserves its extended energy', () => {
+    const sim = argonFluid({ fixes: [{ style: 'nvt', temperature: 300, damp: 100 }] });
+    const c0 = sim.energy().conserved;
+    let kin = 0;
+    for (let k = 0; k < 4000; k++) { sim.step(); kin += sim.energy().kinetic; }
+    assert.ok(Math.abs(sim.energy().conserved - c0) < 1e-3 * kin / 4000, `conserved drifted ${sim.energy().conserved - c0} kcal/mol`);
+});
+
+test('a regional thermostat removes heat where it is added', () => {
+    const farTemperature = thermostat => {
+        const rng = createRng(8), sim = new Simulation({ width: 120, height: 40, rng });
+        for (let i = 0; i < 400; i++) sim.addParticle({ x: 120 * rng.random(), y: 40 * rng.random(), mass: 18, species: 'A' });
+        sim.addForce(new LJForce({ species: { A: { epsilon: 0.01, sigma: 2.5 } } }));
+        sim.initVelocities(300).addThermostat(thermostat);
+        sim.hooks.endOfStep.push(s => {
+            const { x, vx, vy, count } = s.store;
+            for (let i = 0; i < count; i++) if (x[i] < 20) { vx[i] *= 1.002; vy[i] *= 1.002; }
+        });
+        for (let k = 0; k < 1000; k++) sim.step();
+        let sum = 0;
+        for (let k = 0; k < 4000; k++) {
+            sim.step();
+            const { x, vx, vy, mass, count } = sim.store;
+            let ke = 0, n = 0;
+            for (let i = 0; i < count; i++) if (x[i] > 60 && x[i] < 100) { ke += 0.5 * mass[i] * (vx[i] * vx[i] + vy[i] * vy[i]); n++; }
+            sum += ke / (n * KB * FORCE_CONV);
+        }
+        return sum / 4000;
+    };
+    const regional = farTemperature(new RegionalCSVRThermostat({ temperature: 300, region: 20, tau: 100 }));
+    const global = farTemperature(new CSVRThermostat({ temperature: 300, tau: 100 }));
+    assert.ok(Math.abs(regional / 300 - 1) < 0.05, `regional: far side at ${regional} K`);
+    assert.ok(global < 285, `global: far side at ${global} K`);
+});
+
+test('thermostats at zero temperature and empty regions stay finite', () => {
+    const finite = sim => {
+        const { vx, vy, count } = sim.store;
+        for (let i = 0; i < count; i++) if (!Number.isFinite(vx[i]) || !Number.isFinite(vy[i])) return false;
+        return true;
+    };
+    for (const [name, make] of Object.entries(THERMOSTATS)) {
+        const sim = idealGas(9, 50).addThermostat(make({ temperature: 0 }));
+        for (let k = 0; k < 100; k++) sim.step();
+        assert.ok(finite(sim), `${name} at 0 K`);
+    }
+    const sim = idealGas(10, 50, 100, 100);
+    for (let i = 0; i < sim.store.count; i++) sim.store.x[i] = 10 + 10 * (i / sim.store.count);
+    sim.addThermostat(new RegionalCSVRThermostat({ temperature: 300, region: 20, minDof: 2 }));
+    for (let k = 0; k < 100; k++) sim.step();
+    assert.ok(finite(sim), 'regional with empty regions');
 });

@@ -17,7 +17,7 @@ import { KB, FORCE_CONV }     from '../utils/units.js';
 import { createRng }          from '../utils/random.js';
 import { yAveragedKernel, potentialProfile as convolve } from '../compute/potential.js';
 import { longRangeProfile }   from '../compute/potentialLongRange.js';
-import { rescaleFactor }      from '../fix/csvr.js';
+import { rescaleFactor }      from '../thermostat/csvr.js';
 import { positive, nonNegative, positiveInt0, positiveInt, finite, oneOf } from '../utils/validate.js';
 import { relaxGoldSlab }      from './gold.js';
 import { validateStart, cropStart, exportStart } from './waterSlabState.js';

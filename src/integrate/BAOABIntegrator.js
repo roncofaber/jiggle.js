@@ -30,7 +30,7 @@ export class BAOABIntegrator extends Integrator {
 
     thermostats(sim) {
         for (const t of sim.thermostats) t.run(sim);
-        // Thermostats not yet ported to the Thermostat base still act from the force list
+        // Forces that act on velocities rather than add forces (FlockForce) run in the same slot
         for (const f of sim.forces) if (f.enabled !== false && f.isLangevin) f.apply(sim.store, sim);
     }
 }

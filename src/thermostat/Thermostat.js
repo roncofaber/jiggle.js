@@ -24,6 +24,12 @@ export class Thermostat {
 
     reservoir() { return 0; }
 
+    // The degrees of freedom of one of its channels. A thermostat that covers every free atom of a fully periodic box
+    // leaves out the two momentum degrees of freedom the integrator conserves, as Simulation.temperature() does.
+    dof(channel, sim) {
+        return channel.dof - (this.group === null && channel.name === 'atoms' ? sim.momentumDof() : 0);
+    }
+
     // The channels this thermostat acts on, rebuilt when the simulation's topology changes.
     channels(sim) {
         if (this._cache?.version === sim.topologyVersion) return this._cache.channels;

@@ -1,0 +1,83 @@
+import { Thermostat } from './Thermostat.js';
+import { KB, FORCE_CONV } from '../utils/units.js';
+
+const W1 = 1 / (2 - 2 ** (1 / 3));
+const YOSHIDA = [W1, 1 - 2 * W1, W1];
+
+// Nose-Hoover chain (Martyna, Tuckerman and Klein, Mol. Phys. 87, 1117, 1996): `chain` heat-bath variables, the first
+// coupled to the kinetic energy of its channels and each next one to the one below, which makes the dynamics ergodic
+// where a single variable is not. Deterministic and canonical. Masses Q1 = Nf kBT tau^2 and Qj = kBT tau^2; tau (fs)
+// sets the oscillation period, about 2 pi tau. The chain is propagated over the step in nRespa sub-steps with the
+// third-order Suzuki-Yoshida weights, so the velocities are scaled once per step by the accumulated factor.
+// The energy it exchanges is stored in the chain, reservoir(), rather than counted as heat.
+export class NoseHooverChainThermostat extends Thermostat {
+    constructor({ tau = 100, chain = 3, nRespa = 4, ...options } = {}) {
+        super(options);
+        if (!(tau > 0)) throw new RangeError('NoseHooverChainThermostat: tau must be positive');
+        if (!Number.isInteger(nRespa) || nRespa <= 0) throw new RangeError('nRespa must be a positive integer');
+        if (!Number.isInteger(chain) || chain <= 0) throw new RangeError('chain must be a positive integer');
+        this.tau = tau;
+        this.nRespa = nRespa;
+        this.tallies = false;
+        this.eta = new Float64Array(chain);
+        this.vEta = new Float64Array(chain);
+        this._G = new Float64Array(chain);
+        this._Q = new Float64Array(chain);
+        this._nf = 0;
+        this._kT = 0;
+    }
+
+    reservoir() {
+        const { eta, vEta, _Q: Q, _nf: nf, _kT: kT } = this;
+        let e = nf * kT * eta[0];
+        for (let j = 0; j < eta.length; j++) e += 0.5 * Q[j] * vEta[j] * vEta[j] + (j ? kT * eta[j] : 0);
+        return e / FORCE_CONV;
+    }
+
+    apply(channels, dt, sim) {
+        let ke2 = 0, nf = 0;
+        for (const ch of channels) { ke2 += 2 * ch.kinetic(); nf += this.dof(ch, sim); }
+        if (nf <= 0) return;
+        const kT = KB * this.temperature * FORCE_CONV;
+        const { eta, vEta: v, _G: G, _Q: Q } = this, M = eta.length;
+
+        // T = 0 has no thermostat mass: stop the channels and reset the chain
+        if (kT < 1e-30) {
+            for (const { slot, v: vel } of channels) for (let e = 0; e < slot.length; e++) for (const comp of vel) comp[slot[e]] = 0;
+            eta.fill(0); v.fill(0);
+            return;
+        }
+
+        const tau2 = this.tau * this.tau;
+        Q[0] = nf * kT * tau2;
+        for (let j = 1; j < M; j++) Q[j] = kT * tau2;
+        this._nf = nf;
+        this._kT = kT;
+        G[0] = (ke2 - nf * kT) / Q[0];
+        for (let j = 1; j < M; j++) G[j] = (Q[j - 1] * v[j - 1] * v[j - 1] - kT) / Q[j];
+
+        let scale = 1;
+        for (let r = 0; r < this.nRespa; r++) {
+            for (const w of YOSHIDA) {
+                const h = w * dt / this.nRespa;
+                v[M - 1] += G[M - 1] * h / 2;
+                for (let j = M - 2; j >= 0; j--) {
+                    const f = Math.exp(-v[j + 1] * h / 4);
+                    v[j] = (v[j] * f + G[j] * h / 2) * f;
+                }
+                const s = Math.exp(-v[0] * h);
+                scale *= s;
+                ke2 *= s * s;
+                for (let j = 0; j < M; j++) eta[j] += v[j] * h;
+                G[0] = (ke2 - nf * kT) / Q[0];
+                for (let j = 0; j < M - 1; j++) {
+                    const f = Math.exp(-v[j + 1] * h / 4);
+                    v[j] = (v[j] * f + G[j] * h / 2) * f;
+                    G[j + 1] = (Q[j] * v[j] * v[j] - kT) / Q[j + 1];
+                }
+                v[M - 1] += G[M - 1] * h / 2;
+            }
+        }
+        for (const { slot, v: vel } of channels) for (let e = 0; e < slot.length; e++) for (const comp of vel) comp[slot[e]] *= scale;
+    }
+}

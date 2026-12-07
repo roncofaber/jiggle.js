@@ -14,10 +14,11 @@ test.beforeEach(() => {
 test.afterEach(() => { Math.random = originalRandom; });
 
 const ARGON = { Ar: { mass: 39.95, epsilon: 0.238, sigma: 3.4 } };
-const argon = extra => createSystem({
+const argonInput = {
     box: { width: 60, height: 60 }, forceField: ARGON, atoms: { Ar: 100 },
-    pair: { style: 'lj/cut', cutoff: 8.5 }, velocity: { temperature: 120, seed: 1 }, timestep: 2, ...extra,
-});
+    pair: { style: 'lj/cut', cutoff: 8.5 }, velocity: { temperature: 120, seed: 1 }, timestep: 2,
+};
+const argon = extra => createSystem({ ...argonInput, ...extra });
 
 test('createSystem: argon starts at the target temperature and conserves energy in NVE', () => {
     const sim = argon();
@@ -163,4 +164,11 @@ test('a pair style reads per-atom properties by index, through createSystem', ()
         const fd = -(u(h) - u(-h)) / (2 * h);
         assert.ok(Math.abs(store.fx[1] - fd) < 1e-6 * Math.abs(fd), `skin ${skin}: ${store.fx[1]} vs ${fd}`);
     }
+});
+
+test('createSystem: thermostat styles act on a named group every n steps', () => {
+    const input = fix => ({ ...argonInput, groups: { left: [0, 1, 2, 3] }, fixes: [{ style: 'temp/csvr/regional', temperature: 300, damp: 100, region: 15, ...fix }] });
+    const [t] = createSystem(input({ group: 'left', every: 5 })).thermostats;
+    assert.deepEqual([t.constructor.name, t.group, t.every, t.region], ['RegionalCSVRThermostat', 'left', 5, 15]);
+    assert.throws(() => createSystem(input({ group: 'right' })), /unknown group 'right'/);
 });

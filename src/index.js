@@ -50,9 +50,11 @@ export { Group }              from './core/Group.js';
 export { EnergyLedger }       from './core/EnergyLedger.js';
 export { Thermostat }         from './thermostat/Thermostat.js';
 export { LangevinThermostat } from './thermostat/LangevinThermostat.js';
-export { BerendsenForce }     from './fix/BerendsenForce.js';
-export { AndersenForce }      from './fix/AndersenForce.js';
-export { NoseHooverForce }    from './fix/NoseHooverForce.js';
+export { CSVRThermostat }     from './thermostat/CSVRThermostat.js';
+export { RegionalCSVRThermostat } from './thermostat/RegionalCSVRThermostat.js';
+export { NoseHooverChainThermostat } from './thermostat/NoseHooverChainThermostat.js';
+export { BerendsenThermostat } from './thermostat/BerendsenThermostat.js';
+export { AndersenThermostat } from './thermostat/AndersenThermostat.js';
 export { ConstantPotential }  from './fix/ConstantPotential.js';
 export { FiniteFieldForce }   from './fix/FiniteFieldForce.js';
 
