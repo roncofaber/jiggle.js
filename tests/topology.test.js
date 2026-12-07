@@ -215,4 +215,7 @@ test('a bond or angle inside one rigid body is refused', () => {
     top.addAngle('HOH', 1, o, h2);
     top.addBond('OH', 0, 1);
     assert.throws(() => top.adopt(set, [0, 1, 2]), /atoms 0 and 1 are bonded/);
+    set.remove(0);
+    assert.throws(() => top.adopt(set, [o, h1, h2]), /atom 3 still has the same-body pairs/);
+    assert.equal(set.count, 0);
 });

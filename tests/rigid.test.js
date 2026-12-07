@@ -215,3 +215,36 @@ test('dissolving and re-adopting a rigid water leaves the next step unchanged', 
     a.step(); b.step();
     for (let i = 0; i < n; i++) for (const key of ['x', 'y', 'vx', 'vy']) near(b.store[key][i], a.store[key][i], `${key}[${i}]`);
 });
+
+test('free atoms adopted across the periodic edges make a body whole in unwrapped coordinates', () => {
+    const w = [{ species: 'O', dx: 0, dy: 0 }, { species: 'H', dx: 0.8, dy: 0.6 }, { species: 'H', dx: -0.8, dy: 0.6 }];
+    for (const [cx, cy] of [[29.6, 15], [15, 29.6]]) {
+        const sim = createSystem({
+            box: { width: 30, height: 30 }, forceField: { O: { mass: 16, q: -0.8, epsilon: 0.1, sigma: 3 }, H: { mass: 1, q: 0.4 } }, pair: { style: 'lj/sf/coul/dsf', cutoff: 8 },
+            atoms: w.map(m => ({ species: m.species, x: (cx + m.dx) % 30, y: (cy + m.dy) % 30 })),
+            rigid: { templates: { w }, molecules: [{ template: 'w', x: 10, y: 10 }] },
+        });
+        const set = sim._userSets[0], { x, y, imageX, imageY } = sim.store;
+        sim.topology.adopt(set, [0, 1, 2]);
+        const b = set.count - 1, c = Math.cos(set.theta[b]), s = Math.sin(set.theta[b]);
+        for (let p = 0; p < 3; p++) {
+            assert.equal(imageX[p], set.imageX[b]);
+            assert.ok(Math.abs(x[p] + 30 * imageX[p] - (set.x[b] + 30 * set.imageX[b] + c * set.dx[p] - s * set.dy[p])) < 1e-9, `member ${p} x unwraps off its body`);
+            assert.ok(Math.abs(y[p] + 30 * imageY[p] - (set.y[b] + 30 * set.imageY[b] + s * set.dx[p] + c * set.dy[p])) < 1e-9, `member ${p} y unwraps off its body`);
+        }
+    }
+});
+
+test('dissolve and adopt refuse what they cannot hand over exactly', () => {
+    const sim = new Simulation({ width: 40, height: 40, rng: createRng(1) });
+    const heavy = new RigidBodySet({ template: TRIANGLE, mass: 50 }), spun = new RigidBodySet({ template: TRIANGLE, inertia: 100 }), set = new RigidBodySet({ template: TRIANGLE });
+    heavy.add(sim.store, { x: 10, y: 10 });
+    for (const s of [heavy, spun, set]) sim.addRigidBodies(s);
+    TRIANGLE.forEach((m, k) => sim.addParticle({ x: 30 + m.dx, y: 30 + m.dy, species: 'A', mass: k ? 10 : 12 }));
+    assert.throws(() => sim.topology.dissolve(heavy, 0), /mass or inertia/);
+    assert.throws(() => sim.topology.adopt(spun, [3, 4, 5]), /mass or inertia/);
+    assert.throws(() => sim.topology.adopt(set, [3, 4, 5]), /atom 3 has mass 12/);
+    sim.store.mass[3] = 10;
+    sim.setFixed(4);
+    assert.throws(() => sim.topology.adopt(set, [3, 4, 5]), /atom 4 is fixed/);
+});

@@ -129,17 +129,18 @@ export class RigidBodySet extends IntegrableSet {
         return { x: x[i0] + cx, y: y[i0] + cy, theta: Math.atan2(sn, cs), vx: VX, vy: VY, omega: L / this.bodyInertia };
     }
 
-    // Snaps the members of a body just adopted onto the template about its pose, keeping their unwrapped positions: the
-    // body's images follow its first member, and each member's imageX takes up a whole-box shift of its x.
+    // Snaps the members of a body just adopted onto the template about its pose, whole in unwrapped coordinates: the
+    // body's images keep its first member's unwrapped position, and the members take theirs from the body's, as
+    // afterDrift and wrap keep them.
     _snap(b, sim) {
-        const t = this.template.length, base = b * t, store = sim.store, i0 = this.members[base];
-        const c = Math.cos(this.theta[b]), s = Math.sin(this.theta[b]), oldX = Array.from(this.members.subarray(base, base + t), i => store.x[i]);
+        const t = this.template.length, base = b * t, store = sim.store, i0 = this.members[base], bc = sim.boundary;
+        const c = Math.cos(this.theta[b]), s = Math.sin(this.theta[b]);
         this.cos[b] = c; this.sin[b] = s;
-        const v0 = this.y[b] + s * this.dx[0] + c * this.dy[0];
-        this.imageY[b] = store.imageY[i0] + (sim.boundary.periodicY ? Math.round((store.y[i0] - v0) / sim.height) : 0);
+        const u0 = this.x[b] + c * this.dx[0] - s * this.dy[0], v0 = this.y[b] + s * this.dx[0] + c * this.dy[0];
+        this.imageX[b] = store.imageX[i0] + (bc.periodicX ? Math.round((store.x[i0] - u0) / sim.width) : 0);
+        this.imageY[b] = store.imageY[i0] + (bc.periodicY ? Math.round((store.y[i0] - v0) / sim.height) : 0);
         this._place(b, sim);
-        if (sim.boundary.periodicX) for (let p = 0; p < t; p++) { const i = this.members[base + p]; store.imageX[i] += Math.round((oldX[p] - store.x[i]) / sim.width); }
-        this.imageX[b] = store.imageX[i0];
+        for (let p = 0; p < t; p++) store.imageX[this.members[base + p]] = this.imageX[b];
     }
 
     // Body b's member positions and velocities from its pose, as afterDrift and afterKick write them.
