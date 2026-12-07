@@ -386,6 +386,25 @@ test('exportState rounds y inside the box, which loading requires', () => {
     assert.ok(y >= 0 && y < BOX.height, `exported y ${y}`);
 });
 
+test('the cursor sees the species a committed transaction gives an ion, as after the bare command', () => {
+    const run = inTx => {
+        randomState = 5;
+        const scene = createWaterSlab({ ...BOX, potential: 15 }), { sim, store } = scene, ion = store.species.indexOf('Na');
+        for (let k = 0; k < 5; k++) scene.step();
+        scene.setProbe({ x: store.x[ion] + 4, y: store.y[ion] });
+        if (inTx) {
+            const tx = sim.topology.begin({ energy: true });
+            tx.setSpecies(ion, 'Cl', { keepCharge: true });
+            tx.dU();
+            tx.commit();
+        } else sim.topology.setSpecies(ion, 'Cl', { keepCharge: true });
+        for (let k = 0; k < 20; k++) scene.step();
+        return Float64Array.from(store.x);
+    };
+    const a = run(true), b = run(false);
+    for (let i = 0; i < a.length; i++) assert.ok(Math.abs(a[i] - b[i]) < 1e-9, `site ${i}`);
+});
+
 test('deactivating the cursor leaves no trace in the dynamics', () => {
     const run = toggled => {
         randomState = 5;

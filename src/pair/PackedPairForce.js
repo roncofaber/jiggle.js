@@ -13,10 +13,11 @@ function checkWeights(where, { lj, coul }) {
 // Cells per list radius in x and y; each column of the stencil reaches only the rows within the list radius of it.
 const CX = 3, CY = 6;
 
-// What a build fills: the packed sites, the lists and what they were built from (_seen: the topology's keys).
+// What a build fills: the packed sites, the lists and what they were built from (_seen: the topology's keys). ljType
+// is not among them: it is the atoms' present types, which a KinematicSite shares.
 const LIST = ['map', 'lx', 'ly', 'xp', 'yp', 'lx0', 'ly0', 'lq', 'lfx', 'lfy', '_lc', '_lt', '_lm', '_lfix', '_lcell', '_lb',
     'cStart', 'fStart', 'lStart', 'cj', 'cs', 'cx', 'fj', 'fs', 'fx', 'lj', 'ls', 'lxs', 'ltp', 'xa', 'xb', 'xsx', 'xsy',
-    'ljType', '_charged', '_mol', '_bonded', '_special', '_wl', '_wc', '_seen', 'n', 'nNear', 'nFar', 'nLJ', 'nX', '_px', '_H', '_W'];
+    '_builtType', '_charged', '_mol', '_bonded', '_special', '_wl', '_wc', '_seen', 'n', 'nNear', 'nFar', 'nLJ', 'nX', '_px', '_H', '_W'];
 const blank = v => (ArrayBuffer.isView(v) ? new v.constructor(v.length) : typeof v === 'number' ? 0 : null);
 
 // DSF Coulomb and shifted-force Lennard-Jones over cell-sorted, packed copies of the sites.
@@ -77,6 +78,7 @@ export class PackedPairForce extends Force {
         this.topology = null;
         this._seen = { special: -1, species: -1, count: -1 };
         this._charged = new Uint8Array(0);
+        this._builtType = new Int32Array(0);
         this._spare = null;
         if (topology) this.setSpecial(topology);
         this.stale = true;
@@ -183,7 +185,11 @@ export class PackedPairForce extends Force {
         if (store.count !== seen.count) { this.stale = true; return; }
         if (!top || this.stale || (top._specialKey === seen.special && top._speciesKey === seen.species)) return;
         const spare = this._spare?._seen;
-        if (spare && spare.count === store.count && spare.special === top._specialKey && spare.species === top._speciesKey) { this._swap(); return; }
+        if (spare && spare.count === store.count && spare.special === top._specialKey && spare.species === top._speciesKey) {
+            this._swap();
+            this.ljType.set(this._builtType.subarray(0, store.count));
+            return;
+        }
         if (top._specialKey === seen.special && this._sameSites(store)) { seen.species = top._speciesKey; return; }
         if (top._tx && this._spare?.tx !== top._tx) { this._swap(); this._spare.tx = top._tx; }
         this.stale = true;
@@ -197,9 +203,9 @@ export class PackedPairForce extends Force {
 
     // Whether every atom has the LJ type and the charged flag the lists were built with.
     _sameSites(store) {
-        const { count, species, charge } = store, { _typeOf: typeOf, ljType, _charged: charged, alwaysCharged } = this;
+        const { count, species, charge } = store, { _typeOf: typeOf, _builtType: built, _charged: charged, alwaysCharged } = this;
         for (let i = 0; i < count; i++) {
-            if ((typeOf.get(species[i]) ?? -1) !== ljType[i] || (charge[i] !== 0 || alwaysCharged[i] ? 1 : 0) !== charged[i]) return false;
+            if ((typeOf.get(species[i]) ?? -1) !== built[i] || (charge[i] !== 0 || alwaysCharged[i] ? 1 : 0) !== charged[i]) return false;
         }
         return true;
     }
@@ -214,6 +220,7 @@ export class PackedPairForce extends Force {
         const { ljType, alwaysCharged, anchored, nt, _special: special } = this;
         const charged = this._buf('_charged', Uint8Array, count);
         for (let i = 0; i < count; i++) charged[i] = charge[i] !== 0 || alwaysCharged[i] ? 1 : 0;
+        this._buf('_builtType', Int32Array, count).set(ljType.subarray(0, count));
         const top = this.topology, seen = this._seen;
         seen.count = count;
         if (top) { seen.special = top._specialKey; seen.species = top._speciesKey; }
