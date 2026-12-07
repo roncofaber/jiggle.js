@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+- Breaking: the water slab's `setChargeMode('uniform')` sets the gold charges to 0 instead of keeping their last solved values.
+
+### Fixed
+- `NoseHooverChainThermostat` doubles its sub-steps within a step while the chain moves too fast for them, so a sudden heat spike (a fast cursor, a long thermostat interval) no longer overflows the chain and turns every velocity to NaN.
+
 ## [0.25.0] - 2026-12-07
 
 ### Added

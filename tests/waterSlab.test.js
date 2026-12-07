@@ -676,18 +676,18 @@ test('setThermostat swaps the thermostats of the running scene and starts a new 
     assert.throws(() => scene.setThermostat('berendsen'), RangeError);
 });
 
-test('setChargeMode freezes the gold at its solved charges and turns constant potential back on', () => {
+test('setChargeMode uncharges the gold and turns constant potential back on', () => {
     const scene = createWaterSlab({ ...BOX, potential: 9.2 }), gold = () => Float64Array.from(scene.store.charge.subarray(0, scene.nAu));
     for (let k = 0; k < 20; k++) scene.step();
     scene.setChargeMode('uniform');
-    const frozen = gold();
+    const zero = new Float64Array(scene.nAu);
     scene.setPotential(20);
     for (let k = 0; k < 20; k++) scene.step();
-    assert.deepEqual(gold(), frozen);
+    assert.deepEqual(gold(), zero);
     assert.equal(scene.capacitance(), null);
     scene.setChargeMode('potential');
     scene.step();
-    assert.notDeepEqual(gold(), frozen);
+    assert.notDeepEqual(gold(), zero);
     assert.equal(scene.cpm.potential, 20);
     assert.throws(() => createWaterSlab({ ...BOX, chargeMode: 'uniform' }).setChargeMode('potential'), /constant potential/);
 });

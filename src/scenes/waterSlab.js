@@ -321,11 +321,12 @@ export function createWaterSlab(options) {
         kind = next;
         bump();
     };
-    // 'uniform' stops the constant-potential solve and keeps the gold at its last charges; the scene's own constant-potential
-    // mode solves again from them at the next force pass.
+    // 'uniform' stops the constant-potential solve and uncharges the gold; the scene's own constant-potential mode solves
+    // again at the next force pass.
     const setChargeMode = mode => {
         if (mode === 'uniform') {
             if (cpm) cpm.enabled = false;
+            store.charge.fill(0, 0, nAu);
         } else {
             if (!cpm) throw new RangeError(`setChargeMode('${mode}') needs a scene built with constant potential, not chargeMode 'uniform'`);
             if (mode !== cpm.mode) throw new RangeError(`setChargeMode: the scene's constant potential runs in mode '${cpm.mode}', not '${mode}'`);

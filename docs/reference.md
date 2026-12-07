@@ -284,7 +284,7 @@ Every thermostat takes `temperature` (K), `group` (a name given to `sim.addGroup
 | `LangevinThermostat` | Exact Ornstein-Uhlenbeck per degree of freedom | `gamma` (1/fs) |
 | `CSVRThermostat` | Stochastic velocity rescaling (Bussi, Donadio and Parrinello 2007) | `tau` (fs), `partition` |
 | `RegionalCSVRThermostat` | CSVR per slab along an axis, slabs with fewer than `minDof` degrees of freedom merged with a neighbour | `tau`, `region` (Å), `axis`, `minDof` |
-| `NoseHooverChainThermostat` | Nosé-Hoover chain (Martyna, Tuckerman and Klein 1996), Suzuki-Yoshida sub-steps; its energy is `reservoir()` | `tau`, `chain`, `nRespa` |
+| `NoseHooverChainThermostat` | Nosé-Hoover chain (Martyna, Tuckerman and Klein 1996), Suzuki-Yoshida sub-steps (`nRespa`, doubled within a step while the chain moves too fast for them); its energy is `reservoir()` | `tau`, `chain`, `nRespa` |
 | `BerendsenThermostat` | Weak coupling (no canonical ensemble) | `tau` |
 | `AndersenThermostat` | Maxwell-Boltzmann redraws at a collision rate | `nu` (1/fs) |
 

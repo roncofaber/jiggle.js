@@ -2218,7 +2218,7 @@
     // Nose-Hoover chain (Martyna, Tuckerman and Klein, Mol. Phys. 87, 1117, 1996): `chain` heat-bath variables, the first
     // coupled to the kinetic energy of its channels and each next one to the one below, which makes the dynamics ergodic
     // where a single variable is not. Deterministic and canonical. Masses Q1 = Nf kBT tau^2 and Qj = kBT tau^2; tau (fs)
-    // sets the oscillation period, about 2 pi tau. The chain is propagated over the step in nRespa sub-steps with the
+    // sets the oscillation period, about 2 pi tau. The chain is propagated over the step in nRespa sub-steps (more when it is driven hard) with the
     // third-order Suzuki-Yoshida weights, so the velocities are scaled once per step by the accumulated factor.
     // The energy it exchanges is stored in the chain, reservoir(), rather than counted as heat.
     class NoseHooverChainThermostat extends Thermostat {
@@ -2265,13 +2265,34 @@
             for (let j = 1; j < M; j++) Q[j] = kT * tau2;
             this._nf = nf;
             this._kT = kT;
+
+            // A chain driven hard (a sudden heat spike) moves faster than nRespa sub-steps resolve, and its integration
+            // diverges; the step is redone with twice the sub-steps until every chain velocity moves it less than 1 per sub-step.
+            const eta0 = Float64Array.from(eta), v0 = Float64Array.from(v);
+            let n = this.nRespa, scale = this._propagate(n, dt, ke2, nf, kT);
+            while (n < 4096 && !this._resolved(n, dt)) {
+                eta.set(eta0); v.set(v0);
+                n *= 2;
+                scale = this._propagate(n, dt, ke2, nf, kT);
+            }
+            for (const { slot, v: vel } of channels) for (let e = 0; e < slot.length; e++) for (const comp of vel) comp[slot[e]] *= scale;
+        }
+
+        _resolved(n, dt) {
+            const h = YOSHIDA[1] * dt / n;
+            for (const x of this.vEta) if (!(Math.abs(x * h) < 1)) return false;
+            return true;
+        }
+
+        _propagate(nRespa, dt, ke2, nf, kT) {
+            const { eta, vEta: v, _G: G, _Q: Q } = this, M = eta.length;
             G[0] = (ke2 - nf * kT) / Q[0];
             for (let j = 1; j < M; j++) G[j] = (Q[j - 1] * v[j - 1] * v[j - 1] - kT) / Q[j];
 
             let scale = 1;
-            for (let r = 0; r < this.nRespa; r++) {
+            for (let r = 0; r < nRespa; r++) {
                 for (const w of YOSHIDA) {
-                    const h = w * dt / this.nRespa;
+                    const h = w * dt / nRespa;
                     v[M - 1] += G[M - 1] * h / 2;
                     for (let j = M - 2; j >= 0; j--) {
                         const f = Math.exp(-v[j + 1] * h / 4);
@@ -2290,7 +2311,7 @@
                     v[M - 1] += G[M - 1] * h / 2;
                 }
             }
-            for (const { slot, v: vel } of channels) for (let e = 0; e < slot.length; e++) for (const comp of vel) comp[slot[e]] *= scale;
+            return scale;
         }
     }
 
@@ -7147,11 +7168,12 @@
             kind = next;
             bump();
         };
-        // 'uniform' stops the constant-potential solve and keeps the gold at its last charges; the scene's own constant-potential
-        // mode solves again from them at the next force pass.
+        // 'uniform' stops the constant-potential solve and uncharges the gold; the scene's own constant-potential mode solves
+        // again at the next force pass.
         const setChargeMode = mode => {
             if (mode === 'uniform') {
                 if (cpm) cpm.enabled = false;
+                store.charge.fill(0, 0, nAu);
             } else {
                 if (!cpm) throw new RangeError(`setChargeMode('${mode}') needs a scene built with constant potential, not chargeMode 'uniform'`);
                 if (mode !== cpm.mode) throw new RangeError(`setChargeMode: the scene's constant potential runs in mode '${cpm.mode}', not '${mode}'`);

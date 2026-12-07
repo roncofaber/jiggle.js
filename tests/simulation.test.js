@@ -240,6 +240,22 @@ test('NoseHooverChainThermostat: the chain conserves kinetic plus thermostat ene
     assert.ok(worst < 1e-4 * k0, `kinetic plus thermostat energy moved ${worst} against ${k0}`);
 });
 
+test('NoseHooverChainThermostat: a hard-driven chain over a long step matches a finely sub-stepped one', () => {
+    const run = nRespa => {
+        const sim = new Simulation({ width: 100, height: 100, dt: 12, rng: createRng(1) });
+        for (let i = 0; i < 200; i++) sim.store.add({ x: i % 20, y: (i / 20 | 0) * 2, mass: 18 });
+        sim.initVelocities(600);
+        const thermostat = new NoseHooverChainThermostat({ temperature: 300, tau: 100, nRespa });
+        sim.addThermostat(thermostat);
+        thermostat.vEta.set([0.02, 0.15, 0.5]);
+        for (let i = 0; i < sim.store.count; i++) { sim.store.vx[i] *= 4.4; sim.store.vy[i] *= 4.4; }
+        sim.step();
+        return sim.kineticEnergy();
+    };
+    const coarse = run(4), fine = run(256);
+    assert.ok(Math.abs(coarse / fine - 1) < 1e-3, `kinetic energy ${coarse} against ${fine} with fine sub-steps`);
+});
+
 test('NoseHooverChainThermostat: thermalizes with four sub-steps and fixed particles', () => {
     const sim = thermostatSimulation(50);
     sim.addThermostat(new NoseHooverChainThermostat({ temperature: 300, tau: 100, nRespa: 4 }));
