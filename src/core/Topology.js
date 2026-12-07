@@ -76,6 +76,7 @@ export class Topology {
         const where = 'topology.defineStyle';
         if (!(kind in this._styles)) throw new RangeError(`${where}: kind must be 'bond', 'angle' or 'pair', got ${JSON.stringify(kind)}`);
         if (this._styles[kind]) throw new RangeError(`${where}: the ${kind} style is already defined`);
+        if (kind === 'pair' && this._species.size) throw new RangeError(`${where}: define the pair style before any species; species ${[...this._species.keys()].join(', ')} are already defined`);
         const dims = kind === 'pair' ? spec?.species : spec?.coeffs;
         if (!dims || typeof dims !== 'object') throw new RangeError(`${where}: a ${kind} style needs ${kind === 'pair' ? 'species' : 'coeffs'} dimensions`);
         this._styles[kind] = spec;
@@ -108,7 +109,11 @@ export class Topology {
         if (typeof name !== 'string' || !name) throw new RangeError(`${where}: the name must be a non-empty string`);
         if (this._species.has(name)) throw new RangeError(`${where}: species '${name}' is already defined`);
         if (!values || typeof values !== 'object') throw new RangeError(`${where} '${name}': values must be an object`);
-        if (pair) rejectUnknown(`${where} '${name}'`, values, [...Object.keys(SPECIES_UNITS), ...Object.keys(pair)]);
+        rejectUnknown(`${where} '${name}'`, values, [...Object.keys(SPECIES_UNITS), ...Object.keys(pair ?? {})]);
+        // All of a style's per-species coefficients or none, as createSystem's styles read them: none is a species
+        // without that interaction (an LJ-less site under lj/sf), and whether the style allows one is its own check.
+        const given = Object.keys(pair ?? {}).filter(k => values[k] !== undefined);
+        if (given.length && given.length < Object.keys(pair).length) throw new RangeError(`${where} '${name}': give all of the pair style's coefficients (${Object.keys(pair).join(', ')}) or none`);
         const { mass, q = 0 } = values;
         if (!Number.isFinite(mass) || mass <= 0) throw new RangeError(`${where} '${name}': mass must be finite and positive`);
         const dims = { ...pair, ...SPECIES_UNITS }, record = { ...values, q };
@@ -257,6 +262,7 @@ class Transaction {
         this._top  = topology;
         this._undo = [];
         this._open = true;
+        this._atomsChanged = false;
     }
 
     _where(command) {
@@ -310,6 +316,7 @@ class Transaction {
         store.species[i] = name;
         store.mass[i] = sp.mass;
         if (!keepCharge) store.charge[i] = sp.q;
+        this._atomsChanged = true;
         this._undo.push(() => { store.species[i] = old.species; store.mass[i] = old.mass; store.charge[i] = old.charge; });
     }
 
@@ -319,6 +326,7 @@ class Transaction {
         if (!Number.isFinite(q)) throw new RangeError(`${where}: charge must be a finite number`);
         const old = store.charge[i];
         store.charge[i] = sim.units.toInternal('charge', q);
+        this._atomsChanged = true;
         this._undo.push(() => { store.charge[i] = old; });
     }
 
@@ -332,6 +340,12 @@ class Transaction {
         this._where('rollback');
         this._close();
         for (let k = this._undo.length - 1; k >= 0; k--) this._undo[k]();
+        // Caches built while the transaction was open saw its edits. No new epoch: the state is the one before begin().
+        if (!this._undo.length) return;
+        const top = this._top;
+        top.version++;
+        if (this._atomsChanged) top.speciesVersion++;
+        top.sim.markTopologyStale();
     }
 
     _close() {

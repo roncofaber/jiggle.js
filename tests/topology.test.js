@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ParticleStore, TermTable, Simulation, SpecialPairs, createRng } from '../src/index.js';
-import { bondStyle } from '../src/input/registry.js';
+import { bondStyle, pairStyle } from '../src/input/registry.js';
 import { createUnits } from '../src/utils/units.js';
 
 test('atom ids survive swap-removal', () => {
@@ -83,11 +83,12 @@ test('a transaction rolls back exactly, also after a command threw', () => {
         atoms: [...b.atoms.subarray(0, 2 * b.count)], type: [...b.type.subarray(0, b.count)],
         levels: Array.from({ length: 36 }, (_, n) => top.special()?.level(Math.floor(n / 6), n % 6) ?? 0),
         species: store.species.slice(0, 6), mass: [...store.mass.subarray(0, 6)], charge: [...store.charge.subarray(0, 6)],
-        version: top.version, epoch: sim.ledger.epoch,
+        epoch: sim.ledger.epoch,
     });
-    const before = snap();
+    const before = snap(), versions = { version: top.version, species: top.speciesVersion };
     top.begin().commit();
     assert.deepEqual(snap(), before);
+    assert.equal(top.version, versions.version);
     const tx = top.begin();
     tx.removeBond(2, 3);
     tx.setSpecies(3, 'B');
@@ -98,17 +99,29 @@ test('a transaction rolls back exactly, also after a command threw', () => {
     tx.addBond('AA', 0, 5);
     tx.rollback();
     assert.deepEqual(snap(), before);
+    assert.equal(top.version, versions.version + 1);
+    assert.equal(top.speciesVersion, versions.species + 1);
     assert.throws(() => tx.commit(), RangeError);
     top.removeBond(0, 1);
-    assert.equal(top.version, before.version + 1);
+    assert.equal(top.version, versions.version + 2);
     assert.deepEqual(top.terms('bond', 1), [{ type: 'AA', atoms: [1, 2] }]);
 });
 
-test('defineBondType converts coefficients from the units style', () => {
+test('bond types and species convert coefficients from the units style', () => {
     const sim = new Simulation({ units: 'metal' }), top = sim.topology, u = createUnits('metal');
     top.defineStyle('bond', bondStyle('harmonic'));
     top.defineBondType('X', { K: 1, r0: 1 });
     assert.deepEqual([...top.coefficients('bond')[0]], [u.toInternal('energy/length^2', 1), u.toInternal('length', 1)]);
+    assert.throws(() => top.defineSpecies('C', { mass: 12, epsilon: 1, sigma: 3 }), /unknown option 'epsilon'/);
+    top.defineSpecies('C', { mass: 12 });
+    assert.throws(() => top.defineStyle('pair', pairStyle('lj/cut')), /before any species/);
+
+    const lj = new Simulation({ units: 'metal' }).topology;
+    lj.defineStyle('pair', pairStyle('lj/sf/coul/dsf'));
+    lj.defineSpecies('O', { mass: 16, q: -0.8, epsilon: 1, sigma: 3 });
+    assert.equal(lj.species('O').epsilon, u.toInternal('energy', 1));
+    lj.defineSpecies('H', { mass: 1, q: 0.4 });
+    assert.throws(() => lj.defineSpecies('X', { mass: 1, epsilon: 1 }), /all of the pair style's coefficients/);
 });
 
 test('removing a bonded atom keeps the other bonds on the same atoms', () => {
