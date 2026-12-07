@@ -171,3 +171,26 @@ test('bonds added by command give the same system as bonds in the input', () => 
     a.computeForces(); b.computeForces();
     for (let i = 0; i < atoms.length; i++) { near(b.store.fx[i], a.store.fx[i], `fx[${i}]`); near(b.store.fy[i], a.store.fy[i], `fy[${i}]`); }
 });
+
+test('bonded exclusions in lj/sf/coul/dsf match the input-built system', () => {
+    const atoms = [[5, 5], [6.4, 5.5], [7.6, 4.6], [9.1, 5.2], [10.2, 4.1], [11.8, 4.7]].map(([x, y], n) => ({ species: n % 2 ? 'B' : 'A', x, y }));
+    const bonds = [['AB', 0, 1], ['AB', 2, 1], ['AB', 2, 3], ['AB', 4, 3], ['AB', 4, 5]];
+    const input = {
+        box: { width: 30, height: 30 }, atoms, pair: { style: 'lj/sf/coul/dsf', cutoff: 9 }, special: { lj: [0, 0, 0], coul: [0, 0, 0] },
+        forceField: { A: { mass: 12, q: -0.3, epsilon: 0.1, sigma: 3 }, B: { mass: 14, q: 0.3, epsilon: 0.15, sigma: 3.2 }, bonds: { AB: { K: 300, r0: 1.45 } } },
+        bond: { style: 'harmonic' }, bonds,
+    };
+    const a = createSystem(input), b = createSystem({ ...input, bonds: [] });
+    b.computeForces();
+    b.topology.edit(tx => { for (const [type, i, j] of bonds) tx.addBond(type, i, j); });
+    const near = (x, y, what) => assert.ok(Math.abs(x - y) <= 1e-12 * Math.max(1, Math.abs(y)), `${what}: ${x} vs ${y}`);
+    near(b.energy().potential, a.energy().potential, 'potential');
+    a.computeForces(); b.computeForces();
+    for (let i = 0; i < atoms.length; i++) { near(b.store.fx[i], a.store.fx[i], `fx[${i}]`); near(b.store.fy[i], a.store.fy[i], `fy[${i}]`); }
+    // The pair energy is a sum over pairs, so leaving out the pairs within three bonds subtracts what each gives alone.
+    const pairEnergy = sim => { const u = sim.forces.find(f => f.constructor.name === 'PackedPairForce').potentialEnergy(sim.store, sim); return u.coulomb + u.lj; };
+    let expected = pairEnergy(createSystem({ ...input, bonds: [] }));
+    for (let i = 0; i < atoms.length; i++) for (let j = i + 1; j <= i + 3 && j < atoms.length; j++) expected -= pairEnergy(createSystem({ ...input, atoms: [atoms[i], atoms[j]], bonds: [] }));
+    const got = pairEnergy(a);
+    assert.ok(Math.abs(got - expected) <= 1e-9 * Math.abs(expected), `pair energy ${got} vs ${expected}`);
+});

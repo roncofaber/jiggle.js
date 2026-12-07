@@ -1,5 +1,14 @@
 import { ljMix } from '../utils/mixingRules.js';
 import { Force } from '../force/Force.js';
+import { SpecialPairs } from '../core/SpecialPairs.js';
+import { Topology } from '../core/Topology.js';
+
+function checkWeights(where, { lj, coul }) {
+    for (const [key, w] of [['lj', lj], ['coul', coul]]) {
+        SpecialPairs.checkWeights(`${where} ${key}`, w);
+        if (w.some(v => v !== 0 && v !== 1)) throw new RangeError(`${where}: special ${key} weights must be 0 or 1, got ${w.join(', ')}`);
+    }
+}
 
 // Cells per list radius in x and y; each column of the stencil reaches only the rows within the list radius of it.
 const CX = 3, CY = 6;
@@ -14,14 +23,17 @@ const CX = 3, CY = 6;
 // time-reversible (shellEvery = 1 is exact).
 // The LJ force is shifted in force/r, so it is the exact derivative of
 // U(r) - U(rc) + fc (r^2 - rc^2) / 2 with fc = f(rc) the force/r at the cutoff.
-// With a boundary periodic in x, x is handled like y (unwrapped, per-pair shift). With a kernel that has
-// exclusion tables (EwaldKernel), same-molecule pairs get its correction every step, since the reciprocal
-// sum includes them. Below r = clamp (default sqrt(3) Å) the LJ force is held at its value there. Pairs within one
-// molecule (molId) are left out, so createSystem needs no setSpecial for rigid molecules (excludesMolecules).
+// With a boundary periodic in x, x is handled like y (unwrapped, per-pair shift). Below r = clamp (default sqrt(3) Å)
+// the LJ force is held at its value there.
+// On a topology, pairs within one rigid molecule (level 4) and bonded pairs whose special weight is 0 are left out of
+// the lists; special weights must be 0 or 1. With a kernel that has exclusion tables (EwaldKernel), left-out charged
+// pairs get its correction every step, since the reciprocal sum includes them. LJ types (ljTypes by species name),
+// charges and exclusions are read at each list build, and a topology edit or a change in atom count rebuilds the lists
+// at the next evaluation. alwaysCharged flags neutral atoms kept in the Coulomb lists because they are charged between
+// builds (electrodes); pairs between two anchored atoms have no LJ. Atoms added later are not always charged, and are
+// anchored when fixed.
 export class PackedPairForce extends Force {
-    excludesMolecules = true;
-
-    constructor({ kernel, ljCutoff, skin = 2.0, shellEvery = 1, ljType, ljTypes, ljPairs = [], molId, alwaysCharged, anchored, clamp = null }) {
+    constructor({ kernel, ljCutoff, skin = 2.0, shellEvery = 1, topology = null, ljTypes = {}, ljPairs = [], alwaysCharged = null, anchored = null, clamp = null }) {
         super();
         // r² = 3 exactly by default: sqrt(3) squared is not 3 in floating point, and the scenes' trajectories use 3.
         this.clamp2 = clamp === null ? 3 : clamp * clamp;
@@ -31,28 +43,34 @@ export class PackedPairForce extends Force {
         this.rcL2 = ljCutoff * ljCutoff;
         this.skin = skin;
         this.shellEvery = shellEvery;
-        this.ljType = ljType;
-        this.molId = molId;
-        this.alwaysCharged = alwaysCharged;
-        this.anchored = anchored;
-        const nt = ljTypes.length;
+        const names = Object.keys(ljTypes), nt = names.length;
+        this._typeOf = new Map(names.map((name, t) => [name, t]));
         this.nt = nt;
         this.a12 = new Float64Array(nt * nt);
         this.a6 = new Float64Array(nt * nt);
         this.fc = new Float64Array(nt * nt);
         const explicit = new Map();
         for (const { types: [a, b], epsilon, sigma } of ljPairs) {
-            explicit.set(a * nt + b, { epsilon, sigma });
-            explicit.set(b * nt + a, { epsilon, sigma });
+            const ta = this._typeOf.get(a), tb = this._typeOf.get(b);
+            if (ta === undefined || tb === undefined) throw new RangeError(`PackedPairForce: ljPairs ${a}-${b} names a species not in ljTypes`);
+            explicit.set(ta * nt + tb, { epsilon, sigma });
+            explicit.set(tb * nt + ta, { epsilon, sigma });
         }
         for (let i = 0; i < nt; i++) for (let j = 0; j < nt; j++) {
-            const m = explicit.get(i * nt + j) ?? ljMix(ljTypes[i], ljTypes[j]);
+            const m = explicit.get(i * nt + j) ?? ljMix(ljTypes[names[i]], ljTypes[names[j]]);
             const s6 = m.sigma ** 6;
             const a12 = 48 * m.epsilon * s6 * s6, a6 = 24 * m.epsilon * s6;
             this.a12[i * nt + j] = a12;
             this.a6[i * nt + j] = a6;
             this.fc[i * nt + j] = a12 / this.rcL2 ** 7 - a6 / this.rcL2 ** 4;
         }
+        this.ljType = new Int32Array(0);
+        this.alwaysCharged = alwaysCharged ?? new Uint8Array(0);
+        this.anchored = anchored ?? new Uint8Array(0);
+        this._flagged = Math.min(this.alwaysCharged.length, this.anchored.length);
+        this.topology = null;
+        this._seen = { version: -1, specialVersion: -1, speciesVersion: -1, count: -1 };
+        if (topology) this.setSpecial(topology);
         this.stale = true;
         this.phase = 0;
         this.rebuilds = 0;
@@ -66,6 +84,16 @@ export class PackedPairForce extends Force {
         this.ltp = new Uint16Array(c);
         this.xa = new Int32Array(256); this.xb = new Int32Array(256); this.xsx = new Float64Array(256); this.xsy = new Float64Array(256);
         this.nX = 0;
+    }
+
+    // Follows the topology's special pairs and weights, which must be 0 or 1 at every level.
+    setSpecial(topology) {
+        if (!(topology instanceof Topology)) throw new RangeError('PackedPairForce.setSpecial: give the simulation\'s topology');
+        checkWeights('PackedPairForce.setSpecial', topology.weights);
+        this.topology = topology;
+        this._types(topology.sim.store);
+        this.stale = true;
+        return this;
     }
 
     invalidate() { this.stale = true; }
@@ -84,18 +112,70 @@ export class PackedPairForce extends Force {
         return b;
     }
 
-    // Its type, molecule and charge arrays are sized when it is made.
-    assertRemovable() {
-        throw new RangeError('PackedPairForce (the lj/sf pair styles) cannot remove atoms; build the system without them');
+    // The moved atom takes the removed one's flags; the topology renumbers its special pairs.
+    onRemove(index, last, store) {
+        this._flags(store);
+        const { alwaysCharged: ac, anchored: an } = this;
+        ac[index] = ac[last]; an[index] = an[last];
+        ac[last] = 0; an[last] = 0;
+        this._flagged = last;
+        this.stale = true;
+    }
+
+    // Atoms added since the flags were last sized: not always charged, anchored as store.fixed.
+    _flags(store) {
+        const { count, fixed } = store;
+        if (this._flagged >= count) return;
+        for (const name of ['alwaysCharged', 'anchored']) {
+            const old = this[name];
+            if (old.length < count) { const next = new Uint8Array(Math.max(count, 2 * old.length)); next.set(old); this[name] = next; }
+        }
+        for (let i = this._flagged; i < count; i++) { this.alwaysCharged[i] = 0; this.anchored[i] = fixed[i] ? 1 : 0; }
+        this._flagged = count;
+    }
+
+    // Per-atom LJ type from the species, and from the special snapshot each atom's rigid molecule (its lowest index, -1
+    // for none) and whether it has bonded partners whose weights leave the pair out.
+    _types(store) {
+        const { count, species } = store, typeOf = this._typeOf;
+        if (this.ljType.length < count) this.ljType = new Int32Array(Math.max(count, 2 * this.ljType.length));
+        const ljType = this.ljType;
+        for (let i = 0; i < count; i++) ljType[i] = typeOf.get(species[i]) ?? -1;
+        const top = this.topology, special = top?.special() ?? null;
+        this._special = special;
+        if (!special) return;
+        const mol = this._buf('_mol', Int32Array, count), bonded = this._buf('_bonded', Uint8Array, count);
+        const { lj, coul } = top.weights, wl = this._wl = [1, ...lj, 0], wc = this._wc = [1, ...coul, 0];
+        const out = [false, wl[1] === 0 || wc[1] === 0, wl[2] === 0 || wc[2] === 0, wl[3] === 0 || wc[3] === 0, false];
+        const { start, partners, levels } = special;
+        for (let i = 0; i < count; i++) {
+            let m = -1, b = 0;
+            for (let k = start[i], e = start[i + 1]; k < e; k++) {
+                if (levels[k] === 4) { if (m < 0) m = i; if (partners[k] < m) m = partners[k]; }
+                else if (out[levels[k]]) b = 1;
+            }
+            mol[i] = m; bonded[i] = b;
+        }
+    }
+
+    // Lists go stale on a topology edit (terms, special pairs, species or charges by command) or a change in atom count.
+    _current(store) {
+        const top = this.topology, seen = this._seen;
+        if (store.count === seen.count && (!top || (top.version === seen.version && top.specialVersion === seen.specialVersion && top.speciesVersion === seen.speciesVersion))) return;
+        seen.count = store.count;
+        if (top) { seen.version = top.version; seen.specialVersion = top.specialVersion; seen.speciesVersion = top.speciesVersion; }
+        this.stale = true;
     }
 
     build(store, sim) {
         const t0 = performance.now();
         const { x, y, charge, count } = store;
-        if (count > this.ljType.length) throw new RangeError('PackedPairForce (the lj/sf pair styles): atoms added after it was made; build the system with them');
+        this._flags(store);
+        this._types(store);
         const W = sim.width, H = sim.height, hH = 0.5 * H, hW = 0.5 * W;
         const px = !!sim.boundary?.periodicX, excl = !!this.k.exclusionFOverR;
-        const { ljType, molId, alwaysCharged, anchored, nt } = this;
+        const { ljType, alwaysCharged, anchored, nt, _special: special } = this;
+        const molId = special ? this._mol : null, bonded = special ? this._bonded : null, wl = this._wl, wc = this._wc;
         const rl = Math.max(this.rcC, this.rcL) + this.skin, rl2 = rl * rl;
         const rC2 = (this.rcC + this.skin) ** 2, rL2 = (this.rcL + this.skin) ** 2;
         if (H < 2.5 * rl) throw new RangeError('height must be at least 2.5 times (cutoff + skin)');
@@ -130,20 +210,20 @@ export class PackedPairForce extends Force {
         this.lfx.fill(0, 0, n); this.lfy.fill(0, 0, n);
         const lx = this.lx, ly = this.ly;
         const lc = this._buf('_lc', Uint8Array, n), lt = this._buf('_lt', Int32Array, n), lm = this._buf('_lm', Int32Array, n);
-        const lfix = this._buf('_lfix', Uint8Array, n), lcell = this._buf('_lcell', Int32Array, n);
+        const lfix = this._buf('_lfix', Uint8Array, n), lcell = this._buf('_lcell', Int32Array, n), lb = this._buf('_lb', Uint8Array, n);
         for (let a = 0; a < n; a++) {
             const m = map[a];
             lx[a] = x[m]; ly[a] = y[m]; this.xp[a] = x[m]; this.yp[a] = y[m]; this.lx0[a] = x[m]; this.ly0[a] = y[m];
             this.lq[a] = charge[m];
             lc[a] = charge[m] !== 0 || alwaysCharged[m] ? 1 : 0;
-            lt[a] = ljType[m]; lm[a] = molId[m]; lfix[a] = anchored[m]; lcell[a] = cellOf[m];
+            lt[a] = ljType[m]; lm[a] = molId ? molId[m] : -1; lb[a] = bonded ? bonded[m] : 0; lfix[a] = anchored[m]; lcell[a] = cellOf[m];
         }
         this._buf('cStart', Int32Array, n + 1); this._buf('fStart', Int32Array, n + 1); this._buf('lStart', Int32Array, n + 1);
         let nC = 0, nF = 0, nL = 0, nX = 0;
         const nearLim = this.rcC * this.rcC;
         for (let a = 0; a < n; a++) {
             const c = lcell[a], ci = (c / ny) | 0, cj = c - ci * ny;
-            const xa = lx[a], ya = ly[a], ca = lc[a], ta = lt[a], ma = lm[a], fa = lfix[a];
+            const xa = lx[a], ya = ly[a], ca = lc[a], ta = lt[a], ma = lm[a], fa = lfix[a], ba = lb[a];
             for (let ox = 0; ox <= CX; ox++) {
                 const yl = cj - reach[ox], yh = cj + reach[ox];
                 let s1l = yl, s1h = yh, s2l = 0, s2h = -1;
@@ -166,8 +246,12 @@ export class PackedPairForce extends Force {
                         dy += sy;
                         const d2 = dx * dx + dy * dy;
                         if (d2 >= rl2) continue;
-                        const same = ma >= 0 && lm[b] === ma;
-                        if (d2 < rC2 && ca && lc[b] && !same) {
+                        let outC = ma >= 0 && lm[b] === ma, outL = outC;
+                        if (ba && lb[b]) {
+                            const level = special.level(map[a], map[b]);
+                            if (level) { outC = wc[level] === 0; outL = wl[level] === 0; }
+                        }
+                        if (d2 < rC2 && ca && lc[b] && !outC) {
                             if (d2 < nearLim) {
                                 if (nC >= this.cj.length) this._grow('cj', 'cs', 'cx');
                                 this.cj[nC] = b; this.cs[nC] = sy; if (px) this.cx[nC] = sx; nC++;
@@ -175,12 +259,12 @@ export class PackedPairForce extends Force {
                                 if (nF >= this.fj.length) this._grow('fj', 'fs', 'fx');
                                 this.fj[nF] = b; this.fs[nF] = sy; if (px) this.fx[nF] = sx; nF++;
                             }
-                        } else if (same && excl && ca && lc[b]) {
+                        } else if (outC && excl && ca && lc[b]) {
                             if (nX >= this.xa.length) this._grow('xa', 'xb', 'xsx', 'xsy');
                             this.xa[nX] = a; this.xb[nX] = b; this.xsx[nX] = sx; this.xsy[nX++] = sy;
                         }
                         const tb = lt[b];
-                        if (d2 < rL2 && ta >= 0 && tb >= 0 && !(fa && lfix[b])) {
+                        if (d2 < rL2 && ta >= 0 && tb >= 0 && !outL && !(fa && lfix[b])) {
                             if (nL >= this.lj.length) this._grow('lj', 'ls', 'lxs', 'ltp');
                             this.lj[nL] = b; this.ls[nL] = sy; if (px) this.lxs[nL] = sx; this.ltp[nL++] = ta * nt + tb;
                         }
@@ -227,6 +311,7 @@ export class PackedPairForce extends Force {
     }
 
     _prepare(store, sim) {
+        this._current(store);
         if (this.stale || sim.height !== this._H || sim.width !== this._W) {
             this._H = sim.height;
             this._W = sim.width;

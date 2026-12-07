@@ -301,8 +301,8 @@ test('lj/sf/coul/dsf refuses what it cannot do', () => {
     assert.throws(() => createSystem({ ...base, boundary: 'f f', atoms: { O: 4 } }), /periodic in y; use 'lj\/cut\/coul\/dsf'/);
     assert.throws(() => createSystem({
         ...base, forceField: { ...base.forceField, bonds: { OO: { K: 100, r0: 1.5 } } }, bond: { style: 'harmonic' },
-        atoms: [{ species: 'O', x: 10, y: 10 }, { species: 'O', x: 11.5, y: 10 }], bonds: [['OO', 0, 1]],
-    }), /special weights; use 'lj\/cut\/coul\/dsf'/);
+        atoms: [{ species: 'O', x: 10, y: 10 }, { species: 'O', x: 11.5, y: 10 }], bonds: [['OO', 0, 1]], special: { lj: [0, 0, 0.5] },
+    }), /special weights must be 0 or 1; use 'lj\/cut\/coul\/dsf'/);
 });
 
 const SALT = (extra = {}) => ({
@@ -400,12 +400,28 @@ test('freeze refuses rigid-body members and per-atom charges need a Coulomb styl
     }), /Coulomb/);
 });
 
-test('lj/sf/coul/dsf refuses atoms added or removed after the build', () => {
-    const make = () => createSystem({ box: { width: 40, height: 40 }, forceField: { A: { mass: 1, epsilon: 0.1, sigma: 3 } }, atoms: { A: 4 }, pair: { style: 'lj/sf/coul/dsf', cutoff: 8 } });
-    const sim = make();
-    sim.addParticle({ x: 5, y: 5, species: 'A', mass: 1 });
-    assert.throws(() => sim.step(), /added after/);
-    assert.throws(() => make().removeParticle(0), /lj\/sf/);
+test('lj/sf/coul/dsf follows atoms added, removed and recharged after the build', () => {
+    const forceField = {
+        Na: { mass: 23, q: 1, epsilon: 0.1, sigma: 2.4 }, Cl: { mass: 35.5, q: -1, epsilon: 0.1, sigma: 4 }, P: { mass: 1 },
+    };
+    const atoms = [];
+    for (let k = 0; k < 18; k++) atoms.push({ species: k % 2 ? 'Cl' : 'Na', x: 3 + 5 * (k % 6) + (k % 4) * 0.3, y: 4 + 9 * Math.floor(k / 6) + (k % 5) * 0.4 });
+    atoms.push({ species: 'P', x: 14.5, y: 7.8 }, { species: 'P', x: 24.2, y: 18.1 });
+    const base = { box: { width: 32, height: 30 }, forceField, pair: { style: 'lj/sf/coul/dsf', cutoff: 8 } };
+    const sim = createSystem({ ...base, atoms });
+    sim.computeForces();
+    sim.addParticle({ x: 10.6, y: 26.8, species: 'Na', mass: 23, charge: 1 });
+    sim.removeParticle(3);
+    const { store } = sim, ps = [];
+    for (let i = 0; i < store.count; i++) if (store.species[i] === 'P') ps.push(i);
+    sim.topology.setCharge(ps[0], 0.4);
+    sim.topology.setSpecies(ps[1], 'Cl');
+    const final = Array.from({ length: store.count }, (_, i) => ({ species: store.species[i], x: store.x[i], y: store.y[i], q: store.charge[i] }));
+    const fresh = createSystem({ ...base, atoms: final });
+    const near = (a, b, what) => assert.ok(Math.abs(a - b) <= 1e-9 * Math.max(1, Math.abs(b)), `${what}: ${a} vs ${b}`);
+    near(sim.energy().potential, fresh.energy().potential, 'potential');
+    sim.computeForces(); fresh.computeForces();
+    for (let i = 0; i < store.count; i++) { near(store.fx[i], fresh.store.fx[i], `fx[${i}]`); near(store.fy[i], fresh.store.fy[i], `fy[${i}]`); }
 });
 
 test('electrode/conp with kspace needs the efield fix, or the electrodes would also face each other across x', () => {

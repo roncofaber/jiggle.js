@@ -192,18 +192,16 @@ test('PackedPairForce matches CoulombPairForce with periodic x and exclusions', 
     const store = sim.store, rng = createRng(11), molId = [];
     for (let m = 0; m < 20; m++) {
         // Half the molecules sit on a box edge so their sites and pairs straddle the boundaries.
-        const cx = m % 2 ? rng.random() * W : (m % 4 ? 0.3 : W - 0.3), cy = m % 3 ? rng.random() * H : 0.2, t = rng.random() * 2 * Math.PI;
+        const cx = m % 2 ? rng.random() * W : (m % 4 ? 0.3 : W - 0.3), cy = m % 3 ? rng.random() * H : 0.2, t = rng.random() * 2 * Math.PI, body = [];
         for (const [r, a, q] of [[0, 0, -0.8], [0.96, 0.9, 0.4], [0.96, -0.9, 0.4]]) {
-            store.add({ x: ((cx + r * Math.cos(t + a)) % W + W) % W, y: ((cy + r * Math.sin(t + a)) % H + H) % H, charge: q });
+            body.push(store.add({ x: ((cx + r * Math.cos(t + a)) % W + W) % W, y: ((cy + r * Math.sin(t + a)) % H + H) % H, charge: q }));
             molId.push(m);
         }
+        sim.topology._setRigid(body, body);
     }
     for (const k of ['x', 'y', 'fx', 'fy', 'charge']) { const w = new Float64Array(store._cap); w.set(store[k]); store[k] = w; }
     const n = store.count, kernel = new EwaldKernel({ cutoff: 6 });
-    const packed = new PackedPairForce({
-        kernel, ljCutoff: 6, skin: 2, ljType: new Int32Array(n).fill(-1), ljTypes: [], molId: Int32Array.from(molId),
-        alwaysCharged: new Uint8Array(n), anchored: new Uint8Array(n),
-    });
+    const packed = new PackedPairForce({ kernel, ljCutoff: 6, skin: 2, topology: sim.topology });
     const ref = new CoulombPairForce({ kernel, exclude: (i, j) => molId[i] === molId[j] });
     const e1 = packed.potentialEnergy(store, sim).coulomb, e2 = ref.potentialEnergy(store, sim);
     assert.ok(rel(e1, e2) < 1e-9, `energy ${e1} vs ${e2}`);
@@ -215,8 +213,7 @@ test('PackedPairForce matches CoulombPairForce with periodic x and exclusions', 
 test('PackedPairForce rejects a periodic box too narrow for its cells', () => {
     const sim = new Simulation({ count: 0, width: 15, height: 40, boundary: new PeriodicBoundary() });
     sim.store.add({ x: 1, y: 1, charge: 1 });
-    const one = () => new Uint8Array(1);
-    const packed = new PackedPairForce({ kernel: new EwaldKernel({ cutoff: 6 }), ljCutoff: 6, skin: 2, ljType: Int32Array.of(-1), ljTypes: [], molId: Int32Array.of(-1), alwaysCharged: one(), anchored: one() });
+    const packed = new PackedPairForce({ kernel: new EwaldKernel({ cutoff: 6 }), ljCutoff: 6, skin: 2 });
     assert.throws(() => packed.apply(sim.store, sim), RangeError);
 });
 
@@ -313,10 +310,7 @@ test('PackedPairForce energy keeps matching its force inside the close-contact c
     const sim = new Simulation({ count: 0, width: 40, height: 40, boundary: new PeriodicBoundary() });
     const store = sim.store;
     store.add({ x: 10, y: 10 }); store.add({ x: 11.4, y: 10 });
-    const packed = new PackedPairForce({
-        kernel: new EwaldKernel({ cutoff: 6 }), ljCutoff: 6, skin: 2, ljType: Int32Array.of(0, 0), ljTypes: [{ epsilon: 0.1, sigma: 3 }],
-        molId: Int32Array.of(-1, -1), alwaysCharged: new Uint8Array(2), anchored: new Uint8Array(2),
-    });
+    const packed = new PackedPairForce({ kernel: new EwaldKernel({ cutoff: 6 }), ljCutoff: 6, skin: 2, ljTypes: { default: { epsilon: 0.1, sigma: 3 } } });
     const h = 1e-4, at = x => { store.x[1] = x; return packed.potentialEnergy(store, sim).lj; };
     const dE = (at(11.4 + h) - at(11.4 - h)) / (2 * h);
     store.x[1] = 11.4;

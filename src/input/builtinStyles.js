@@ -56,9 +56,9 @@ registerPairStyle('lj/cut/coul/dsf', {
 
 // Shifted-force LJ (the exact derivative of U(r) - U(rc) + fc (r^2 - rc^2) / 2, with fc the force over r at rc; LAMMPS
 // lj/smooth/linear shifts the force itself, so the two differ by a few percent inside the cutoff) and Coulomb
-// on one PackedPairForce, which needs a box periodic in y and leaves out pairs within a rigid molecule; species with no
-// epsilon and sigma carry no LJ site. Pairs between two frozen atoms are skipped.
-function packedPair(style, params, { sim, species, pairs, neighbor, checkCutoff, frozen, charged, molecules, weights, bonded }, makeKernel) {
+// on one PackedPairForce, which needs a box periodic in y and leaves out pairs within a rigid molecule and bonded pairs
+// of special weight 0; species with no epsilon and sigma carry no LJ site. Pairs between two frozen atoms are skipped.
+function packedPair(style, params, { sim, species, pairs, neighbor, checkCutoff, frozen, charged, weights }, makeKernel) {
     const { cutoff, coulCutoff = cutoff, shellEvery = 1, clamp } = params;
     positive('pair cutoff', cutoff);
     positive('pair coulCutoff', coulCutoff);
@@ -66,30 +66,24 @@ function packedPair(style, params, { sim, species, pairs, neighbor, checkCutoff,
     checkCutoff('pair coulCutoff', coulCutoff);
     if (!Number.isInteger(shellEvery) || shellEvery < 1) throw new RangeError(`createSystem pair '${style}': shellEvery must be a positive integer`);
     if (!sim.boundary.periodicY) throw new RangeError(`createSystem pair '${style}': needs a boundary periodic in y; use 'lj/cut/coul/dsf' for others`);
-    if (bonded && [...weights.lj, ...weights.coul].some(w => w !== 1)) throw new RangeError(`createSystem pair '${style}': cannot weight bonded pairs by special weights; use 'lj/cut/coul/dsf'`);
-    const names = Object.keys(species), typeOf = new Map();
-    for (const name of names) {
-        const { epsilon, sigma } = species[name];
+    if ([...weights.lj, ...weights.coul].some(w => w !== 0 && w !== 1)) throw new RangeError(`createSystem pair '${style}': special weights must be 0 or 1; use 'lj/cut/coul/dsf' for others`);
+    const ljTypes = {};
+    for (const [name, { epsilon, sigma }] of Object.entries(species)) {
         if (epsilon === undefined && sigma === undefined) continue;
         positive(`forceField '${name}' sigma`, sigma);
         nonNegative(`forceField '${name}' epsilon`, epsilon);
-        typeOf.set(name, typeOf.size);
+        ljTypes[name] = { epsilon, sigma };
     }
-    const ljTypes = [...typeOf.keys()].map(n => ({ epsilon: species[n].epsilon, sigma: species[n].sigma }));
     const ljPairs = Object.entries(pairs).map(([key, p]) => {
         const [a, b] = key.split('-');
-        if (!typeOf.has(a) || !typeOf.has(b)) throw new RangeError(`createSystem pair '${style}': forceField.pairs ${key} names a species without epsilon and sigma`);
+        if (!(a in ljTypes) || !(b in ljTypes)) throw new RangeError(`createSystem pair '${style}': forceField.pairs ${key} names a species without epsilon and sigma`);
         if (!(p.sigma > 0) || !(p.epsilon >= 0)) throw new RangeError(`forceField.pairs ${key} needs a finite positive sigma and a non-negative epsilon, or 'mix'`);
-        return { types: [typeOf.get(a), typeOf.get(b)], epsilon: p.epsilon, sigma: p.sigma };
+        return { types: [a, b], epsilon: p.epsilon, sigma: p.sigma };
     });
-    const { count } = sim.store;
-    const ljType = Int32Array.from({ length: count }, (_, i) => typeOf.get(sim.store.species[i]) ?? -1);
-    const molId = new Int32Array(count).fill(-1);
-    molecules.forEach((members, m) => { for (const i of members) molId[i] = m; });
-    const minSigma = Math.min(...ljTypes.map(t => t.sigma));
+    const minSigma = Math.min(...Object.values(ljTypes).map(t => t.sigma));
     if (clamp !== undefined) positive('pair clamp', clamp);
     return new PackedPairForce({
-        kernel: makeKernel(coulCutoff), ljCutoff: cutoff, skin: neighbor.skin ?? 2.0, shellEvery, ljType, ljTypes, ljPairs, molId,
+        kernel: makeKernel(coulCutoff), ljCutoff: cutoff, skin: neighbor.skin ?? 2.0, shellEvery, topology: sim.topology, ljTypes, ljPairs,
         alwaysCharged: charged, anchored: frozen, clamp: clamp ?? (Number.isFinite(minSigma) ? minSigma / 2 : null),
     });
 }

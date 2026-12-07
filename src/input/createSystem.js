@@ -133,7 +133,6 @@ function addPair(sim, pair, spec, species, pairs, neighbor, weighted, build) {
     };
     const forces = [spec.make(params, { ...build, sim, species, pairs, neighbor, checkCutoff })].flat().filter(Boolean);
     for (const force of forces) {
-        if (force.excludesMolecules) continue;
         if (typeof force.setSpecial === 'function') force.setSpecial(sim.topology);
         else if (weighted) throw new RangeError(`createSystem: pair style '${style}' made a force without setSpecial, so it cannot weight bonded pairs`);
     }
