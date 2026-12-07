@@ -16,6 +16,7 @@ import { RattleConstraint }    from '../constrain/RattleConstraint.js';
 import { GroupRecenter }       from '../constrain/GroupRecenter.js';
 import { EwaldForce }          from '../kspace/EwaldForce.js';
 import { PPPMForce }           from '../kspace/PPPMForce.js';
+import { ConstantPotential }   from '../fix/ConstantPotential.js';
 const KSPACE_STYLES = ['ewald', 'pppm'];
 import { RigidBodySet }        from '../integrate/RigidBodySet.js';
 import { TERMS, findTermStyle, readTerms, readSpecial, specialPairs } from './topology.js';
@@ -252,6 +253,8 @@ export function createSystem(input = {}) {
         if (part instanceof Thermostat) { sim.addThermostat(part); return; }
         part.enabled = true;
         sim.addForce(part);
+        // the electrode solver sets the charges the other forces read, so it runs first
+        if (part instanceof ConstantPotential) sim.forces = [part, ...sim.forces.filter(f => f !== part)];
     };
     for (const f of fixSpecs) if (f.spec.topology) makeFix(f);
 

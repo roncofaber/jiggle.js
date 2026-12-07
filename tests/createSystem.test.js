@@ -303,3 +303,51 @@ test('efield pushes charges and reports its energy', () => {
     const { x, imageX } = sim.store;
     assert.ok(Math.abs(sim.energy().potential - -0.01 * (x[0] + imageX[0] * 40)) < 1e-9);
 });
+
+// Two 2-layer gold electrodes (left x = 2, 5; right x = 35, 38) and a Na+ 3 Å from the left surface, in a slab.
+const CELL = (fixes = []) => {
+    const atoms = [], left = [], right = [];
+    for (const [x, side] of [[2, left], [5, left], [35, right], [38, right]]) {
+        for (let r = 0; r < 8; r++) { side.push(atoms.length); atoms.push({ species: 'Au', x, y: 3 * r + (x === 5 || x === 35 ? 1.5 : 0) }); }
+    }
+    atoms.push({ species: 'Na', x: 8, y: 13.5 }, { species: 'Cl', x: 25, y: 6 }, { species: 'Na', x: 20, y: 18 }, { species: 'Cl', x: 14, y: 2 });
+    return {
+        box: { width: 40, height: 24 }, boundary: 'f p', seed: 1,
+        forceField: { Au: { mass: 197, epsilon: 0.5, sigma: 2.6 }, Na: { mass: 23, q: 1, epsilon: 0.1, sigma: 2.4 }, Cl: { mass: 35.5, q: -1, epsilon: 0.1, sigma: 4 } },
+        atoms, groups: { left, right }, pair: { style: 'lj/sf/coul/dsf', cutoff: 6 }, fixes,
+    };
+};
+const CONP = { style: 'electrode/conp', left: 'left', right: 'right', potential: 2, planeLeft: 0, planeRight: 0 };
+
+test('electrode/conp from an input matches the electrode solver built by hand', async () => {
+    const { ConstantPotential } = await import('../src/index.js');
+    const sim = createSystem(CELL([CONP]));
+    assert.equal(sim.forces[0].constructor.name, 'ConstantPotential');
+    sim.computeForces();
+    const hand = createSystem(CELL());
+    const kernel = hand.forces.find(f => f.constructor.name === 'PackedPairForce').k;
+    const cpm = new ConstantPotential({ coulomb: kernel, left: hand.groups.get('left').indices, right: hand.groups.get('right').indices, potential: 2, planeLeft: 0, planeRight: 0 });
+    cpm.update(hand.store, hand);
+    let total = 0;
+    for (let i = 0; i < 32; i++) {
+        assert.ok(Math.abs(sim.store.charge[i] - hand.store.charge[i]) < 1e-10, `gold ${i}`);
+        total += sim.store.charge[i];
+    }
+    assert.ok(Math.abs(total) < 1e-10);
+    assert.ok(sim.store.charge.subarray(0, 32).some(q => q !== 0));
+});
+
+test('gold neutral at build feels Coulomb forces once charged', () => {
+    const sim = createSystem(CELL([{ ...CONP, potential: 0 }]));
+    const { store } = sim, pairs = sim.forces.find(f => f.constructor.name === 'PackedPairForce'), ion = 32, gold = 12;
+    const ionForce = () => { store.resetForces(); pairs.apply(store, sim); return store.fx[ion]; };
+    store.charge.fill(0, 0, 32);
+    pairs.invalidate();
+    const neutral = ionForce();
+    store.charge[gold] = -0.3;
+    const listed = ionForce();
+    pairs.invalidate();
+    const rebuilt = ionForce();
+    assert.ok(Math.abs(rebuilt - neutral) > 1, 'the charged gold atom pulls the ion');
+    assert.ok(Math.abs(listed - rebuilt) < 1e-9 * Math.abs(rebuilt), `listed ${listed}, rebuilt ${rebuilt}`);
+});

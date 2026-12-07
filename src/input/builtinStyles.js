@@ -17,6 +17,7 @@ import { HarmonicAngleForce } from '../angle/HarmonicAngleForce.js';
 import { PackedPairForce }   from '../pair/PackedPairForce.js';
 import { EwaldKernel }       from '../pair/EwaldKernel.js';
 import { FiniteFieldForce }  from '../fix/FiniteFieldForce.js';
+import { ConstantPotential } from '../fix/ConstantPotential.js';
 import { registerPairStyle, registerFixStyle, registerBondStyle, registerAngleStyle, positive, nonNegative } from './registry.js';
 
 function checkLJ(species, pairs) {
@@ -103,6 +104,25 @@ registerPairStyle('lj/sf/coul/long', {
     keys: { cutoff: 'length', coulCutoff: 'length', shellEvery: null, clamp: 'length' }, species: LJ_SPECIES, coulomb: true, longRange: true,
     make: (params, context) => packedPair('lj/sf/coul/long', params, context,
         rc => new EwaldKernel({ cutoff: rc, accuracy: context.kspaceInput.accuracy ?? 1e-5 })),
+});
+
+// Constant-potential electrodes on two groups, as LAMMPS fix electrode/conp, solved with the pair style's Coulomb
+// kernel and, when present, the kspace solver and the efield fix. createSystem puts it first among the forces.
+registerFixStyle('electrode/conp', {
+    keys: {
+        left: null, right: null, potential: 'energy/charge', mode: null, charge: 'charge', sites: null, every: null, selfRadius: 'length',
+        invertEvery: null, planeLeft: 'length', planeRight: 'length', temperature: 'temperature', thermoTau: 'time',
+    },
+    make({ left, right, planeLeft, planeRight, ...rest }, { sim, rng, coulomb, kspace, field }) {
+        if (!coulomb) throw new RangeError("createSystem fix 'electrode/conp': needs a pair style with Coulomb");
+        const indices = name => {
+            const g = sim.groups.get(name);
+            if (!g) throw new RangeError(`createSystem fix 'electrode/conp': unknown group '${name}'`);
+            return g.indices;
+        };
+        if (planeLeft === undefined || planeRight === undefined) throw new RangeError("createSystem fix 'electrode/conp': needs planeLeft and planeRight");
+        return new ConstantPotential({ ...rest, coulomb, left: indices(left), right: indices(right), planeLeft, planeRight, kspace, field, rng });
+    },
 });
 
 // A uniform field along +x on every charge, as LAMMPS fix efield (kcal/(mol Å e) in real units).
