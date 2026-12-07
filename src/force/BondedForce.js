@@ -1,9 +1,59 @@
 import { Force } from './Force.js';
+import { TermTable } from '../core/TermTable.js';
 
-// What the bonded forces share: atoms are referenced by index, so removing a particle (which swap-removes and
-// renumbers) would silently bond the wrong atoms.
+const ARITY = { bond: 2, angle: 3 };
+
+// What the bonded forces share: a term table and a flat array of coefficients (keys, in that order) per term type.
+// On a topology ({ topology, kind, skipTypes }) the force reads the topology's table and coefficient rows on every
+// call, converting a coefficient with fromTopology[key] where the topology stores it in other units, and leaves out
+// the terms whose type is in skipTypes. From an explicit list it holds a private table with one type per term, whose
+// atom indices cannot follow a swap-remove, so removing a particle is refused.
 export class BondedForce extends Force {
+    constructor({ kind, keys, list, atoms, fromTopology = {} }, { topology = null, kind: given = kind, skipTypes = null } = {}) {
+        super();
+        this._keys = keys;
+        this._fromTopology = fromTopology;
+        this._skip = null;
+        if (topology) {
+            if (list.length) throw new RangeError(`${this.constructor.name}: give a list of terms or a topology, not both`);
+            if (given !== kind) throw new RangeError(`${this.constructor.name}: kind must be '${kind}', got ${JSON.stringify(given)}`);
+            if (skipTypes !== null && !(skipTypes instanceof Set)) throw new RangeError(`${this.constructor.name}: skipTypes must be a Set of ${kind} type names`);
+            this.topology = topology;
+            this.skipTypes = skipTypes ?? new Set();
+            this._table = topology.tables[kind];
+            this._coefficients = new Float64Array(0);
+            this._typesSeen = 0;
+            return;
+        }
+        this.topology = null;
+        this._table = new TermTable({ kind, arity: ARITY[kind] });
+        list.forEach((term, n) => this._table.add(n, atoms.map(a => term[a])));
+        this._coefficients = Float64Array.from(list.flatMap(term => keys.map(k => term[k])));
+    }
+
+    // Types are only ever appended to a topology, so the rows seen so far stay valid.
+    _coeffs() {
+        const top = this.topology;
+        if (top && top.coefficients(this._table.kind).length !== this._typesSeen) this._readTopology();
+        return this._coefficients;
+    }
+
+    _readTopology() {
+        const top = this.topology, kind = this._table.kind, rows = top.coefficients(kind), names = top._types[kind].names;
+        const styleKeys = Object.keys(top._styles[kind]?.coeffs ?? {}), columns = this._keys.map(k => styleKeys.indexOf(k));
+        if (columns.includes(-1)) throw new RangeError(`${this.constructor.name}: the topology's ${kind} style has coefficients ${styleKeys.join(', ')}, not ${this._keys.join(', ')}`);
+        const n = this._keys.length, c = new Float64Array(rows.length * n), skip = new Uint8Array(rows.length);
+        rows.forEach((row, t) => {
+            this._keys.forEach((key, k) => { const v = row[columns[k]], to = this._fromTopology[key]; c[t * n + k] = to ? to(v) : v; });
+            skip[t] = this.skipTypes.has(names[t]) ? 1 : 0;
+        });
+        this._coefficients = c;
+        this._skip = this.skipTypes.size ? skip : null;
+        this._typesSeen = rows.length;
+    }
+
     assertRemovable() {
+        if (this.topology) return;
         throw new RangeError(`${this.constructor.name}: cannot remove a particle from a simulation with bonded terms, which refer to atoms by index`);
     }
 }

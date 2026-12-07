@@ -1,5 +1,6 @@
 import { checkCutoff } from '../boundary/wrap.js';
 import { SpecialPairs } from '../core/SpecialPairs.js';
+import { Topology } from '../core/Topology.js';
 import { Force } from '../force/Force.js';
 
 // Real-space Coulomb pairs within kernel.rc for any Simulation, through a cell list and the boundary's minimum
@@ -14,18 +15,32 @@ export class CoulombPairForce extends Force {
         this._head = null;
         this._next = null;
         this._special = null;
+        this._topology = null;
         this._coul = null;
         this._lj = null;
     }
 
     // special: a SpecialPairs; coul and lj: the weights of its 1-2, 1-3 and 1-4 levels. As LAMMPS coul/dsf and
     // coul/long, a special pair gets the kernel's term less (1 - coul) times the bare Coulomb, and is left out (or,
-    // with exclusion tables, corrected as an exclusion) only when its lj weight is 0 too.
+    // with exclusion tables, corrected as an exclusion) only when its lj weight is 0 too. Or a Topology alone, followed
+    // on every call: its special() snapshot and its weights.
     setSpecial(special, { coul, lj = coul } = {}) {
-        this._special = special;
+        this._topology = special instanceof Topology ? special : null;
+        if (this._topology) ({ coul, lj } = special.weights);
+        this._special = this._topology ? null : special;
         this._coul = special ? [1, ...SpecialPairs.checkWeights('CoulombPairForce.setSpecial coul', coul), 0] : null;
         this._lj = special ? [1, ...SpecialPairs.checkWeights('CoulombPairForce.setSpecial lj', lj), 0] : null;
         return this;
+    }
+
+    // As PairForce._specialNow: null when nothing is weighted or left out.
+    _specialNow() {
+        const top = this._topology;
+        if (!top) return this._special;
+        const special = top.special(), { coul, lj } = top.weights;
+        if (!special || (top._rigidAtoms === 0 && coul[0] === 1 && coul[1] === 1 && coul[2] === 1)) return null;
+        for (let k = 0; k < 3; k++) { this._coul[k + 1] = coul[k]; this._lj[k + 1] = lj[k]; }
+        return special;
     }
 
     assertRemovable() { if (this._special) SpecialPairs.refuseRemoval(this); }
@@ -35,7 +50,7 @@ export class CoulombPairForce extends Force {
         const rc = this.kernel.rc, W = sim.width, H = sim.height;
         checkCutoff(sim, rc, 'CoulombPairForce');
         const nx = Math.max(1, Math.floor(W / rc)), ny = Math.max(1, Math.floor(H / rc));
-        const exclude = this.exclude, corrected = !!this.kernel.exclusionFOverR, special = this._special, wc = this._coul, wl = this._lj;
+        const exclude = this.exclude, corrected = !!this.kernel.exclusionFOverR, special = this._specialNow(), wc = this._coul, wl = this._lj;
         const check = (i, j) => {
             const mi = bc.minImage(x[i] - x[j], y[i] - y[j], sim), dx = mi[0], dy = mi[1], r2 = dx * dx + dy * dy;
             const level = special ? special.level(i, j) : 0;

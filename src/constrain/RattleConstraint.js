@@ -16,23 +16,54 @@ export class RattleConstraint extends Constraint {
         }
         if (!(tolerance > 0)) throw new RangeError('RattleConstraint: tolerance must be positive');
         if (!Number.isInteger(maxIter) || maxIter <= 0) throw new RangeError('RattleConstraint: maxIter must be a positive integer');
-        this.pairs = pairs.map(p => [...p]);
+        this._pairs = pairs.map(p => [...p]);
+        this._view = null;
         this.tolerance = tolerance;
         this.maxIter = maxIter;
     }
 
+    // A view of the topology's bonds of the given types, each held at its type's r0, followed on every call: adding or
+    // removing such a bond adds or removes a constraint, and atom removal needs no renumbering here.
+    static fromTopology(topology, types, { tolerance, maxIter } = {}) {
+        if (!(types instanceof Set)) throw new RangeError('RattleConstraint.fromTopology: types must be a Set of bond type names');
+        const c = new RattleConstraint({ pairs: [], ...(tolerance !== undefined && { tolerance }), ...(maxIter !== undefined && { maxIter }) });
+        c._view = { topology, types, version: -1, typesSeen: -1 };
+        return c;
+    }
+
+    get pairs() {
+        const view = this._view;
+        if (!view) return this._pairs;
+        const top = view.topology, table = top.tables.bond, rows = top.coefficients('bond');
+        if (view.version !== table.version || view.typesSeen !== rows.length) {
+            const r0 = Object.keys(top._styles.bond?.coeffs ?? {}).indexOf('r0'), names = top._types.bond.names, pairs = [];
+            for (let b = 0; b < table.count; b++) {
+                const t = table.type[b];
+                if (!view.types.has(names[t])) continue;
+                const d = rows[t][r0];
+                if (!(d > 0)) throw new RangeError(`RattleConstraint: bond type '${names[t]}' needs a positive r0 to be constrained`);
+                pairs.push([table.atoms[2 * b], table.atoms[2 * b + 1], d]);
+            }
+            this._pairs = pairs;
+            view.version = table.version;
+            view.typesSeen = rows.length;
+        }
+        return this._pairs;
+    }
+
     dof(group = null) {
-        if (!group) return this.pairs.length;
+        const pairs = this.pairs;
+        if (!group) return pairs.length;
         let n = 0;
-        for (const [i, j] of this.pairs) if (group.has(i) && group.has(j)) n++;
+        for (const [i, j] of pairs) if (group.has(i) && group.has(j)) n++;
         return n;
     }
 
     positions(sim, reference, h) {
-        const { x, y, vx, vy, mass, fixed } = sim.store, bc = sim.boundary, tol2 = 2 * this.tolerance;
+        const { x, y, vx, vy, mass, fixed } = sim.store, bc = sim.boundary, tol2 = 2 * this.tolerance, pairs = this.pairs;
         for (let iter = 0; iter < this.maxIter; iter++) {
             let done = true;
-            for (const [i, j, d] of this.pairs) {
+            for (const [i, j, d] of pairs) {
                 const wi = fixed[i] ? 0 : 1 / mass[i], wj = fixed[j] ? 0 : 1 / mass[j];
                 if (wi + wj === 0) continue;
                 const [dx, dy] = bc.minImage(x[i] - x[j], y[i] - y[j], sim);
@@ -54,10 +85,10 @@ export class RattleConstraint extends Constraint {
     }
 
     velocities(sim) {
-        const { x, y, vx, vy, mass, fixed } = sim.store, bc = sim.boundary;
+        const { x, y, vx, vy, mass, fixed } = sim.store, bc = sim.boundary, pairs = this.pairs;
         for (let iter = 0; iter < this.maxIter; iter++) {
             let done = true;
-            for (const [i, j, d] of this.pairs) {
+            for (const [i, j, d] of pairs) {
                 const wi = fixed[i] ? 0 : 1 / mass[i], wj = fixed[j] ? 0 : 1 / mass[j];
                 if (wi + wj === 0) continue;
                 const [dx, dy] = bc.minImage(x[i] - x[j], y[i] - y[j], sim);
@@ -75,13 +106,15 @@ export class RattleConstraint extends Constraint {
     }
 
     assertRemovable(index) {
-        if (this.pairs.some(([i, j]) => i === index || j === index)) {
+        if (this._view) return;
+        if (this._pairs.some(([i, j]) => i === index || j === index)) {
             throw new RangeError(`RattleConstraint: cannot remove atom ${index}, which is constrained`);
         }
     }
 
     onRemove(index, last) {
-        for (const p of this.pairs) {
+        if (this._view) return;
+        for (const p of this._pairs) {
             if (p[0] === last) p[0] = index;
             if (p[1] === last) p[1] = index;
         }

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ParticleStore, TermTable, Simulation, SpecialPairs, createRng } from '../src/index.js';
+import { ParticleStore, TermTable, Simulation, SpecialPairs, createRng, createSystem } from '../src/index.js';
 import { bondStyle, pairStyle } from '../src/input/registry.js';
 import { createUnits } from '../src/utils/units.js';
 
@@ -143,4 +143,32 @@ test('removing a bonded atom keeps the other bonds on the same atoms', () => {
     for (let j = 0; j < 6; j++) assert.equal(top.special().level(5, j) + top.special().level(j, 5), 0);
     for (let i = 0; i < store.count; i++) assert.equal(top.indexOf(store.id[i]), i);
     assert.equal(top.indexOf(1), -1);
+    const moved = chain(4, 0);
+    moved.topology.addBond('AA', 2, 3);
+    const version = moved.topology.version;
+    moved.removeParticle(0);
+    assert.equal(moved.topology.version, version + 1, 'renumbering a bonded atom is a topology change');
+});
+
+test('bonds added by command give the same system as bonds in the input', () => {
+    const atoms = [[5, 5], [6.4, 5.5], [7.6, 4.6], [9.1, 5.2], [10.2, 4.1], [11.8, 4.7]].map(([x, y], n) => ({ species: n % 2 ? 'B' : 'A', x, y }));
+    const bonds = [['AB', 0, 1], ['AB', 2, 1], ['AB', 2, 3], ['AB', 4, 3], ['AB', 4, 5]];
+    const angles = [['ABA', 0, 1, 2], ['BAB', 1, 2, 3], ['ABA', 2, 3, 4], ['BAB', 3, 4, 5]];
+    const input = {
+        box: { width: 30, height: 30 }, atoms, pair: { style: 'lj/cut/coul/dsf', cutoff: 9 }, special: { lj: [0, 0, 0.5], coul: [0, 0, 0.5] },
+        forceField: {
+            A: { mass: 12, q: -0.3, epsilon: 0.1, sigma: 3 }, B: { mass: 14, q: 0.3, epsilon: 0.15, sigma: 3.2 },
+            bonds: { AB: { K: 300, r0: 1.45 } }, angles: { ABA: { K: 50, theta0: 115 }, BAB: { K: 40, theta0: 125 } },
+        },
+        bond: { style: 'harmonic' }, angle: { style: 'harmonic' }, bonds, angles,
+    };
+    const a = createSystem(input), b = createSystem({ ...input, bonds: [], angles: [] });
+    b.topology.edit(tx => {
+        for (const [type, i, j] of bonds) tx.addBond(type, i, j);
+        for (const [type, i, j, k] of angles) tx.addAngle(type, i, j, k);
+    });
+    const near = (x, y, what) => assert.ok(Math.abs(x - y) <= 1e-12 * Math.max(1, Math.abs(y)), `${what}: ${x} vs ${y}`);
+    near(b.energy().potential, a.energy().potential, 'potential');
+    a.computeForces(); b.computeForces();
+    for (let i = 0; i < atoms.length; i++) { near(b.store.fx[i], a.store.fx[i], `fx[${i}]`); near(b.store.fy[i], a.store.fy[i], `fy[${i}]`); }
 });

@@ -1,6 +1,7 @@
 import { pairKey, normalizePairs } from '../utils/mixingRules.js';
 import { CellGrid }                from '../utils/CellGrid.js';
 import { SpecialPairs }            from '../core/SpecialPairs.js';
+import { Topology }                from '../core/Topology.js';
 import { Force } from '../force/Force.js';
 
 // The shared engine of the species pair styles: a table of per-pair entries built from species coefficients, a
@@ -40,6 +41,7 @@ export class PairForce extends Force {
         this._typeOf  = null;
         this._grid    = new CellGrid();
         this._special = null;
+        this._topology = null;
         this._weights = null;
 
         this.skin     = skin;
@@ -60,10 +62,24 @@ export class PairForce extends Force {
 
     // special: a SpecialPairs (or anything with level(i, j) giving 0 for ordinary pairs, 1 to 3 for 1-2, 1-3 and 1-4
     // pairs and 4 for pairs in one rigid molecule, which are left out); lj: the factors of the three bonded levels.
+    // Or a Topology alone, followed on every call: its special() snapshot and its weights.lj.
     setSpecial(special, { lj } = {}) {
-        this._special = special;
+        this._topology = special instanceof Topology ? special : null;
+        if (this._topology) lj = special.weights.lj;
+        this._special = this._topology ? null : special;
         this._weights = special ? [1, ...SpecialPairs.checkWeights(`${this.constructor.name}.setSpecial lj`, lj), 0] : null;
         return this;
+    }
+
+    // The snapshot and weights for this call; none while the topology has nothing to weight, or (with every weight 1)
+    // nothing to leave out, so the loops take the path without a lookup per pair.
+    _specialNow() {
+        const top = this._topology;
+        if (!top) return this._special;
+        const special = top.special(), lj = top.weights.lj, w = this._weights;
+        if (!special || (top._rigidAtoms === 0 && lj[0] === 1 && lj[1] === 1 && lj[2] === 1)) return null;
+        w[1] = lj[0]; w[2] = lj[1]; w[3] = lj[2];
+        return special;
     }
 
     assertRemovable() { if (this._special) SpecialPairs.refuseRemoval(this); }
@@ -129,7 +145,7 @@ export class PairForce extends Force {
     }
 
     potentialEnergy(store, sim) {
-        const { _fp: fp, _n: n, _maxRc: maxRc, _special: special, _weights: w, _indexed: indexed } = this;
+        const { _fp: fp, _n: n, _maxRc: maxRc, _weights: w, _indexed: indexed } = this, special = this._specialNow();
         const { x, y, count } = store;
         const bc       = sim?.boundary;
         const periodic = bc?.isPeriodic ?? false;
@@ -156,7 +172,7 @@ export class PairForce extends Force {
     }
 
     apply(store, sim) {
-        const { _fp: fp, _n: n, _maxRc: maxRc, _special: special, _weights: w, _indexed: indexed } = this;
+        const { _fp: fp, _n: n, _maxRc: maxRc, _weights: w, _indexed: indexed } = this, special = this._specialNow();
         const { x, y, fx, fy, count } = store;
         const bc       = sim?.boundary;
         const periodic = bc?.isPeriodic ?? false;

@@ -19,7 +19,7 @@ import { PPPMForce }           from '../kspace/PPPMForce.js';
 import { ConstantPotential }   from '../fix/ConstantPotential.js';
 const KSPACE_STYLES = ['ewald', 'pppm'];
 import { RigidBodySet }        from '../integrate/RigidBodySet.js';
-import { TERMS, findTermStyle, readTerms, readSpecial, specialPairs } from './topology.js';
+import { TERMS, findTermStyle, readTerms, readSpecial } from './topology.js';
 
 const TOP = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'bond', 'angle', 'bonds', 'angles', 'special', 'neighbor', 'velocity', 'fixes', 'seed', 'properties', 'integrator', 'groups', 'constraints', 'rigid', 'limit', 'kspace', 'dielectric'];
 const INTEGRATORS = { baoab: BAOABIntegrator, verlet: VelocityVerletIntegrator };
@@ -112,7 +112,7 @@ function placeAtoms(sim, atoms, species, box, rng, props) {
     for (const [name, n] of entries) for (let i = 0; i < n; i++, k++) add(name, positions[k][0], positions[k][1]);
 }
 
-function addPair(sim, pair, spec, species, pairs, neighbor, special, weights, rigid, build) {
+function addPair(sim, pair, spec, species, pairs, neighbor, weighted, build) {
     const charged = Object.values(species).some(sp => sp.q) || sim.store.charge.subarray(0, sim.store.count).some(q => q !== 0);
     const coulombStyles = () => pairStyleNames(s => s.coulomb).join(', ');
     if (spec === null) {
@@ -132,12 +132,10 @@ function addPair(sim, pair, spec, species, pairs, neighbor, special, weights, ri
         throw new RangeError(`createSystem: ${name} plus neighbor skin (${len(reach)}) must be less than half the periodic box length (${len(half)})`);
     };
     const forces = [spec.make(params, { ...build, sim, species, pairs, neighbor, checkCutoff })].flat().filter(Boolean);
-    if (special && (rigid || [...weights.lj, ...weights.coul].some(w => w !== 1))) {
-        for (const force of forces) {
-            if (force.excludesMolecules) continue;
-            if (typeof force.setSpecial !== 'function') throw new RangeError(`createSystem: pair style '${style}' made a force without setSpecial, so it cannot weight bonded pairs`);
-            force.setSpecial(special, weights);
-        }
+    for (const force of forces) {
+        if (force.excludesMolecules) continue;
+        if (typeof force.setSpecial === 'function') force.setSpecial(sim.topology);
+        else if (weighted) throw new RangeError(`createSystem: pair style '${style}' made a force without setSpecial, so it cannot weight bonded pairs`);
     }
     for (const force of forces) sim.addForce(force);
     build.coulomb = forces.map(f => f.kernel ?? f.k).find(Boolean) ?? null;
@@ -239,6 +237,7 @@ export function createSystem(input = {}) {
         angle: readTerms('angle', termSpecs.angle, angle, forceField.angles ?? undefined, angles, sim.store.count),
     };
     const molecules = addRigid(sim, rigid, species, limit?.omega);
+    for (const members of molecules) sim.topology._setRigid(members, members);
 
     if (!groups || typeof groups !== 'object' || Array.isArray(groups)) throw new RangeError('createSystem: groups must be { name: [atom indices] }');
     for (const [name, indices] of Object.entries(groups)) {
@@ -270,7 +269,10 @@ export function createSystem(input = {}) {
         for (const name of [f.params.left, f.params.right]) for (const i of sim.groups.get(name)?.indices ?? []) build.charged[i] = 1;
     }
     Object.assign(build, { molecules, weights, bonded: !!terms.bond?.entries.length });
-    addPair(sim, pair, pairSpec, species, pairs, neighbor, specialPairs(sim.store.count, terms.bond, molecules), weights, molecules.length > 0, build);
+    sim.topology.weights = { lj: [...weights.lj], coul: [...weights.coul] };
+    const weighted = (build.bonded || molecules.length > 0) && (molecules.length > 0 || [...weights.lj, ...weights.coul].some(w => w !== 1));
+    addPair(sim, pair, pairSpec, species, pairs, neighbor, weighted, build);
+    defineSpecies(sim.topology, pairSpec, input.forceField);
     const { shaken, others } = readConstraints(constraints, terms.bond, sim);
     if (kspace) {
         const { style, accuracy = 1e-5, order, mesh } = kspace;
@@ -279,10 +281,16 @@ export function createSystem(input = {}) {
             : new PPPMForce({ kernel: build.coulomb, accuracy, ...(order !== undefined && { order }), ...(mesh !== undefined && { mesh }) });
         sim.addForce(build.kspace);
     }
+    const top = sim.topology;
     for (const [kind, t] of Object.entries(terms)) {
         if (!t) continue;
+        const list = TERMS[kind].list;
+        top.defineStyle(kind, termSpecs[kind]);
         const entries = kind === 'bond' ? t.entries.filter(b => !shaken.types.has(b.type)) : t.entries;
-        const force = termSpecs[kind].make(t.params, { sim, types: t.types, [TERMS[kind].list]: entries });
+        const force = termSpecs[kind].make(t.params, { sim, types: t.types, [list]: entries, topology: top, ...(kind === 'bond' && { skipTypes: shaken.types }) });
+        for (const [name, coeffs] of Object.entries(input.forceField[list] ?? {})) top._defineType(kind, `createSystem forceField.${list}`, name, coeffs);
+        const index = top._types[kind].index;
+        for (const e of t.entries) top._addTerm(kind, index.get(e.type), TERMS[kind].atoms.map(a => e[a]));
         if (force) sim.addForce(force);
     }
 
@@ -351,6 +359,15 @@ function readFix(fix) {
     return { spec, style, params };
 }
 
+// The species table, from the input's own values: the topology converts them from the units style as toInternal does.
+function defineSpecies(topology, pairSpec, forceField) {
+    if (pairSpec) topology.defineStyle('pair', pairSpec);
+    const { pairs, bonds, angles, ...species } = forceField;
+    for (const [name, values] of Object.entries(species)) {
+        topology.defineSpecies(name, Object.fromEntries(Object.entries(values).filter(([, v]) => v !== undefined)));
+    }
+}
+
 // constraints: [{ style: 'shake', bonds: [type, ...], tolerance?, maxIter? }]: the bonds of those types become fixed
 // distances at their r0, held by SHAKE and RATTLE, and leave the bond force; they still count as bonds for the special
 // pair weights. [{ style: 'recenter', group }]: the group's centre of mass is held where it is after the first drift.
@@ -364,10 +381,10 @@ function readConstraints(constraints, bonds, sim) {
         if (!group) throw new RangeError(`createSystem constraint 'recenter': unknown group '${c.group}'`);
         others.push(new GroupRecenter({ indices: Array.from(group.indices) }));
     }
-    return { shaken: readShake(constraints.filter(c => c?.style !== 'recenter'), bonds), others };
+    return { shaken: readShake(constraints.filter(c => c?.style !== 'recenter'), bonds, sim.topology), others };
 }
 
-function readShake(constraints, bonds) {
+function readShake(constraints, bonds, topology) {
     const types = new Set(), out = [];
     for (const c of constraints) {
         if (!c || c.style !== 'shake') throw new RangeError(`createSystem: unknown constraint style '${c?.style}'; known: shake, recenter`);
@@ -378,8 +395,7 @@ function readShake(constraints, bonds) {
             if (!(bonds.types[type].r0 > 0)) throw new RangeError(`createSystem constraint 'shake': bond type '${type}' needs a positive r0`);
             types.add(type);
         }
-        const pairs = bonds.entries.filter(b => c.bonds.includes(b.type)).map(b => [b.i, b.j, b.r0]);
-        if (pairs.length) out.push(new RattleConstraint({ pairs, ...(c.tolerance !== undefined && { tolerance: c.tolerance }), ...(c.maxIter !== undefined && { maxIter: c.maxIter }) }));
+        out.push(RattleConstraint.fromTopology(topology, new Set(c.bonds), { tolerance: c.tolerance, maxIter: c.maxIter }));
     }
     return { types, constraints: out };
 }

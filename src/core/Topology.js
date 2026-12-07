@@ -174,6 +174,7 @@ export class Topology {
     _renumber(from, to, removedId) {
         this._ids.delete(removedId);
         if (from !== to) {
+            if (Object.values(this.tables).some(t => t.termsOf(from).length)) this.version++;
             for (const table of Object.values(this.tables)) table.renumber(from, to);
             const row = this._rows[from];
             this._rows[to] = row;

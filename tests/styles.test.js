@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createSystem, AbsorbingBoundary, GroupRecenter, createUnits, DSFKernel, COULOMB_K } from '../src/index.js';
+import { createSystem, AbsorbingBoundary, GroupRecenter, HarmonicBondForce, createUnits, DSFKernel, COULOMB_K } from '../src/index.js';
 
 const close = (a, b, tol, what) => assert.ok(Math.abs(a - b) <= tol * Math.max(1, Math.abs(b)), `${what}: ${a} vs ${b}`);
 
@@ -72,7 +72,7 @@ test('bonded styles: harmonic and fene bonds and the harmonic angle give their e
         10 * (Math.PI / 6) ** 2, 'harmonic angle');
 });
 
-test('special pairs: bonded atoms feel no pair force by default, the weights bring it back, and a bonded atom cannot be removed', () => {
+test('special pairs: bonded atoms feel no pair force by default, the weights bring it back, and removing an atom takes its bonds', () => {
     const lj = { epsilon: 0.2, sigma: 3 };
     const chain = (special, ff = { X: { mass: 10, ...lj } }, pair = { style: 'lj/cut', cutoff: 9 }) => createSystem({
         box: { width: 40, height: 40 }, forceField: { ...ff, bonds: { b: { K: 0, r0: 3.4 } } },
@@ -86,22 +86,26 @@ test('special pairs: bonded atoms feel no pair force by default, the weights bri
     const ions = { X: { mass: 10, q: 1, ...lj } }, coul = { style: 'lj/cut/coul/dsf', cutoff: 9 };
     assert.equal(chain(undefined, ions, coul).energy().potential, 0);
     assert.ok(chain({ coul: [1, 1, 0] }, ions, coul).energy().potential > 0);
-    assert.throws(() => chain().removeParticle(1), /cannot remove/);
+    const cut = chain();
+    cut.removeParticle(1);
+    close(cut.energy().potential, U(6.8), 1e-12, 'the ends, no longer 1-3, after removing the middle atom');
     const recentered = chain(), recenter = new GroupRecenter({ indices: [0, 2] });
-    recentered.addConstraint(recenter);
+    recentered.addConstraint(recenter).addForce(new HarmonicBondForce({ bonds: [{ i: 0, j: 2, K: 0, r0: 6.8 }] }));
     assert.throws(() => recentered.removeParticle(0), /cannot remove/);
     assert.deepEqual([...recenter.indices], [0, 2]);
     const absorbing = createSystem({
         box: { width: 40, height: 40 }, boundary: new AbsorbingBoundary(), forceField: { X: { mass: 10 }, bonds: { b: { K: 1, r0: 1 } } },
         atoms: [{ species: 'X', x: 39.9, y: 20, vx: 1 }, { species: 'X', x: 39, y: 20 }], pair: null, bond: { style: 'harmonic' }, bonds: [['b', 0, 1]],
     });
-    assert.throws(() => absorbing.step(), /bond/);
+    absorbing.step();
+    assert.deepEqual([absorbing.store.count, absorbing.topology.tables.bond.count], [1, 0]);
 });
 
 test('topology inputs: coefficients without a style, or types as an array, throw', () => {
     const base = { box: { width: 30, height: 30 }, atoms: [{ species: 'X', x: 5, y: 5 }, { species: 'X', x: 6, y: 5 }], pair: null };
     assert.throws(() => createSystem({ ...base, forceField: { X: { mass: 1 }, bonds: { b: { K: 1, r0: 1 } } } }), /bond style/);
     assert.throws(() => createSystem({ ...base, forceField: { X: { mass: 1 }, bonds: [{ K: 1, r0: 1 }] }, bond: { style: 'harmonic' }, bonds: [[0, 0, 1]] }), /object/);
+    assert.throws(() => createSystem({ ...base, forceField: { X: { mass: 1 }, bonds: { b: { K: 1, r0: 1 } } }, bond: { style: 'harmonic' }, bonds: [['b', 0, 1], ['b', 1, 0]] }), /^RangeError: createSystem: bonds\[1\] \["b",1,0\] repeats bonds\[0\]/);
     assert.throws(() => createUnits('real').toInternal('constructor', 1), /unknown dimension/);
 });
 

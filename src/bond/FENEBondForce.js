@@ -1,31 +1,35 @@
 import { BondedForce } from '../force/BondedForce.js';
 
 // FENE bonds as LAMMPS bond_style fene: E = -K R0^2 / 2 ln(1 - (r/R0)^2) plus a WCA repulsion
-// 4 epsilon [(sigma/r)^12 - (sigma/r)^6] + epsilon for r < 2^(1/6) sigma. bonds: [{ i, j, K, R0, epsilon, sigma }].
-// As in LAMMPS, a bond stretched to where 1 - (r/R0)^2 < 0.1 is held at 0.1, and one past -3 throws.
+// 4 epsilon [(sigma/r)^12 - (sigma/r)^6] + epsilon for r < 2^(1/6) sigma. bonds: [{ i, j, K, R0, epsilon, sigma }], or
+// the bonds of a topology ({ topology, skipTypes }). As in LAMMPS, a bond stretched to where 1 - (r/R0)^2 < 0.1 is
+// held at 0.1, and one past -3 throws.
 export class FENEBondForce extends BondedForce {
-    constructor({ bonds = [] } = {}) {
-        super();
-        this.bonds = bonds.map(b => ({ ...b }));
+    constructor({ bonds = [], ...topology } = {}) {
+        super({ kind: 'bond', keys: ['K', 'R0', 'epsilon', 'sigma'], list: bonds, atoms: ['i', 'j'] }, topology);
     }
 
     _each(store, sim, visit) {
-        const { x, y } = store, bc = sim.boundary;
-        for (const b of this.bonds) {
-            const [dx, dy] = bc.minImage(x[b.i] - x[b.j], y[b.i] - y[b.j], sim);
+        const { x, y } = store, bc = sim.boundary, c = this._coeffs(), skip = this._skip;
+        const { atoms, type, count } = this._table;
+        for (let b = 0; b < count; b++) {
+            const t = type[b];
+            if (skip && skip[t]) continue;
+            const i = atoms[2 * b], j = atoms[2 * b + 1], K = c[4 * t], R0 = c[4 * t + 1], epsilon = c[4 * t + 2], sigma = c[4 * t + 3];
+            const [dx, dy] = bc.minImage(x[i] - x[j], y[i] - y[j], sim);
             const r2 = dx * dx + dy * dy;
-            let arg = 1 - r2 / (b.R0 * b.R0);
+            let arg = 1 - r2 / (R0 * R0);
             if (arg < 0.1) {
-                if (arg <= -3) throw new RangeError(`FENEBondForce: bond ${b.i}-${b.j} stretched to ${Math.sqrt(r2)}, far past R0 = ${b.R0}`);
+                if (arg <= -3) throw new RangeError(`FENEBondForce: bond ${i}-${j} stretched to ${Math.sqrt(r2)}, far past R0 = ${R0}`);
                 arg = 0.1;
             }
             let fWCA = 0, eWCA = 0;
-            if (r2 < 2 ** (1 / 3) * b.sigma * b.sigma) {
-                const sr6 = (b.sigma * b.sigma / r2) ** 3;
-                fWCA = 24 * b.epsilon * (2 * sr6 * sr6 - sr6) / r2;
-                eWCA = 4 * b.epsilon * (sr6 * sr6 - sr6) + b.epsilon;
+            if (r2 < 2 ** (1 / 3) * sigma * sigma) {
+                const sr6 = (sigma * sigma / r2) ** 3;
+                fWCA = 24 * epsilon * (2 * sr6 * sr6 - sr6) / r2;
+                eWCA = 4 * epsilon * (sr6 * sr6 - sr6) + epsilon;
             }
-            visit(b.i, b.j, dx, dy, -b.K / arg + fWCA, -0.5 * b.K * b.R0 * b.R0 * Math.log(arg) + eWCA);
+            visit(i, j, dx, dy, -K / arg + fWCA, -0.5 * K * R0 * R0 * Math.log(arg) + eWCA);
         }
     }
 

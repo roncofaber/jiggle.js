@@ -1,21 +1,21 @@
 import { BondedForce } from '../force/BondedForce.js';
 
-// Harmonic bonds, E = K (r - r0)^2 as LAMMPS bond_style harmonic (K holds the 1/2). bonds: [{ i, j, K, r0 }].
+// Harmonic bonds, E = K (r - r0)^2 as LAMMPS bond_style harmonic (K holds the 1/2). bonds: [{ i, j, K, r0 }], or the
+// bonds of a topology ({ topology, skipTypes }).
 export class HarmonicBondForce extends BondedForce {
-    constructor({ bonds = [] } = {}) {
-        super();
-        this.i  = Int32Array.from(bonds, b => b.i);
-        this.j  = Int32Array.from(bonds, b => b.j);
-        this.K  = Float64Array.from(bonds, b => b.K);
-        this.r0 = Float64Array.from(bonds, b => b.r0);
+    constructor({ bonds = [], ...topology } = {}) {
+        super({ kind: 'bond', keys: ['K', 'r0'], list: bonds, atoms: ['i', 'j'] }, topology);
     }
 
     _each(store, sim, visit) {
-        const { x, y } = store, bc = sim.boundary;
-        for (let b = 0; b < this.i.length; b++) {
-            const i = this.i[b], j = this.j[b];
+        const { x, y } = store, bc = sim.boundary, c = this._coeffs(), skip = this._skip;
+        const { atoms, type, count } = this._table;
+        for (let b = 0; b < count; b++) {
+            const t = type[b];
+            if (skip && skip[t]) continue;
+            const i = atoms[2 * b], j = atoms[2 * b + 1];
             const [dx, dy] = bc.minImage(x[i] - x[j], y[i] - y[j], sim);
-            visit(i, j, dx, dy, Math.sqrt(dx * dx + dy * dy), this.K[b], this.r0[b]);
+            visit(i, j, dx, dy, Math.sqrt(dx * dx + dy * dy), c[2 * t], c[2 * t + 1]);
         }
     }
 

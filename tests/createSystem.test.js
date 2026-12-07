@@ -181,13 +181,33 @@ test('shake constrains the named bond types', () => {
         pair: { style: 'lj/cut', cutoff: 8 }, bond: { style: 'harmonic' }, bonds: [['OO', 0, 1], ['soft', 2, 3]], constraints,
     });
     const sim = createSystem(input([{ style: 'shake', bonds: ['OO'] }]));
-    assert.equal(sim.forces.find(f => f.constructor.name === 'HarmonicBondForce').i.length, 1);
+    const bondForce = sim.forces.find(f => f.constructor.name === 'HarmonicBondForce'), x1 = sim.store.x[1];
+    sim.store.x[1] += 0.5;
+    assert.equal(bondForce.potentialEnergy(sim.store, sim), 0);
+    sim.store.x[1] = x1;
     assert.equal(sim.degreesOfFreedom(), 8 - 1 - 2);
     for (let k = 0; k < 500; k++) sim.step();
     const { x, y } = sim.store;
     assert.ok(Math.abs(Math.hypot(x[1] - x[0], y[1] - y[0]) / 1.5 - 1) < 1e-8);
     assert.throws(() => createSystem(input([{ style: 'shake', bonds: ['OH'] }])), /bond type 'OH'/);
     assert.throws(() => createSystem(input([{ style: 'rattle', bonds: ['OO'] }])), /shake/);
+});
+
+test('removing a shaken bond frees one degree of freedom', () => {
+    const sim = createSystem({
+        box: { width: 30, height: 30 }, timestep: 0.5, seed: 4, velocity: { temperature: 300 },
+        forceField: { O: { mass: 16, q: -0.8, epsilon: 0.15, sigma: 3.1 }, H: { mass: 1, q: 0.4, epsilon: 0, sigma: 1 }, bonds: { OH: { K: 450, r0: 1 } }, angles: { HOH: { K: 55, theta0: 109.5 } } },
+        atoms: [[10, 10, 'O'], [10.8, 10.6, 'H'], [9.2, 10.6, 'H'], [20, 20, 'O'], [20.8, 20.6, 'H'], [19.2, 20.6, 'H']].map(([x, y, species]) => ({ species, x, y })),
+        pair: { style: 'lj/cut/coul/dsf', cutoff: 9 }, bond: { style: 'harmonic' }, angle: { style: 'harmonic' },
+        bonds: [['OH', 0, 1], ['OH', 0, 2], ['OH', 3, 4], ['OH', 3, 5]], angles: [['HOH', 1, 0, 2], ['HOH', 4, 3, 5]],
+        constraints: [{ style: 'shake', bonds: ['OH'] }],
+    });
+    const dof = sim.degreesOfFreedom();
+    sim.topology.removeBond(0, 1);
+    assert.equal(sim.degreesOfFreedom(), dof + 1);
+    sim.step();
+    const { x, y } = sim.store;
+    assert.ok(Math.abs(Math.hypot(x[2] - x[0], y[2] - y[0]) - 1) < 1e-8);
 });
 
 test('rigid molecules come from templates and skip their own pairs', () => {

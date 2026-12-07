@@ -223,27 +223,27 @@ const eachType = (types, kind, check) => { for (const [name, c] of Object.entrie
 
 registerBondStyle('harmonic', {
     coeffs: { K: 'energy/length^2', r0: 'length' },
-    make(params, { types, bonds }) {
+    make(params, { types, topology, skipTypes }) {
         eachType(types, 'bonds', (where, c) => { nonNegative(`${where} K`, c.K); nonNegative(`${where} r0`, c.r0); });
-        return new HarmonicBondForce({ bonds });
+        return new HarmonicBondForce({ topology, skipTypes });
     },
 });
 
 registerBondStyle('fene', {
     coeffs: { K: 'energy/length^2', R0: 'length', epsilon: 'energy', sigma: 'length' },
-    make(params, { types, bonds }) {
+    make(params, { types, topology, skipTypes }) {
         eachType(types, 'bonds', (where, c) => { nonNegative(`${where} K`, c.K); positive(`${where} R0`, c.R0); nonNegative(`${where} epsilon`, c.epsilon); positive(`${where} sigma`, c.sigma); });
-        return new FENEBondForce({ bonds });
+        return new FENEBondForce({ topology, skipTypes });
     },
 });
 
 registerAngleStyle('harmonic', {
     coeffs: { K: 'energy', theta0: null },
-    make(params, { types, angles }) {
+    make(params, { types, topology }) {
         eachType(types, 'angles', (where, c) => {
             nonNegative(`${where} K`, c.K);
             if (!Number.isFinite(c.theta0) || c.theta0 < 0 || c.theta0 > 180) throw new RangeError(`createSystem: ${where} theta0 must be between 0 and 180 degrees`);
         });
-        return new HarmonicAngleForce({ angles: angles.map(a => ({ ...a, theta0: a.theta0 * Math.PI / 180 })) });
+        return new HarmonicAngleForce({ topology });
     },
 });

@@ -1,5 +1,4 @@
 import { rejectUnknown }  from '../utils/validate.js';
-import { SpecialPairs }   from '../core/SpecialPairs.js';
 import { bondStyle, angleStyle, bondStyleNames, angleStyleNames } from './registry.js';
 
 // The bonded terms of a createSystem input: a style per kind (bond, angle), coefficients per type in
@@ -36,12 +35,16 @@ export function readTerms(kind, spec, style, types = {}, list = [], atomCount) {
         rejectUnknown(`createSystem forceField.${t.list} '${type}'`, c, Object.keys(spec.coeffs));
     }
     if (!Array.isArray(list)) throw new RangeError(`createSystem: ${t.list} must be an array of [type, ${t.atoms.join(', ')}]`);
+    const seen = new Map();
     const entries = list.map((term, n) => {
         if (!Array.isArray(term) || term.length !== t.arity + 1) throw new RangeError(`createSystem: ${t.list}[${n}] must be [type, ${t.atoms.join(', ')}]`);
         const [type, ...atoms] = term;
         if (!(type in types)) throw new RangeError(`createSystem: ${t.list}[${n}] type '${type}' is not in forceField.${t.list}`);
         if (atoms.some(a => !Number.isInteger(a) || a < 0 || a >= atomCount) || new Set(atoms).size !== atoms.length)
             throw new RangeError(`createSystem: ${t.list}[${n}] needs ${t.arity} different atom indices from 0 to ${atomCount - 1}`);
+        const ends = [atoms[0], atoms[t.arity - 1]].sort((a, b) => a - b), key = t.arity === 2 ? ends.join('-') : `${ends[0]}-${atoms[1]}-${ends[1]}`;
+        if (seen.has(key)) throw new RangeError(`createSystem: ${t.list}[${n}] ${JSON.stringify(term)} repeats ${t.list}[${seen.get(key)}]; each ${kind} is listed once`);
+        seen.set(key, n);
         return { type, ...Object.fromEntries(t.atoms.map((k, m) => [k, atoms[m]])), ...types[type] };
     });
     return { params, types, entries };
@@ -61,5 +64,3 @@ export function readSpecial(special = {}) {
     };
     return { lj: read('lj'), coul: read('coul') };
 }
-
-export const specialPairs = (count, bonds, rigid = []) => (bonds?.entries.length || rigid.length ? new SpecialPairs(count, (bonds?.entries ?? []).map(b => [b.i, b.j]), rigid) : null);
