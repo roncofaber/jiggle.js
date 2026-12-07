@@ -113,19 +113,19 @@ export class RigidBodySet extends IntegrableSet {
     // periodic in y, and a member wrapped apart from its body counts that wrap in its imageY; x never wraps (it stays
     // continuous with the body, whose imageX the members share).
     afterDrift(sim) {
-        const { x: bx, y: by, theta, cos, sin, dx, dy, members } = this, t = this.template.length;
+        const { x: bx, y: by, theta, cos, sin, dx, dy, members, imageY: bodyImageY } = this, t = this.template.length;
         const { x, y, imageY } = sim.store, H = sim.height, wrapY = sim.boundary.periodicY;
         for (let b = 0; b < this.count; b++) {
             const c = Math.cos(theta[b]), s = Math.sin(theta[b]);
             cos[b] = c; sin[b] = s;
-            const X = bx[b], Y = by[b];
+            const X = bx[b], Y = by[b], iy = bodyImageY[b], base = b * t;
             for (let p = 0; p < t; p++) {
-                const i = members[b * t + p];
+                const i = members[base + p];
                 x[i] = X + c * dx[p] - s * dy[p];
                 const v = Y + s * dx[p] + c * dy[p];
-                if (!wrapY || (v >= 0 && v < H)) { y[i] = v; imageY[i] = this.imageY[b]; continue; }
+                if (!wrapY || (v >= 0 && v < H)) { y[i] = v; imageY[i] = iy; continue; }
                 y[i] = wrapCoordinate(v, H);
-                imageY[i] = this.imageY[b] + Math.round((v - y[i]) / H);
+                imageY[i] = iy + Math.round((v - y[i]) / H);
             }
         }
     }

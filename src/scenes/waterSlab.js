@@ -255,6 +255,17 @@ export function createWaterSlab(options) {
         }),
     };
     const chargeSamples = new Float64Array(window), fieldSamples = new Float64Array(window);
+    // The charge profile binned directly: its classify and weight closures cost five times more per sample.
+    const chargeHist = { q: new Float64Array(profiles.charge.bins) };
+    const sampleCharge = () => {
+        const h = chargeHist.q.fill(0), { x: xs, charge: q, count } = store;
+        for (let i = 0; i < count; i++) {
+            const xi = xs[i];
+            if (i === cur || !(xi >= 0 && xi < width)) continue;
+            h[Math.floor(xi / waterBin)] += q[i];
+        }
+        profiles.charge.push(chargeHist);
+    };
     let chargeSampled = 0, potentialTable = null;
 
     const ionSlots = layout.ions;
@@ -401,7 +412,7 @@ export function createWaterSlab(options) {
         sample() {
             profiles.ions.sample(store, ionSlots);
             profiles.water.sample(store, oIndex);
-            profiles.charge.sample(store);
+            sampleCharge();
             if (cpm) {
                 if (field) fieldSamples[chargeSampled % window] = field.field;
                 chargeSamples[chargeSampled++ % window] = cpm.charge;

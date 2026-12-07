@@ -1,7 +1,8 @@
 import { ljMix } from '../utils/mixingRules.js';
 import { Force } from '../force/Force.js';
 
-const CELLS = 2;
+// Cells per list radius in x and y; each column of the stencil reaches only the rows within the list radius of it.
+const CX = 3, CY = 6;
 
 // DSF Coulomb and shifted-force Lennard-Jones over cell-sorted, packed copies of the sites.
 // Per step the sites are gathered into local arrays in cell order, each site's y is kept unwrapped,
@@ -97,10 +98,15 @@ export class PackedPairForce extends Force {
         const { ljType, molId, alwaysCharged, anchored, nt } = this;
         const rl = Math.max(this.rcC, this.rcL) + this.skin, rl2 = rl * rl;
         const rC2 = (this.rcC + this.skin) ** 2, rL2 = (this.rcL + this.skin) ** 2;
-        const nx = Math.max(1, Math.floor(W / (rl / CELLS))), ny = Math.floor(H / (rl / CELLS));
-        if (ny < 2 * CELLS + 1) throw new RangeError('height must be at least 2.5 times (cutoff + skin)');
-        if (px && nx < 2 * CELLS + 1) throw new RangeError('a box periodic in x must be at least 2.5 times (cutoff + skin) wide');
+        if (H < 2.5 * rl) throw new RangeError('height must be at least 2.5 times (cutoff + skin)');
+        if (px && W < 2.5 * rl) throw new RangeError('a box periodic in x must be at least 2.5 times (cutoff + skin) wide');
+        const nx = Math.max(1, Math.floor(W / (rl / CX))), ny = Math.floor(H / (rl / CY));
         const cw = W / nx, ch = H / ny;
+        const reach = this._reach ??= new Int32Array(CX + 1);
+        for (let ox = 0; ox <= CX; ox++) {
+            const gx = Math.max(0, ox - 1) * cw;
+            reach[ox] = Math.min(CY, Math.ceil(Math.sqrt(Math.max(0, rl2 - gx * gx)) / ch));
+        }
         const nCells = nx * ny;
         const cellOf = this._buf('_cellOf', Int32Array, count).fill(-1, 0, count);
         const cstart = this._buf('_cstart', Int32Array, nCells + 1).fill(0, 0, nCells + 1);
@@ -138,11 +144,11 @@ export class PackedPairForce extends Force {
         for (let a = 0; a < n; a++) {
             const c = lcell[a], ci = (c / ny) | 0, cj = c - ci * ny;
             const xa = lx[a], ya = ly[a], ca = lc[a], ta = lt[a], ma = lm[a], fa = lfix[a];
-            const yl = cj - CELLS, yh = cj + CELLS;
-            let s1l = yl, s1h = yh, s2l = 0, s2h = -1;
-            if (yl < 0) { s1l = 0; s2l = ny + yl; s2h = ny - 1; }
-            else if (yh >= ny) { s1h = ny - 1; s2h = yh - ny; }
-            for (let ox = 0; ox <= CELLS; ox++) {
+            for (let ox = 0; ox <= CX; ox++) {
+                const yl = cj - reach[ox], yh = cj + reach[ox];
+                let s1l = yl, s1h = yh, s2l = 0, s2h = -1;
+                if (yl < 0) { s1l = 0; s2l = ny + yl; s2h = ny - 1; }
+                else if (yh >= ny) { s1h = ny - 1; s2h = yh - ny; }
                 let ax = ci + ox;
                 if (ax >= nx) { if (!px) continue; ax -= nx; }
                 const base = ax * ny;
@@ -323,12 +329,15 @@ export class PackedPairForce extends Force {
         this._prepare(store, sim);
         const { lx, ly, lq, n, k, rcL2, _px: px } = this;
         let lj = 0;
+        const et = k.eTable, tn = k.n, krc2 = k.rc2;
         const sum = (start, jj, ss, xs) => {
             let e = 0;
             for (let a = 0; a < n; a++) {
-                for (let p = start[a]; p < start[a + 1]; p++) {
-                    const b = jj[p], dx = lx[a] - lx[b] + (px ? xs[p] : 0), dy = ly[a] - ly[b] + ss[p];
-                    e += lq[a] * lq[b] * k.energyR2(dx * dx + dy * dy);
+                const xa = lx[a], ya = ly[a], qa = lq[a];
+                for (let p = start[a], end = start[a + 1]; p < end; p++) {
+                    const b = jj[p], dx = xa - lx[b] + (px ? xs[p] : 0), dy = ya - ly[b] + ss[p];
+                    const u = (dx * dx + dy * dy) / krc2 * tn, t = u | 0;
+                    if (t < tn) e += qa * lq[b] * (et[t] + (et[t + 1] - et[t]) * (u - t));
                 }
             }
             return e;
