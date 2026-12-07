@@ -45,6 +45,7 @@ export class Simulation {
         this.stats           = { speedCaps: 0, omegaCaps: 0, bodyResets: 0 };
         this.sets            = [];
         this.topologyVersion = 0;
+        this._setsVersion    = 0;
         this.zeroCOMVelocity = false; // subtract COM drift every step (only meaningful without periodic boundaries)
         this._forcesStale    = true;
         this._forceEvaluations = 0;
@@ -216,6 +217,7 @@ export class Simulation {
     addGroup(name, indices) {
         this.groups.set(name, new Group(name, indices));
         this.topologyVersion++;
+        this._setsVersion++;
         return this;
     }
 
@@ -259,6 +261,7 @@ export class Simulation {
         this._topologyStale = false;
         this._seen = { count: store.count, vx: store.vx, sets };
         this.topologyVersion++;
+        this._setsVersion++;
     }
 
     computeForces(context = {}) {

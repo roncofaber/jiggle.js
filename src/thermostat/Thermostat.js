@@ -39,14 +39,14 @@ export class Thermostat {
         return dof;
     }
 
-    // The channels this thermostat acts on, rebuilt when the simulation's topology changes.
+    // The channels this thermostat acts on, rebuilt when the simulation rebuilds its integrated sets or adds a group.
     channels(sim) {
-        if (this._cache?.version === sim.topologyVersion) return this._cache.channels;
+        if (this._cache?.version === sim._setsVersion) return this._cache.channels;
         const group = typeof this.group === 'string' ? sim.groups.get(this.group) : this.group;
         if (this.group !== null && !group) throw new RangeError(`${this.constructor.name}: unknown group '${this.group}'`);
         const all = sim.sets.flatMap(s => s.channels());
         const channels = group ? all.map(c => c.subset(i => group.has(i))).filter(c => c.count) : all;
-        this._cache = { version: sim.topologyVersion, channels };
+        this._cache = { version: sim._setsVersion, channels };
         return channels;
     }
 

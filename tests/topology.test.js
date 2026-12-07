@@ -368,6 +368,14 @@ test('commands act at once: the energy inside a transaction and the species vers
     tx.commit();
     assert.equal(inside, sim.energy().potential);
     assert.ok(top.speciesVersion > version, 'a committed charge change advances speciesVersion');
+    // A charge change that leaves every charged atom charged keeps the lists, which agree with lists built for it.
+    top.setCharge(0, 0.8);
+    sim.computeForces();
+    const kept = [sim.energy().potential, ...sim.store.fx.subarray(0, 3), ...sim.store.fy.subarray(0, 3)];
+    sim.forces[0].invalidate();
+    sim.computeForces();
+    const built = [sim.energy().potential, ...sim.store.fx.subarray(0, 3), ...sim.store.fy.subarray(0, 3)];
+    kept.forEach((v, k) => assert.ok(Math.abs(v - built[k]) <= 1e-12 * Math.max(1, Math.abs(built[k])), `${k}: ${v} vs ${built[k]}`));
 });
 
 test('a pair style refuses the runtime edits its forces cannot take: bonds without setSpecial, charges without Coulomb', () => {
@@ -432,8 +440,7 @@ test('dU at constant potential uses re-solved electrode charges, and rollback re
 });
 
 test('a rolled-back energy transaction leaves the thermo-potentiostat stepping as if it never began', () => {
-    // A pair style without neighbor lists, which a rollback rebuilds at other positions than the twin's (round-off).
-    const cell = () => CELL({ velocity: { temperature: 300, seed: 2 }, pair: { style: 'lj/cut/coul/dsf', cutoff: 6 } }, { mode: 'thermo', every: 3 });
+    const cell = () => CELL({ velocity: { temperature: 300, seed: 2 } }, { mode: 'thermo', every: 3 });
     const a = cell(), b = cell(), n = a.store.count;
     for (let k = 0; k < 4; k++) { a.step(); b.step(); }
     const tx = b.topology.begin({ energy: true });
@@ -470,6 +477,32 @@ test('dU() reads the change with the transaction open; a rollback after it resto
     const { dU } = accepted.tx.commit();
     assert.ok(Math.abs(dU - accepted.dU) <= 1e-12 * Math.abs(dU), `commit dU ${dU}, dU() ${accepted.dU}`);
     assert.throws(() => other.topology.begin().dU(), /^RangeError: topology\.dU: needs a transaction begun with \{ energy: true \}/);
+});
+
+test('a rollback gives lj/sf/coul/dsf back the lists of the state before begin(), so the steps after it are bit for bit those of a twin', () => {
+    const waters = () => {
+        const atoms = [], bonds = [];
+        for (let m = 0; m < 49; m++) {
+            const x = 3.6 * (m % 7) + 1.8, y = 3.6 * Math.floor(m / 7) + 1.8, t = 0.7 * m;
+            atoms.push({ species: 'O', x, y }, ...[-0.9, 0.9].map(d => ({ species: 'H', x: x + 0.96 * Math.cos(t + d), y: y + 0.96 * Math.sin(t + d) })));
+            bonds.push(['OH', 3 * m, 3 * m + 1], ['OH', 3 * m, 3 * m + 2]);
+        }
+        return createSystem({
+            box: { width: 25.2, height: 25.2 }, timestep: 0.5, seed: 1, velocity: { temperature: 300, seed: 1 },
+            forceField: { O: { mass: 16, q: -0.8, epsilon: 0.15, sigma: 3.15 }, H: { mass: 1, q: 0.4, epsilon: 0, sigma: 1 }, bonds: { OH: { K: 450, r0: 0.96 } } },
+            atoms, pair: { style: 'lj/sf/coul/dsf', cutoff: 6, coulCutoff: 6, alpha: 0.2 }, bond: { style: 'harmonic' }, bonds,
+        });
+    };
+    const a = waters(), b = waters(), n = a.store.count;
+    for (let k = 0; k < 37; k++) { a.step(); b.step(); }
+    const tx = b.topology.begin({ energy: true });
+    tx.removeBond(0, 1);
+    tx.addBond('OH', 3, 1);
+    tx.setSpecies(4, 'O', { keepCharge: true });
+    tx.dU();
+    tx.rollback();
+    for (let k = 0; k < 20; k++) { a.step(); b.step(); }
+    for (const key of ['x', 'y', 'vx', 'vy']) assert.deepEqual([...b.store[key].subarray(0, n)], [...a.store[key].subarray(0, n)], key);
 });
 
 test('a constrained bond added in an energy commit acts at once and keeps conserved flat', () => {

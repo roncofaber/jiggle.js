@@ -13,6 +13,12 @@ function checkWeights(where, { lj, coul }) {
 // Cells per list radius in x and y; each column of the stencil reaches only the rows within the list radius of it.
 const CX = 3, CY = 6;
 
+// What a build fills: the packed sites, the lists and what they were built from (_seen: the topology's keys).
+const LIST = ['map', 'lx', 'ly', 'xp', 'yp', 'lx0', 'ly0', 'lq', 'lfx', 'lfy', '_lc', '_lt', '_lm', '_lfix', '_lcell', '_lb',
+    'cStart', 'fStart', 'lStart', 'cj', 'cs', 'cx', 'fj', 'fs', 'fx', 'lj', 'ls', 'lxs', 'ltp', 'xa', 'xb', 'xsx', 'xsy',
+    'ljType', '_charged', '_mol', '_bonded', '_special', '_wl', '_wc', '_seen', 'n', 'nNear', 'nFar', 'nLJ', 'nX', '_px', '_H', '_W'];
+const blank = v => (ArrayBuffer.isView(v) ? new v.constructor(v.length) : typeof v === 'number' ? 0 : null);
+
 // DSF Coulomb and shifted-force Lennard-Jones over cell-sorted, packed copies of the sites.
 // Per step the sites are gathered into local arrays in cell order, each site's y is kept unwrapped,
 // and every listed pair carries the periodic y shift found at build time, so the pair loops have no
@@ -28,10 +34,10 @@ const CX = 3, CY = 6;
 // On a topology, pairs within one rigid molecule (level 4) and bonded pairs whose special weight is 0 are left out of
 // the lists; special weights must be 0 or 1. With a kernel that has exclusion tables (EwaldKernel), left-out charged
 // pairs get its correction every step, since the reciprocal sum includes them. LJ types (ljTypes by species name),
-// charges and exclusions are read at each list build, and a topology edit or a change in atom count rebuilds the lists
-// at the next evaluation. alwaysCharged flags neutral atoms kept in the Coulomb lists because they are charged between
-// builds (electrodes); pairs between two anchored atoms have no LJ. Atoms added later are not always charged, and are
-// anchored when fixed.
+// charges and exclusions are read at each list build, and a topology edit that changes them or a change in atom count
+// rebuilds the lists at the next evaluation. alwaysCharged flags neutral atoms kept in the Coulomb lists because they
+// are charged between builds (electrodes); pairs between two anchored atoms have no LJ. Atoms added later are not
+// always charged, and are anchored when fixed.
 export class PackedPairForce extends Force {
     constructor({ kernel, ljCutoff, skin = 2.0, shellEvery = 1, topology = null, ljTypes = {}, ljPairs = [], alwaysCharged = null, anchored = null, clamp = null }) {
         super();
@@ -69,7 +75,9 @@ export class PackedPairForce extends Force {
         this.anchored = anchored ?? new Uint8Array(0);
         this._flagged = Math.min(this.alwaysCharged.length, this.anchored.length);
         this.topology = null;
-        this._seen = { version: -1, specialVersion: -1, speciesVersion: -1, count: -1 };
+        this._seen = { special: -1, species: -1, count: -1 };
+        this._charged = new Uint8Array(0);
+        this._spare = null;
         if (topology) this.setSpecial(topology);
         this.stale = true;
         this.phase = 0;
@@ -92,17 +100,17 @@ export class PackedPairForce extends Force {
         checkWeights('PackedPairForce.setSpecial', topology.weights);
         this.topology = topology;
         this._types(topology.sim.store);
-        this.stale = true;
+        this.invalidate();
         return this;
     }
 
-    invalidate() { this.stale = true; }
+    invalidate() { this.stale = true; this._spare = null; }
 
     // The LJ tables of a force made for a larger species table (topology.defineSpecies). The clamp stays this force's:
     // its default comes from the smallest sigma, and an unused species must not change the system.
     adoptTypes(from) {
         for (const key of ['_typeOf', 'nt', 'a12', 'a6', 'fc']) this[key] = from[key];
-        this.stale = true;
+        this.invalidate();
     }
 
     _grow(...names) {
@@ -126,7 +134,7 @@ export class PackedPairForce extends Force {
         ac[index] = ac[last]; an[index] = an[last];
         ac[last] = 0; an[last] = 0;
         this._flagged = last;
-        this.stale = true;
+        this.invalidate();
     }
 
     // Atoms added since the flags were last sized: not always charged, anchored as store.fixed.
@@ -166,13 +174,34 @@ export class PackedPairForce extends Force {
         }
     }
 
-    // Lists go stale on a topology edit (terms, special pairs, species or charges by command) or a change in atom count.
+    // Lists go stale on a change in atom count, or on a topology edit that changes what they were built from: special
+    // levels or weights, or an atom's LJ type or whether it is charged. During a transaction the lists of the state
+    // before it are kept aside, and a rollback, which gives that state its key back, takes them up again, so the steps
+    // after it are those of a simulation that never began the transaction.
     _current(store) {
         const top = this.topology, seen = this._seen;
-        if (store.count === seen.count && (!top || (top.version === seen.version && top.specialVersion === seen.specialVersion && top.speciesVersion === seen.speciesVersion))) return;
-        seen.count = store.count;
-        if (top) { seen.version = top.version; seen.specialVersion = top.specialVersion; seen.speciesVersion = top.speciesVersion; }
+        if (store.count !== seen.count) { this.stale = true; return; }
+        if (!top || this.stale || (top._specialKey === seen.special && top._speciesKey === seen.species)) return;
+        const spare = this._spare?._seen;
+        if (spare && spare.count === store.count && spare.special === top._specialKey && spare.species === top._speciesKey) { this._swap(); return; }
+        if (top._specialKey === seen.special && this._sameSites(store)) { seen.species = top._speciesKey; return; }
+        if (top._tx && this._spare?.tx !== top._tx) { this._swap(); this._spare.tx = top._tx; }
         this.stale = true;
+    }
+
+    _swap() {
+        const spare = this._spare ??= {};
+        for (const k of LIST) { const v = this[k]; this[k] = k in spare ? spare[k] : blank(v); spare[k] = v; }
+        this._seen ??= { special: -1, species: -1, count: -1 };
+    }
+
+    // Whether every atom has the LJ type and the charged flag the lists were built with.
+    _sameSites(store) {
+        const { count, species, charge } = store, { _typeOf: typeOf, ljType, _charged: charged, alwaysCharged } = this;
+        for (let i = 0; i < count; i++) {
+            if ((typeOf.get(species[i]) ?? -1) !== ljType[i] || (charge[i] !== 0 || alwaysCharged[i] ? 1 : 0) !== charged[i]) return false;
+        }
+        return true;
     }
 
     build(store, sim) {
@@ -183,6 +212,11 @@ export class PackedPairForce extends Force {
         const W = sim.width, H = sim.height, hH = 0.5 * H, hW = 0.5 * W;
         const px = !!sim.boundary?.periodicX, excl = !!this.k.exclusionFOverR;
         const { ljType, alwaysCharged, anchored, nt, _special: special } = this;
+        const charged = this._buf('_charged', Uint8Array, count);
+        for (let i = 0; i < count; i++) charged[i] = charge[i] !== 0 || alwaysCharged[i] ? 1 : 0;
+        const top = this.topology, seen = this._seen;
+        seen.count = count;
+        if (top) { seen.special = top._specialKey; seen.species = top._speciesKey; }
         const molId = special ? this._mol : null, bonded = special ? this._bonded : null, wl = this._wl, wc = this._wc;
         const rl = Math.max(this.rcC, this.rcL) + this.skin, rl2 = rl * rl;
         const rC2 = (this.rcC + this.skin) ** 2, rL2 = (this.rcL + this.skin) ** 2;

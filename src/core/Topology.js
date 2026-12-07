@@ -33,7 +33,10 @@ export class Topology {
         this._rigid         = [];
         this._rigidAtoms    = 0;
         this._snapshot      = null;
-        this._compiled      = { version: -1, count: -1 };
+        this._compiled      = { key: -1, count: -1 };
+        this._clock         = 0;
+        this._specialKey    = 0;
+        this._speciesKey    = 0;
         this._setWeights('topology.weights', { lj: [0, 0, 0], coul: [0, 0, 0] });
     }
 
@@ -62,15 +65,23 @@ export class Topology {
         });
         if (this.tables.bond.count) this._canWeight(where, false, next);
         this._weights = next;
-        this.specialVersion++;
+        this._specialChanged();
     }
+
+    // The versions count changes. The keys name states instead: a fresh key for each change, and the key of the state
+    // before begin() again after a rollback, so that a cache built for that state (a neighbour list, the special
+    // snapshot) is valid again; caches keyed on them follow the special levels and weights (_specialKey) and the atoms'
+    // species and charges (_speciesKey).
+    _specialChanged() { this.specialVersion++; this._specialKey = ++this._clock; }
+
+    _speciesChanged() { this.speciesVersion++; this._speciesKey = ++this._clock; }
 
     special() {
         if (this.tables.bond.count === 0 && this._rigidAtoms === 0) return null;
         const count = this.sim.store.count, c = this._compiled;
-        if (c.version !== this.specialVersion || c.count !== count) {
+        if (c.key !== this._specialKey || c.count !== count) {
             this._snapshot = SpecialPairs.fromRows(count, this._rows);
-            this._compiled = { version: this.specialVersion, count };
+            this._compiled = { key: this._specialKey, count };
         }
         return this._snapshot;
     }
@@ -179,7 +190,7 @@ export class Topology {
         const adopt = this._pair && this._remakePair(`${where} '${name}'`, name, record);
         this._species.set(name, Object.freeze(record));
         adopt?.();
-        this.speciesVersion++;
+        this._speciesChanged();
     }
 
     // The forces a createSystem pair style made, followed through species defined later: the style makes them again for
@@ -252,7 +263,7 @@ export class Topology {
 
     _committed({ epoch = true } = {}) {
         this.version++;
-        this.sim.markTopologyStale();
+        this.sim.topologyVersion++;
         this.sim._forcesStale = true;
         if (epoch) this.sim.ledger.bump();
     }
@@ -287,7 +298,7 @@ export class Topology {
             this._rigid[to] = body;
             for (const b of body ?? []) { const m = this._rigid[b], at = m.indexOf(from); if (at >= 0) m[at] = to; }
             this._ids.set(this.sim.store.id[to], to);
-            this.specialVersion++;
+            this._specialChanged();
         }
         const count = this.sim.store.count;
         if (this._rows.length > count) this._rows.length = count;
@@ -342,7 +353,7 @@ export class Topology {
 
     _recompute(atoms) {
         for (const a of atoms) this._rows[a] = this._row(a);
-        this.specialVersion++;
+        this._specialChanged();
     }
 
     _row(a) {
@@ -366,6 +377,7 @@ class Transaction {
         this._electrodes = this._solvers.map(s => ({ charge: Float64Array.from(s.gold, i => charge[i]), field: s.field?.field }));
         this._states = energy ? this._solvers.map(s => s.saveState?.() ?? null) : null;
         this._forces = { stale: sim._forcesStale, evaluations: sim._forceEvaluations, marks: sim._staleMarks };
+        this._keys = { special: topology._specialKey, species: topology._speciesKey, snapshot: topology._snapshot, compiled: topology._compiled };
         this._before = energy ? this._energy(true) : null;
     }
 
@@ -418,11 +430,11 @@ class Transaction {
     }
 
     // What a command changed is seen at once by every cache keyed on the versions, so energies inside the transaction
-    // are those of the edited state.
+    // are those of the edited state. The integrated sets change only with a set's membership, which refresh follows.
     _changed(atoms = false) {
         const sim = this._top.sim;
-        if (atoms) this._top.speciesVersion++;
-        sim.markTopologyStale();
+        if (atoms) this._top._speciesChanged();
+        sim.topologyVersion++;
         sim._forcesStale = true;
     }
 
@@ -644,7 +656,9 @@ class Transaction {
         if (!this._undo.length) return;
         top.version++;
         if (this._atomsChanged) top.speciesVersion++;
-        sim.markTopologyStale();
+        const k = this._keys;
+        top._specialKey = k.special; top._speciesKey = k.species; top._snapshot = k.snapshot; top._compiled = k.compiled;
+        sim.topologyVersion++;
     }
 
     _noArguments(where, args) {
