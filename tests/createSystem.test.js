@@ -208,3 +208,26 @@ test('rigid molecules come from templates and skip their own pairs', () => {
     assert.ok(Math.abs(set.template.reduce((m, t) => m + t.mass * t.dy, 0)) < 1e-12, 'offsets measured from the centre of mass');
     assert.throws(() => createSystem(input([{ template: 'ice', x: 1, y: 1 }])), /template 'ice'/);
 });
+
+test('freeze fixes a group: it stays put and leaves the degrees of freedom', () => {
+    const sim = createSystem({
+        box: { width: 40, height: 40 }, forceField: ARGON, atoms: { Ar: 16 }, pair: { style: 'lj/cut', cutoff: 8.5 },
+        groups: { wall: [0, 1, 2, 3] }, fixes: [{ style: 'freeze', group: 'wall' }], velocity: { temperature: 300 }, seed: 3,
+    });
+    const x0 = Array.from(sim.store.x.subarray(0, 4));
+    for (let k = 0; k < 200; k++) sim.step();
+    assert.deepEqual(Array.from(sim.store.x.subarray(0, 4)), x0);
+    assert.equal(sim.degreesOfFreedom(), 2 * 12);
+});
+
+test('recenter holds a group centre', () => {
+    const sim = createSystem({
+        box: { width: 40, height: 40 }, boundary: 'f p', forceField: ARGON, atoms: { Ar: 16 }, pair: { style: 'lj/cut', cutoff: 8.5 },
+        groups: { g: [0, 1, 2, 3] }, constraints: [{ style: 'recenter', group: 'g' }], velocity: { temperature: 300 }, seed: 3,
+    });
+    const cx = () => [0, 1, 2, 3].reduce((s, i) => s + sim.store.x[i], 0) / 4;
+    sim.step();
+    const c0 = cx();
+    for (let k = 0; k < 500; k++) sim.step();
+    assert.ok(Math.abs(cx() - c0) < 1e-6, `centre moved ${cx() - c0} Å`);
+});

@@ -769,6 +769,8 @@ export interface PairStyleContext {
     neighbor: { skin?: number };
     /** Throws when rc plus the neighbor skin reaches half a periodic box length. */
     checkCutoff(name: string, rc: number): void;
+    /** 1 for the atoms a freeze fix fixed. */
+    frozen: Uint8Array;
 }
 export interface PairStyle {
     /** The pair command's keys (style implied) and their dimensions. */
@@ -782,7 +784,10 @@ export interface PairStyle {
 }
 export interface FixStyle {
     keys?: { [key: string]: UnitDimension | string | null };
-    make(params: { [key: string]: unknown }, context: { sim: Simulation; rng: Rng; style: string }): SystemForce;
+    /** Applied before the pair style (as freeze), which may read what it changed. */
+    topology?: boolean;
+    /** Returns a force or thermostat to add, or null when the fix only changes the system. */
+    make(params: { [key: string]: unknown }, context: { sim: Simulation; rng: Rng; style: string; frozen: Uint8Array }): SystemForce | Thermostat | null;
 }
 /** Adds a pair style createSystem can use by name; a registered name throws unless replace is true. */
 export function registerPairStyle(name: string, style: PairStyle, options?: { replace?: boolean }): void;

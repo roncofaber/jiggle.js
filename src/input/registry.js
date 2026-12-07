@@ -21,8 +21,8 @@ export function registerPairStyle(name, spec, options) {
 }
 
 export function registerFixStyle(name, spec, options) {
-    rejectUnknown(`registerFixStyle '${name}'`, spec ?? {}, ['keys', 'make']);
-    register(fixStyles, 'registerFixStyle', name, spec && { keys: spec.keys ?? {}, make: spec.make }, options);
+    rejectUnknown(`registerFixStyle '${name}'`, spec ?? {}, ['keys', 'topology', 'make']);
+    register(fixStyles, 'registerFixStyle', name, spec && { keys: spec.keys ?? {}, topology: !!spec.topology, make: spec.make }, options);
 }
 
 export function registerBondStyle(name, spec, options) {

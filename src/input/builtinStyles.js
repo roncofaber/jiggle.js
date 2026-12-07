@@ -112,6 +112,19 @@ const thermostat = (keys, build) => ({
     },
 });
 
+// Fixes the group's atoms (zero velocity, not integrated), as LAMMPS fix setforce 0 0 0 on a group; it is applied before
+// the pair style, which may skip pairs between two frozen atoms.
+registerFixStyle('freeze', {
+    keys: { group: null },
+    topology: true,
+    make({ group }, { sim, frozen }) {
+        const g = sim.groups.get(group);
+        if (!g) throw new RangeError(`createSystem fix 'freeze': unknown group '${group}'`);
+        sim.setFixed(g.indices, true);
+        for (const i of g.indices) frozen[i] = 1;
+        return null;
+    },
+});
 registerFixStyle('langevin', thermostat({ temperature: 'temperature', damp: 'time' }, (f, { scope }) => new LangevinThermostat({ temperature: f.temperature, gamma: 1 / f.damp, ...scope })));
 registerFixStyle('nvt', thermostat({ temperature: 'temperature', damp: 'time' }, (f, { scope }) => new NoseHooverChainThermostat({ temperature: f.temperature, tau: f.damp, ...scope })));
 registerFixStyle('temp/berendsen', thermostat({ temperature: 'temperature', damp: 'time' }, (f, { scope }) => new BerendsenThermostat({ temperature: f.temperature, tau: f.damp, ...scope })));

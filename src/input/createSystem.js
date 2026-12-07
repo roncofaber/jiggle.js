@@ -13,6 +13,7 @@ import { Thermostat }          from '../thermostat/Thermostat.js';
 import { BAOABIntegrator }     from '../integrate/BAOABIntegrator.js';
 import { VelocityVerletIntegrator } from '../integrate/VelocityVerletIntegrator.js';
 import { RattleConstraint }    from '../constrain/RattleConstraint.js';
+import { GroupRecenter }       from '../constrain/GroupRecenter.js';
 import { RigidBodySet }        from '../integrate/RigidBodySet.js';
 import { TERMS, findTermStyle, readTerms, readSpecial, specialPairs } from './topology.js';
 
@@ -102,7 +103,7 @@ function placeAtoms(sim, atoms, species, box, rng, props) {
     for (const [name, n] of entries) for (let i = 0; i < n; i++, k++) add(name, positions[k][0], positions[k][1]);
 }
 
-function addPair(sim, pair, spec, species, pairs, neighbor, special, weights, rigid = false) {
+function addPair(sim, pair, spec, species, pairs, neighbor, special, weights, rigid, build) {
     const charged = Object.values(species).some(sp => sp.q);
     const coulombStyles = () => pairStyleNames(s => s.coulomb).join(', ');
     if (spec === null) {
@@ -121,7 +122,7 @@ function addPair(sim, pair, spec, species, pairs, neighbor, special, weights, ri
         const L = sim.units, len = v => `${L.toUser('length', v)} ${L.label('length')}`;
         throw new RangeError(`createSystem: ${name} plus neighbor skin (${len(reach)}) must be less than half the periodic box length (${len(half)})`);
     };
-    const forces = [spec.make(params, { sim, species, pairs, neighbor, checkCutoff })].flat().filter(Boolean);
+    const forces = [spec.make(params, { ...build, sim, species, pairs, neighbor, checkCutoff })].flat().filter(Boolean);
     if (special && (rigid || [...weights.lj, ...weights.coul].some(w => w !== 1))) {
         for (const force of forces) {
             if (typeof force.setSpecial !== 'function') throw new RangeError(`createSystem: pair style '${style}' made a force without setSpecial, so it cannot weight bonded pairs`);
@@ -208,15 +209,6 @@ export function createSystem(input = {}) {
         angle: readTerms('angle', termSpecs.angle, angle, forceField.angles ?? undefined, angles, sim.store.count),
     };
     const molecules = addRigid(sim, rigid, species);
-    const weights = readSpecial(special);
-    addPair(sim, pair, pairSpec, species, pairs, neighbor, specialPairs(sim.store.count, terms.bond, molecules), weights, molecules.length > 0);
-    const shaken = readShake(constraints, terms.bond);
-    for (const [kind, t] of Object.entries(terms)) {
-        if (!t) continue;
-        const entries = kind === 'bond' ? t.entries.filter(b => !shaken.types.has(b.type)) : t.entries;
-        const force = termSpecs[kind].make(t.params, { sim, types: t.types, [TERMS[kind].list]: entries });
-        if (force) sim.addForce(force);
-    }
 
     if (!groups || typeof groups !== 'object' || Array.isArray(groups)) throw new RangeError('createSystem: groups must be { name: [atom indices] }');
     for (const [name, indices] of Object.entries(groups)) {
@@ -226,19 +218,32 @@ export function createSystem(input = {}) {
         sim.addGroup(name, indices);
     }
 
-    for (const fix of fixes) {
-        if (!fix || typeof fix !== 'object') throw new RangeError(`createSystem: each fix must be { style, ... }, got ${JSON.stringify(fix)}`);
-        const spec = fixStyle(fix.style);
-        if (!spec) throw new RangeError(`createSystem: unknown fix style '${fix?.style}'; known: ${fixStyleNames().join(', ')}`);
-        const { style, ...params } = fix;
-        rejectUnknown(`createSystem fix '${style}'`, params, Object.keys(spec.keys));
-        const part = spec.make(params, { sim, rng, style });
-        if (part instanceof Thermostat) { sim.addThermostat(part); continue; }
+    // Fixes that change the topology (freeze) come before the pair style, which reads them; the rest after the forces.
+    const build = { rng, frozen: new Uint8Array(sim.store.count) };
+    const fixSpecs = fixes.map(readFix);
+    const makeFix = ({ spec, style, params }) => {
+        const part = spec.make(params, { ...build, sim, style });
+        if (part === null || part === undefined) return;
+        if (part instanceof Thermostat) { sim.addThermostat(part); return; }
         part.enabled = true;
         sim.addForce(part);
+    };
+    for (const f of fixSpecs) if (f.spec.topology) makeFix(f);
+
+    const weights = readSpecial(special);
+    addPair(sim, pair, pairSpec, species, pairs, neighbor, specialPairs(sim.store.count, terms.bond, molecules), weights, molecules.length > 0, build);
+    const { shaken, others } = readConstraints(constraints, terms.bond, sim);
+    for (const [kind, t] of Object.entries(terms)) {
+        if (!t) continue;
+        const entries = kind === 'bond' ? t.entries.filter(b => !shaken.types.has(b.type)) : t.entries;
+        const force = termSpecs[kind].make(t.params, { sim, types: t.types, [TERMS[kind].list]: entries });
+        if (force) sim.addForce(force);
     }
 
+    for (const f of fixSpecs) if (!f.spec.topology) makeFix(f);
+
     for (const c of shaken.constraints) sim.addConstraint(c);
+    for (const c of others) sim.addConstraint(c);
 
     if (velocity) setTemperature(sim, velocity);
     return sim;
@@ -288,14 +293,35 @@ function addRigid(sim, rigid, species) {
     return lists;
 }
 
+function readFix(fix) {
+    if (!fix || typeof fix !== 'object') throw new RangeError(`createSystem: each fix must be { style, ... }, got ${JSON.stringify(fix)}`);
+    const spec = fixStyle(fix.style);
+    if (!spec) throw new RangeError(`createSystem: unknown fix style '${fix?.style}'; known: ${fixStyleNames().join(', ')}`);
+    const { style, ...params } = fix;
+    rejectUnknown(`createSystem fix '${style}'`, params, Object.keys(spec.keys));
+    return { spec, style, params };
+}
+
 // constraints: [{ style: 'shake', bonds: [type, ...], tolerance?, maxIter? }]: the bonds of those types become fixed
 // distances at their r0, held by SHAKE and RATTLE, and leave the bond force; they still count as bonds for the special
-// pair weights.
-function readShake(constraints, bonds) {
+// pair weights. [{ style: 'recenter', group }]: the group's centre of mass is held where it is after the first drift.
+function readConstraints(constraints, bonds, sim) {
     if (!Array.isArray(constraints)) throw new RangeError('createSystem: constraints must be an array');
+    const others = [];
+    for (const c of constraints) {
+        if (c?.style !== 'recenter') continue;
+        rejectUnknown("createSystem constraint 'recenter'", c, ['style', 'group']);
+        const group = sim.groups.get(c.group);
+        if (!group) throw new RangeError(`createSystem constraint 'recenter': unknown group '${c.group}'`);
+        others.push(new GroupRecenter({ indices: Array.from(group.indices) }));
+    }
+    return { shaken: readShake(constraints.filter(c => c?.style !== 'recenter'), bonds), others };
+}
+
+function readShake(constraints, bonds) {
     const types = new Set(), out = [];
     for (const c of constraints) {
-        if (!c || c.style !== 'shake') throw new RangeError(`createSystem: unknown constraint style '${c?.style}'; known: shake`);
+        if (!c || c.style !== 'shake') throw new RangeError(`createSystem: unknown constraint style '${c?.style}'; known: shake, recenter`);
         rejectUnknown("createSystem constraint 'shake'", c, ['style', 'bonds', 'tolerance', 'maxIter']);
         if (!Array.isArray(c.bonds) || !c.bonds.length) throw new RangeError("createSystem constraint 'shake': bonds must list bond types");
         for (const type of c.bonds) {
