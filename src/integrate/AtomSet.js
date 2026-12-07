@@ -29,9 +29,13 @@ export class AtomSet extends IntegrableSet {
         }
     }
 
+    // Only atoms that left the box go through the boundary: folding an inside position is not exact in floating point.
     wrap(sim) {
-        const store = this.store, idx = this.indices, boundary = sim.boundary;
-        for (let n = 0; n < idx.length; n++) boundary.applyPosition(store, idx[n], sim);
+        const store = this.store, { x, y } = store, idx = this.indices, boundary = sim.boundary;
+        for (let n = 0; n < idx.length; n++) {
+            const i = idx[n];
+            if (!boundary.contains(x[i], y[i], sim)) boundary.applyPosition(store, i, sim);
+        }
     }
 
     guard(sim) {

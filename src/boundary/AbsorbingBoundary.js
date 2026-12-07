@@ -7,6 +7,9 @@ export class AbsorbingBoundary {
         this.onRemove = onRemove;
     }
 
+    // Whether (x, y) is a position applyPosition leaves alone.
+    contains(x, y, sim) { return true; }
+
     applyPosition() {}
 
     // Bodies are not removed; their members are, which a rigid set refuses.

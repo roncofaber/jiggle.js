@@ -3,6 +3,9 @@ export class ReflectiveBoundary {
     periodicX = false;
     periodicY = false;
 
+    // Whether (x, y) is a position applyPosition leaves alone.
+    contains(x, y, sim) { return x >= 0 && x <= sim.width && y >= 0 && y <= sim.height; }
+
     applyPosition(store, i, sim) {
         while (store.x[i] < 0)           { store.x[i] = -store.x[i];                  store.vx[i] =  Math.abs(store.vx[i]); }
         while (store.x[i] > sim.width)   { store.x[i] = 2 * sim.width  - store.x[i]; store.vx[i] = -Math.abs(store.vx[i]); }

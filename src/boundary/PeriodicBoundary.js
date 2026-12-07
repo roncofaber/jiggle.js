@@ -7,6 +7,9 @@ export class PeriodicBoundary {
         this._mi = new Float64Array(2);
     }
 
+    // Whether (x, y) is a position applyPosition leaves alone.
+    contains(x, y, sim) { return x >= 0 && x < sim.width && y >= 0 && y < sim.height; }
+
     applyPosition(store, i, sim) {
         const x = store.x[i], y = store.y[i];
         store.x[i] = ((x % sim.width)  + sim.width)  % sim.width;

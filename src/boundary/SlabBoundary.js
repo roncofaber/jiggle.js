@@ -8,6 +8,9 @@ export class SlabBoundary {
         this.resets = 0;
     }
 
+    // Whether (x, y) is a position applyPosition leaves alone.
+    contains(x, y, sim) { return x >= 0 && x <= sim.width && y >= 0 && y < sim.height; }
+
     applyPosition(store, i, sim) {
         const x = store.x[i];
         if (Number.isFinite(x)) {
