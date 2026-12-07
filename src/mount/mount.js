@@ -212,9 +212,9 @@ export function mount(canvas, {
         probe: live((x, y) => queueProbe(x == null ? { x: null } : { x, y })),
         pause: live(() => { paused = true; sendRun(); }),
         resume: live(() => { paused = false; sendRun(); }),
-        setTheme: live(({ theme, sizes } = {}) => {
-            rendererData = { ...rendererData, theme, sizes };
-            send({ type: 'theme', theme, sizes });
+        setLook: live((data = {}) => {
+            rendererData = data;
+            send({ type: 'look', data });
         }),
         rebuild: live(({ options: o, renderer: r } = {}) => {
             if (o) opts = { ...opts, ...o, ...(typeof o.start === 'string' ? { start: resolve(o.start) } : {}) };

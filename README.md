@@ -58,7 +58,8 @@ Unknown keys throw and name the accepted ones, so a typo never passes silently. 
 - **Input like LAMMPS:** `createSystem` with `real`, `metal` and `lj` units; pair styles `lj/cut`, `lj/cut/coul/dsf`, `lj/sf/coul/dsf`, `lj/sf/coul/long`, `buck`, `yukawa`, `soft`, `wca`, `morse`; harmonic and FENE bonds, harmonic angles and special-bond weights; your own styles through registries.
 - **Dynamics:** BAOAB and velocity Verlet; Langevin, CSVR (global and regional), Nosé-Hoover chain, Berendsen and Andersen thermostats on any group; SHAKE and RATTLE; planar rigid bodies; an energy ledger whose conserved quantity stays flat under a thermostat.
 - **Electrostatics:** damped shifted force, Ewald and PPPM; finite fields; constant-potential electrodes, as LAMMPS `fix electrode`.
-- **Scenes:** the water slab (with a themable renderer and stored starts) and the lattice scene, which `mount` runs in a worker, as it does your own scene module; the electrode slab, a simpler single-site sibling, runs headless.
+- **Drawing:** one `CanvasRenderer` for any system, driven by a look described as data (marks, selections, encodings), on WebGL2 with a 2D canvas fallback.
+- **Scenes:** the water slab (themable, with stored starts) and the lattice scene, which `mount` runs in a worker, as it does your own scene module; the electrode slab, a simpler single-site sibling, runs headless.
 - **Lattice Monte Carlo:** square, triangular and honeycomb lattices; Ising, Potts and lattice gas; Metropolis, Glauber, Kawasaki, Wolff and Swendsen-Wang sweeps.
 - **Analysis:** rolling profiles, g(r), mean squared displacement, WHAM, umbrella restraints.
 - **Reproducible:** every random number comes from a seeded generator when a seed is given.

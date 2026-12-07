@@ -13,9 +13,9 @@ export async function createScene(options, view) {
         readout: () => ({ temperature: 300, timeFs }),
         observables: () => ({ t: timeFs }),
         calls: { setPotential: v => calls.push(['setPotential', v]) },
-        renderer: (ctx, extras, look = {}) => {
-            globalThis.__looks?.push(['new', look.theme?.bg]);
-            return { draw() {}, drawProfiles() {}, setTheme: l => globalThis.__looks?.push(['set', l.theme?.bg]) };
+        renderer: (canvas, extras, data = {}) => {
+            globalThis.__looks?.push(['new', data.palette?.background]);
+            return { draw() {}, drawExtras() {}, setLook: d => globalThis.__looks?.push(['set', d.palette?.background]) };
         },
     };
 }

@@ -3,12 +3,19 @@
 ## [Unreleased]
 
 ### Changed
+- Breaking: `CanvasRenderer` draws a look description (marks, selections, encodings) on WebGL2, or on the 2D canvas where WebGL2 is missing or software-rendered; its old options, `viewX`, `viewY`, callbacks and mouse links are removed, and `render` takes the simulation.
+- Breaking: `createWaterSlabRenderer`, `WATER_SLAB_THEME`, `createLatticeRenderer` and `LATTICE_THEME` are removed; the scenes draw with `CanvasRenderer` and `waterSlabLook` or `latticeLook`.
+- Breaking: mount's `renderer` option is `{ palette, sizes }` for the water slab and `{ palette }` for the lattice (or `{ look }`), and `handle.setTheme` is `handle.setLook`, which replaces the data instead of merging it.
+- Breaking: the water slab no longer draws gold in the side bands or the concentration profiles; a page module wrapping `createWaterSlabScene` adds them.
+- Breaking: a scene's `renderer(canvas, extras, data)` gets the main canvas instead of a 2D context, and returns `drawExtras` instead of `drawProfiles` and `setLook` instead of `setTheme`.
 - Breaking: `FiniteFieldForce.energy` and `ConstantPotential.energy` are renamed `potentialEnergy`, so `sim.energy()` includes them.
 - Breaking: the water slab is built by `createSystem` from `waterSlabInput(options)`; each water's sites are stored together (O, H, H), so its trajectories match the old scene statistically, not bit for bit, and its `thermostat` member is `null` when `'langevin'` has `gamma` and `ionGamma` 0.
 - `createSystem` thermostat fixes accept `temperature: 0`.
 - The reference moved from the README to `docs/` (scenes, building a system, lattice Monte Carlo, reference, units).
 
 ### Added
+- `waterSlabLook`, `WATER_SLAB_PALETTE`, `latticeLook`, `LATTICE_PALETTE` and `createWaterSlabScene(options, view, { extendLook, drawExtras })`.
+- `bench/render.check.mjs`, a browser check of the renderer's pixels and speed (not run in CI).
 - `LICENSE` (MIT) and `CONTRIBUTING.md`.
 - `waterSlabInput(options)`, the water slab as a `createSystem` input.
 - `sim.relax({ steps, temperature, gamma, every, dt, maxSpeed, maxOmega })`, damped steps that restore everything afterwards; both slab scenes use it.
@@ -20,6 +27,11 @@
 - Fix styles may declare `topology: true` to run before the pair style; pair styles may declare `longRange`; the build context carries `frozen`, `charged`, `molecules`, `weights`, `bonded`, `coulomb`, `kspace` and `field`.
 
 ### Upgrade notes
+- Replace `CanvasRenderer` options with a `look`, `viewX` and `viewY` with `origin`, and call `renderer.render(sim)`; see [Renderers](docs/reference.md#renderers).
+- Pass mount's water slab `renderer` as `{ palette, sizes }`: rename `bg` to `background`, drop `guide`, `waterLine`, `NaLine`, `ClLine` and the profile sizes (`profileAlpha`, `pad`, `dash`, `guideLine`, `profWater`, `profIon`).
+- Pass the lattice `renderer` as `{ palette: { background, states } }`.
+- Replace `handle.setTheme(...)` with `handle.setLook(...)`, passing the whole renderer data.
+- Draw side-band gold and profile strips from a scene module wrapping `createWaterSlabScene`; see [Mounting the water slab](docs/scenes.md#mounting-the-water-slab).
 - Rename calls to `FiniteFieldForce.energy` and `ConstantPotential.energy` to `potentialEnergy`.
 - Check `scene.thermostat` for `null` when running the water slab without a thermostat.
 

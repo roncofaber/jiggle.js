@@ -28,3 +28,9 @@ export function statsOverlay({ fpsEl, tempEl } = {}) {
         },
     };
 }
+
+// Scale (px/Å) and origin (CSS px) that fit a simW x simH box in the window, centred, filling `fill` of it.
+export function boxView(simW, simH, fill = 0.92) {
+    const scale = Math.min(window.innerWidth / simW, window.innerHeight / simH) * fill;
+    return { scale, origin: { x: (window.innerWidth - simW * scale) / 2, y: (window.innerHeight - simH * scale) / 2 } };
+}

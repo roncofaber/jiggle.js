@@ -1,5 +1,6 @@
 import { createLattice } from '../../input/createLattice.js';
-import { createLatticeRenderer } from '../../renderers/LatticeRenderer.js';
+import { CanvasRenderer } from '../../renderers/CanvasRenderer.js';
+import { latticeLook } from '../../lattice/latticeLook.js';
 import { rejectUnknown, positiveInt } from '../../utils/validate.js';
 
 // A lattice Monte Carlo scene for mount. Options are createLattice's (sweep defaults to metropolis) plus
@@ -62,6 +63,28 @@ export async function createScene(options = {}, view) {
         calls: {
             setTemperature: T => { mc.temperature = T; },
         },
-        renderer: (ctx, extras = {}, data = {}) => createLatticeRenderer(ctx, mc, { ...data, dpr: view.dpr, scale }),
+        renderer: (canvas, extras = {}, data = {}) => latticeRenderer(mc, canvas, data, view.dpr, scale),
+    };
+}
+
+// The renderer option: { palette } for latticeLook, or { look } for a whole look; backend as CanvasRenderer's. The
+// lattice is drawn through a store of its sites, whose state property is the model's current state.
+function latticeRenderer(mc, canvas, data, dpr, scale) {
+    const { lattice, model } = mc;
+    const lookOf = d => {
+        rejectUnknown('lattice renderer', d, ['palette', 'look', 'backend']);
+        if (d.look && d.palette) throw new RangeError('lattice renderer: give a look or a palette, not both');
+        return d.look ?? latticeLook({ palette: d.palette, lattice, model });
+    };
+    const source = {
+        store: { count: lattice.count, x: lattice.x, y: lattice.y, properties: { get state() { return mc.state; } } },
+        width: lattice.width, height: lattice.height, boundary: { periodicX: true, periodicY: true },
+    };
+    const r = new CanvasRenderer(canvas, { look: lookOf(data), scale, dpr, backend: data.backend ?? 'auto' });
+    return {
+        draw({ elapsedMs = 0 } = {}) { r.render(source, { elapsedMs }); },
+        resize({ dpr: next }) { r.resize({ dpr: next }); },
+        setLook(d = {}) { r.setLook(lookOf(d)); },
+        destroy() { r.destroy(); },
     };
 }

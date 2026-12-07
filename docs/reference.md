@@ -302,31 +302,58 @@ A subclass of `Thermostat` implements `apply(channels, dt, sim)`.
 
 ### CanvasRenderer
 
+`CanvasRenderer` draws a look, a description of which atoms to draw and how, on WebGL2, or on the 2D canvas where WebGL2 is missing or rendered in software:
+
 ```js
-const renderer = new CanvasRenderer(canvas, options);
-renderer.render(sim.store, mousePixels, sim);   // mousePixels: { x, y } in canvas pixels
+const renderer = new CanvasRenderer(canvas, {
+    scale: 8,                       // px per Å
+    dpr: devicePixelRatio,          // set canvas.width = cssWidth * dpr
+    origin: { x: 0, y: 0 },         // CSS px of the box's top-left corner
+    look: {
+        background: '#1e2a44',      // null: transparent
+        marks: [
+            { mark: 'box', color: 'rgba(255,255,255,0.2)' },
+            { mark: 'links', within: 4.5, color: '#78b4a5', opacity: 0.4 },
+            { mark: 'disc', fill: { by: 'species', values: { Na: '#9b5de0', Cl: '#3dbe5a' } },
+              radius: { by: 'species', values: { Na: 1.22, Cl: 1.79 } }, stroke: '#111', glyph: { by: 'charge' } },
+        ],
+    },
+});
+renderer.render(sim, { elapsedMs });   // a Simulation, or { store, width, height, boundary }
 ```
 
-| Option | Default | Description |
-|--------|---------|-------------|
-| `dotColor` | `'rgba(0,180,150,'` | Default particle fill (rgba prefix) |
-| `lineColor` | `'rgba(0,160,140,'` | Inter-particle link color |
-| `mouseColor` | `'rgba(168,96,14,'` | Mouse node and link color |
-| `linkDist` | `10` | Max distance for particle links (Å) |
-| `mouseLinkDist` | `15` | Max distance for mouse links (Å) |
-| `scale` | `1` | Canvas pixels per Å |
-| `dpr` | `1` | Device pixel ratio: set `canvas.width = cssWidth × dpr` for sharp HiDPI rendering |
-| `colorMap` | `{}` | Per-species color: `{ A: 'rgba(0,212,176,' }` |
-| `boxColor` | `null` | Simulation box outline stroke |
-| `viewX`, `viewY` | `0` | Viewport offset in Å (pan) |
-| `linksEnabled`, `mouseLinksEnabled` | `true` | Toggle link drawing |
-| `drawParticle` | `null` | `(ctx, p) => void` |
-| `drawLink` | `null` | `(ctx, pi, pj, alpha) => void` - PBC-aware stubs |
-| `drawMouseLink` / `drawMouseNode` | `null` | Custom cursor drawing |
+| Method | Description |
+|--------|-------------|
+| `render(source, { elapsedMs })` | Draws a frame; `elapsedMs` (default 1000/60) paces smoothed encodings |
+| `resize({ scale, dpr, origin })` | Changes the view; a new scale or dpr redraws the sprites |
+| `setLook(look)` | Replaces the look, validated first |
+| `setMark(id, patch)` | Changes channels of the mark with that `id`, such as `{ visible, glyph, fill }` |
+| `backend` | `'webgl2'` or `'canvas2d'` |
+| `destroy()` | Frees the GPU resources |
 
-`alpha` is normalized `[0, 1]` (1 at contact, 0 at cutoff). With `dpr > 1`, set the canvas backing store to `cssWidth × dpr` - the renderer applies the transform internally, so all callbacks keep working in CSS pixels.
+Options: `look`, `scale` (px/Å), `dpr` (1), `origin` (`{ x: 0, y: 0 }`), `backend` (`'auto'`, `'webgl2'` or `'canvas2d'`) and `makeCanvas(w, h)` (makes the 2D canvases sprites are drawn on; default an `OffscreenCanvas`). `'auto'` takes WebGL2 unless the browser has none or renders it in software (SwiftShader, llvmpipe), where the 2D canvas is several times faster; a canvas holds one context type, so the choice is made before the canvas is opened. Selections and per-species sprites are resolved when the look, the scale, the store, its atom count or `sim.topologyVersion` changes; species or `fixed` edited in place show after the next step's topology refresh, or at once after `setLook`. A lost WebGL context is waited out: frames draw nothing until it is restored, then the resources are rebuilt. Unknown keys anywhere in the look throw a `RangeError` naming the accepted ones.
 
-`createWaterSlabRenderer(ctx, scene, { scale, dpr, theme, sizes, profiles })` draws a water slab scene; the scene supplies `scene.indices` (store indices per species) and `scene.relativeProfiles()` (bulk-normalised profiles), and the renderer otherwise reads only `scene.store`, `scene.forceField` (sprite radii), `scene.cursor` and `scene.sim.height`. See [Mount a scene](scenes.md#mount-a-scene) for the themes.
+The look is `{ background, referenceScale, marks }`, the marks drawn in order. Each sprite mark (`disc`, `square`, `triangle`, `glow`) draws one sprite per distinct look, drawn once with the 2D canvas API and reused, on whole device pixels; `links` draws lines between atoms closer than `within` Å, fading to 0 at `within`, by minimum image; `box` outlines the box. A mark draws the atoms its `select` matches, `{ species, kinematic, fixed, indices }` (every given key must match; omitted, every atom), or fixed `points: [[x, y], ...]` in Å with constant channels; sprites near a periodic edge are drawn again across it.
+
+| Channel | Marks | Value |
+|---------|-------|-------|
+| `fill`, `stroke` | sprites but glow | CSS colour or `null` (none) |
+| `strokeWidth`, `glyphWidth` | sprites but glow | px (`glyphWidth` defaults to `strokeWidth`) |
+| `radius` | sprites | Å, or `{ by: 'radius' }` for each atom's `store.radius` (read every frame) |
+| `inset` | sprites but glow | px taken off the radius, so touching discs keep their outlines |
+| `opacity` | sprites, links | 0 to 1: the fill's opacity (outlines stay opaque), or a whole glow's |
+| `glyph` | sprites but glow | `'+'`, `'-'` or `null`, drawn in the stroke colour |
+| `hatch` | sprites but glow | px between diagonal hatch lines, 0 for none |
+| `wobble` | disc | `{ amplitude (px), variants: 4, seed }`: hand-drawn outlines, variant by atom index |
+| `shadow` | sprites but glow | px of a hard offset shadow in the stroke colour |
+| `angle` | sprites | radians (triangles point along +x), or `{ by: 'velocity' }` |
+| `color` | glow, links, box | CSS colour |
+| `within`, `width` | links; links and box | Å; px |
+| `visible` | all | `false` draws nothing |
+
+Encodings replace a constant: `{ by: 'species', values, default }` and `{ by: 'property', name, values, default }` (a value per species or per `store.properties[name]` value, the latter read every frame, as the lattice state); `{ by: 'charge', values: { positive, negative, zero } }` for colours and `glyph: { by: 'charge' }` (by the sign of each atom's charge, every frame); `opacity: { by: 'charge', abs: true, normalize: { fraction: 0.35, smoothMs: 325, min: 0.005 }, cutoff: 0 }` (each atom at `|q| / max(min, fraction * M)`, clamped to 1, with `M` the largest `|q|` of the mark smoothed over `smoothMs`, and not drawn below `cutoff`); `angle: { by: 'velocity' }`. A mark encodes by charge or by one property, not both. With `referenceScale` (px/Å, default 0) the widths in px (`strokeWidth`, `glyphWidth`, `hatch`, `wobble`, `shadow`, `width`) are those at that scale and follow the drawing scale, never below 1 px for strokes and 2 px for hatching.
+
+`waterSlabLook({ palette, sizes, forceField, cursorSigma })` and `latticeLook({ palette, lattice, model })` build the looks of the [scenes](scenes.md).
 
 ## Analysis
 

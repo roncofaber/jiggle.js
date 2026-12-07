@@ -411,11 +411,6 @@
                 <input type="range" id="mouseDist" min="2" max="50" step="0.5" value="10">
                 <input type="number" class="row-val" id="v-mouseDist" value="10">
             </div>
-            <div class="row">
-                <span class="row-label">link dist (Å)</span>
-                <input type="range" id="mouseLinkDist" min="3" max="50" step="0.5" value="15">
-                <input type="number" class="row-val" id="v-mouseLinkDist" value="15">
-            </div>
         </div>
     </div>
 
@@ -521,7 +516,7 @@ let scale = window.innerWidth / boxW;
 // ── Electrode scene ───────────────────────────────────────────────────
 const ELECTRODE_SCALE = 7, ELECTRODE_STEPS_PER_FRAME = 20;
 const ELECTRODE_COLORS = { Na: '#9B5DE0', Cl: '#3DBE5A', W: '#EE5D50', Au: '#F2C230' };
-let electrode = null, electrodeSprites = null;
+let electrode = null;
 
 // ── LJ cutoff ─────────────────────────────────────────────────────────
 let ljCutoff = 12;
@@ -578,7 +573,7 @@ function saveState() {
                 attEnabled: attractor.enabled, attStrength: attractor.strength, attFalloff: attractor.falloff,
                 vxEnabled: vortex.enabled, vxStrength: vortex.strength,
                 flEnabled: flock.enabled, flSep: flock.separationWeight, flAli: flock.alignmentWeight, flCoh: flock.cohesionWeight,
-                linksEnabled: renderer.linksEnabled, linkDist: renderer.linkDist, mouseLinkDist: renderer.mouseLinkDist,
+                linksEnabled: links.enabled, linkDist: links.dist,
                 mouseEnabled: mouse.enabled, mouseStr: mouse.strength, mouseDist: mouse.dist,
                 logInterval, comZero: sim.zeroCOMVelocity,
                 activeTab: document.querySelector('.tab-btn.active')?.dataset?.tab ?? 'particles',
@@ -623,10 +618,9 @@ function restoreDom() {
     if (s.stepsPerFrame != null) stepsPerFrame = s.stepsPerFrame;
     if (s.logInterval   != null) logInterval   = s.logInterval;
     if (s.dt            != null) sim.dt        = s.dt;
-    if (s.linksEnabled  != null) { renderer.linksEnabled     = s.linksEnabled;     setCheck('links-on', s.linksEnabled); }
-    if (s.linkDist      != null) renderer.linkDist           = s.linkDist;
-    if (s.mouseLinkDist != null) renderer.mouseLinkDist      = s.mouseLinkDist;
-    if (s.mouseEnabled  != null) renderer.mouseLinksEnabled  = s.mouseEnabled;
+    if (s.linksEnabled  != null) { links.enabled = s.linksEnabled; setCheck('links-on', s.linksEnabled); }
+    if (s.linkDist      != null) links.dist = s.linkDist;
+    restyle();
     syncSlider('box-w',        boxW);
     syncSlider('box-h',        boxH);
     syncSlider('kbt',          thermal.temperature);
@@ -647,8 +641,7 @@ function restoreDom() {
     syncSlider('fl-coh',       flock.cohesionWeight);
     syncSlider('mouseStr',     mouse.strength);
     syncSlider('mouseDist',    mouse.dist);
-    syncSlider('mouseLinkDist',renderer.mouseLinkDist);
-    syncSlider('linkdist',     renderer.linkDist);
+    syncSlider('linkdist',     links.dist);
     syncSlider('log-interval', logInterval);
     setCheck('bf-on',    boundary_f.enabled);
     setCheck('att-on',   attractor.enabled);
@@ -674,21 +667,35 @@ let sim = buildSim();
 let stepsPerFrame = 1;
 const clock = new SimulationClock({ stepsPerSecond: stepsPerFrame * 60 });
 
-const renderer = new CanvasRenderer(canvas, {
-    dpr,
-    colorMap:      colorMap(),
-    lineColor:     'rgba(120,180,165,',
-    mouseColor:    'rgba(168,96,14,',
-    linkDist:      8,
-    mouseLinkDist: 15,
-    scale,
-    boxColor:      'rgba(255,255,255,0.25)',
-    linksEnabled:  false,          // off by default (taxing)
-});
+// The view: scale in px/Å and the box position at the window's top-left corner, in Å (panned and zoomed by the mouse)
+const view = { scale, x: 0, y: 0 };
+const links = { enabled: false, dist: 8 };   // off by default (taxing)
+
+function look() {
+    return { marks: [
+        { mark: 'box', color: 'rgba(255,255,255,0.25)' },
+        ...(links.enabled ? [{ mark: 'links', within: links.dist, color: 'rgb(120,180,165)', opacity: 0.6 }] : []),
+        { mark: 'disc', fill: { by: 'species', values: colorMap() }, opacity: 0.7, radius: { by: 'radius' } },
+    ] };
+}
+
+function electrodeLook() {
+    const r = sp => ELECTRODE_FF[sp].sigma / 2, ink = { stroke: '#111', glyphWidth: 2 };
+    return { background: '#1E2A44', marks: [
+        { mark: 'disc', select: { species: 'W' }, fill: ELECTRODE_COLORS.W, opacity: 0.6, radius: r('W'), strokeWidth: 1.2, ...ink },
+        { mark: 'disc', select: { species: 'Na' }, fill: ELECTRODE_COLORS.Na, radius: r('Na'), glyph: '+', strokeWidth: 1.8, ...ink },
+        { mark: 'disc', select: { species: 'Cl' }, fill: ELECTRODE_COLORS.Cl, radius: r('Cl'), glyph: '-', strokeWidth: 1.8, ...ink },
+        { mark: 'disc', select: { species: 'Au' }, fill: ELECTRODE_COLORS.Au, radius: r('Au'), glyph: { by: 'charge' }, strokeWidth: 1.5, ...ink },
+    ] };
+}
+
+const renderer = new CanvasRenderer(canvas, { dpr, scale, look: look() });
+
+function restyle() { renderer.setLook(electrode ? electrodeLook() : look()); }
 
 // ── Builders ──────────────────────────────────────────────────────────
 function colorMap() {
-    return Object.fromEntries(speciesList.map(sp => [sp.id, sp.palette.css]));
+    return Object.fromEntries(speciesList.map(sp => [sp.id, sp.palette.hex]));
 }
 function buildLJ() {
     return new LJForce({
@@ -722,7 +729,7 @@ function rebuildSim() {
     lj  = buildLJ();
     sim = buildSim();
     sim.dt = prevDt;
-    renderer.colorMap = colorMap();
+    restyle();
 }
 
 // ── Electrode scene and drawing ───────────────────────────────────────
@@ -738,58 +745,9 @@ function buildElectrodeScene() {
     electrode.relax();
     electrode.setCharge(+document.getElementById('electrode-charge').value);
     sim = electrode.sim;
-    electrodeSprites = makeElectrodeSprites();
+    restyle();
 }
 
-function electrodeSprite(fill, rPx, { glyph = null, alpha = 1, lw = 1.8 } = {}) {
-    const c = document.createElement('canvas'), size = Math.ceil((2 * rPx + 4) * dpr);
-    c.width = c.height = size;
-    const g = c.getContext('2d'), cx = size / dpr / 2;
-    g.scale(dpr, dpr);
-    g.globalAlpha = alpha;
-    g.beginPath(); g.arc(cx, cx, rPx, 0, Math.PI * 2); g.fillStyle = fill; g.fill();
-    g.globalAlpha = 1;
-    g.lineWidth = lw; g.strokeStyle = '#111'; g.stroke();
-    if (glyph) {
-        g.strokeStyle = '#111'; g.lineWidth = 2; g.lineCap = 'round';
-        const a = rPx * 0.45;
-        g.beginPath(); g.moveTo(cx - a, cx); g.lineTo(cx + a, cx);
-        if (glyph === '+') { g.moveTo(cx, cx - a); g.lineTo(cx, cx + a); }
-        g.stroke();
-    }
-    return { c, half: size / dpr / 2 };
-}
-
-function makeElectrodeSprites() {
-    const r = sp => ELECTRODE_FF[sp].sigma / 2 * ELECTRODE_SCALE;
-    return {
-        Na:  electrodeSprite(ELECTRODE_COLORS.Na, r('Na'), { glyph: '+' }),
-        Cl:  electrodeSprite(ELECTRODE_COLORS.Cl, r('Cl'), { glyph: '−' }),
-        W:   electrodeSprite(ELECTRODE_COLORS.W,  r('W'),  { alpha: 0.6, lw: 1.2 }),
-        Au:  electrodeSprite(ELECTRODE_COLORS.Au, r('Au'), { lw: 1.5 }),
-        AuP: electrodeSprite(ELECTRODE_COLORS.Au, r('Au'), { lw: 1.5, glyph: '+' }),
-        AuM: electrodeSprite(ELECTRODE_COLORS.Au, r('Au'), { lw: 1.5, glyph: '−' }),
-    };
-}
-
-function drawElectrode() {
-    const ctx = canvas.getContext('2d'), s = electrode.store;
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.fillStyle = '#1E2A44'; ctx.fillRect(0, 0, canvas.width, canvas.height);
-    const blit = (spr, x, y) => ctx.drawImage(spr.c, (x * ELECTRODE_SCALE - spr.half) * dpr, (y * ELECTRODE_SCALE - spr.half) * dpr);
-    const drawSpecies = sp => {
-        for (let i = 0; i < s.count; i++) {
-            if (s.species[i] !== sp) continue;
-            let spr = electrodeSprites[sp];
-            if (sp === 'Au' && s.charge[i] !== 0) spr = s.charge[i] > 0 ? electrodeSprites.AuP : electrodeSprites.AuM;
-            blit(spr, s.x[i], s.y[i]);
-            const rr = s.radius[i];
-            if (s.y[i] < rr) blit(spr, s.x[i], s.y[i] + sim.height);
-            if (s.y[i] > sim.height - rr) blit(spr, s.x[i], s.y[i] - sim.height);
-        }
-    };
-    drawSpecies('W'); drawSpecies('Na'); drawSpecies('Cl'); drawSpecies('Au');
-}
 
 // ── Incremental species helpers ───────────────────────────────────────
 function updateSpeciesField(spId, field, value) {
@@ -858,7 +816,7 @@ function addSpecies() {
     activeSpeciesIdx = speciesList.length - 1;
     reconcileCount(sp);
     rebuildLJ();
-    renderer.colorMap = colorMap();
+    restyle();
     renderSpeciesTabs(); renderSpeciesPanel(); saveState();
 }
 function removeSpecies() {
@@ -870,7 +828,7 @@ function removeSpecies() {
     speciesList.splice(activeSpeciesIdx, 1);
     activeSpeciesIdx = Math.min(activeSpeciesIdx, speciesList.length - 1);
     rebuildLJ();
-    renderer.colorMap = colorMap();
+    restyle();
     renderSpeciesTabs(); renderSpeciesPanel(); saveState();
 }
 function renderSpeciesTabs() {
@@ -1013,6 +971,7 @@ function loadPreset(name) {
 
     const p = PRESETS[name]; if (!p) return;
     electrode = null;
+    restyle();
     setElectrodeUI(false);
     clock.reset();
 
@@ -1030,8 +989,8 @@ function loadPreset(name) {
     attractor.enabled  = false; setCheck('att-on',   false);
     vortex.enabled     = false; setCheck('vx-on',    false);
     flock.enabled      = p.flock ?? false; setCheck('fl-on', p.flock ?? false);
-    mouse.enabled      = false; renderer.mouseLinksEnabled = false; setCheck('mouse-on', false);
-    renderer.linksEnabled = false; setCheck('links-on', false);
+    mouse.enabled      = false; setCheck('mouse-on', false);
+    links.enabled = false; setCheck('links-on', false);
 
     lj  = buildLJ();
     sim = buildSim();
@@ -1041,8 +1000,8 @@ function loadPreset(name) {
     sim.boundary = boundaryMap[p.boundary];
 
     scale = window.innerWidth / boxW;
-    renderer.scale = scale; renderer.viewX = 0; renderer.viewY = 0;
-    renderer.colorMap = colorMap();
+    Object.assign(view, { scale, x: 0, y: 0 });
+    restyle();
     clampView();
 
     syncSlider('box-w',      p.boxW);
@@ -1120,7 +1079,7 @@ function setThermostat(t) {
 document.getElementById('thermo-type').addEventListener('change', e => { setThermostat(e.target.value); saveState(); });
 wire('steps',        v => { stepsPerFrame = v; clock.stepsPerSecond = v * 60; });
 wire('dt',           v => sim.dt                  = v);
-wire('scale',        v => { const cx = window.innerWidth/2, cy = window.innerHeight/2; renderer.viewX += cx/renderer.scale - cx/v; renderer.viewY += cy/renderer.scale - cy/v; renderer.scale = v; scale = v; clampView(); });
+wire('scale',        v => { const cx = window.innerWidth/2, cy = window.innerHeight/2; view.x += cx/view.scale - cx/v; view.y += cy/view.scale - cy/v; view.scale = v; scale = v; clampView(); });
 wire('gravity',      v => gravity.gy              = v);
 wire('bf-margin',    v => boundary_f.margin       = v);
 wire('bf-strength',  v => boundary_f.strength     = v);
@@ -1132,8 +1091,7 @@ wire('fl-ali',       v => flock.alignmentWeight   = v);
 wire('fl-coh',       v => flock.cohesionWeight    = v);
 wire('mouseStr',     v => mouse.strength          = v);
 wire('mouseDist',    v => mouse.dist              = v);
-wire('mouseLinkDist',v => renderer.mouseLinkDist  = v);
-wire('linkdist',     v => renderer.linkDist       = v);
+wire('linkdist',     v => { links.dist = v; restyle(); });
 wire('log-interval', v => logInterval = Math.max(1, Math.round(v)));
 
 wireCheck('com-zero', v => sim.zeroCOMVelocity            = v);
@@ -1141,8 +1099,8 @@ wireCheck('bf-on',    v => boundary_f.enabled            = v);
 wireCheck('att-on',   v => attractor.enabled             = v);
 wireCheck('vx-on',    v => vortex.enabled                = v);
 wireCheck('fl-on',    v => flock.enabled                 = v);
-wireCheck('links-on', v => renderer.linksEnabled         = v);
-wireCheck('mouse-on', v => { mouse.enabled = v; renderer.mouseLinksEnabled = v; });
+wireCheck('links-on', v => { links.enabled = v; restyle(); });
+wireCheck('mouse-on', v => { mouse.enabled = v; });
 
 wire('electrode-charge', v => electrode?.setCharge(v));
 document.getElementById('electrode-mode').addEventListener('change', e => electrode?.setElectrodeMode(e.target.value));
@@ -1226,42 +1184,40 @@ function drawEnergyGraph() {
 }
 
 // ── Mouse tracking + pan ──────────────────────────────────────────────
-const mousePixels = { x: null, y: null };
 let _panPrevX = null, _panPrevY = null;
 
 canvas.addEventListener('mousemove', e => {
     const panning = (e.buttons & 2) || (e.buttons & 4);
     if (panning && _panPrevX !== null) {
-        renderer.viewX -= (e.clientX - _panPrevX) / renderer.scale;
-        renderer.viewY -= (e.clientY - _panPrevY) / renderer.scale;
+        view.x -= (e.clientX - _panPrevX) / view.scale;
+        view.y -= (e.clientY - _panPrevY) / view.scale;
         clampView();
     }
     _panPrevX = e.clientX; _panPrevY = e.clientY;
-    mousePixels.x = e.clientX; mousePixels.y = e.clientY;
-    mouse.setPosition(e.clientX / renderer.scale + renderer.viewX, e.clientY / renderer.scale + renderer.viewY);
+    mouse.setPosition(e.clientX / view.scale + view.x, e.clientY / view.scale + view.y);
 });
-canvas.addEventListener('mouseleave', () => { _panPrevX = null; mouse.clear(); mousePixels.x = mousePixels.y = null; });
+canvas.addEventListener('mouseleave', () => { _panPrevX = null; mouse.clear(); });
 canvas.addEventListener('contextmenu', e => e.preventDefault());
 
 // ── Viewport clamping ─────────────────────────────────────────────────
 function clampView() {
-    const s = renderer.scale;
+    const s = view.scale;
     const visW = window.innerWidth  / s, visH = window.innerHeight / s;
     const loX = Math.min(0, sim.width  - visW), hiX = Math.max(0, sim.width  - visW);
     const loY = Math.min(0, sim.height - visH), hiY = Math.max(0, sim.height - visH);
-    renderer.viewX = Math.max(loX, Math.min(hiX, renderer.viewX));
-    renderer.viewY = Math.max(loY, Math.min(hiY, renderer.viewY));
+    view.x = Math.max(loX, Math.min(hiX, view.x));
+    view.y = Math.max(loY, Math.min(hiY, view.y));
 }
 
 // ── Scroll zoom toward cursor ─────────────────────────────────────────
 canvas.addEventListener('wheel', e => {
     e.preventDefault();
     const factor = e.deltaY < 0 ? 1.1 : 1 / 1.1;
-    const oldScale = renderer.scale;
+    const oldScale = view.scale;
     const newScale = Math.max(0.1, Math.min(20, oldScale * factor));
-    renderer.viewX += e.clientX / oldScale - e.clientX / newScale;
-    renderer.viewY += e.clientY / oldScale - e.clientY / newScale;
-    renderer.scale = newScale; scale = newScale;
+    view.x += e.clientX / oldScale - e.clientX / newScale;
+    view.y += e.clientY / oldScale - e.clientY / newScale;
+    view.scale = newScale; scale = newScale;
     clampView();
     syncSlider('scale', +newScale.toFixed(2));
 }, { passive: false });
@@ -1271,7 +1227,7 @@ window.addEventListener('resize', () => {
     canvas.width = window.innerWidth * dpr; canvas.height = window.innerHeight * dpr;
     if (electrode) { buildElectrodeScene(); clock.reset(); return; }
     scale = window.innerWidth / boxW;
-    renderer.scale = scale; renderer.viewX = 0; renderer.viewY = 0;
+    Object.assign(view, { scale, x: 0, y: 0 });
     syncSlider('scale', +scale.toFixed(2));
 });
 
@@ -1292,7 +1248,8 @@ function loop(now) {
     stats.frame(now);
     if (electrode) {
         for (let s = 0; s < ELECTRODE_STEPS_PER_FRAME; s++) sim.step();
-        drawElectrode();
+        renderer.resize({ scale: ELECTRODE_SCALE, origin: { x: 0, y: 0 } });
+        renderer.render(sim);
         requestAnimationFrame(loop);
         return;
     }
@@ -1304,7 +1261,8 @@ function loop(now) {
         _cachedPE = lj.potentialEnergy(sim.store, sim);
         sampleEnergy();
     }
-    renderer.render(sim.store, mousePixels, sim);
+    renderer.resize({ scale: view.scale, origin: { x: -view.x * view.scale, y: -view.y * view.scale } });
+    renderer.render(sim);
     drawEnergyGraph();
     requestAnimationFrame(loop);
 }

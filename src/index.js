@@ -105,12 +105,13 @@ export { FlockForce }         from './effects/FlockForce.js';
 
 // renderers
 export { CanvasRenderer }     from './renderers/CanvasRenderer.js';
-export { createWaterSlabRenderer, WATER_SLAB_THEME, WATER_SLAB_SIZES } from './renderers/WaterSlabRenderer.js';
-export { createLatticeRenderer, LATTICE_THEME } from './renderers/LatticeRenderer.js';
+export { waterSlabLook, WATER_SLAB_PALETTE, WATER_SLAB_SIZES } from './scenes/waterSlabLook.js';
+export { latticeLook, LATTICE_PALETTE } from './lattice/latticeLook.js';
 
 // mount
 export { mount }              from './mount/mount.js';
 export { layout as waterSlabLayout } from './mount/scenes/waterSlab.js';
+export { createWaterSlabScene } from './mount/scenes/waterSlab.js';
 export { createScene as createLatticeScene } from './mount/scenes/lattice.js';
 import './mount/host.js';
 

@@ -58,7 +58,7 @@ const lj = createSystem({
 
 ## Drawing a system
 
-A system from `createSystem` is an ordinary `Simulation`, so it can be drawn with `CanvasRenderer` and paced with `SimulationClock`, which runs the same simulated time per real second at any refresh rate as long as `maxStepsPerFrame` covers a frame's worth of steps (its default, 5, is enough only for 300 steps per second at 60 Hz):
+A system from `createSystem` is an ordinary `Simulation`, so it can be drawn with `CanvasRenderer`, which takes a look (which atoms to draw, and how; see [Renderers](reference.md#renderers)), and paced with `SimulationClock`, which runs the same simulated time per real second at any refresh rate as long as `maxStepsPerFrame` covers a frame's worth of steps (its default, 5, is enough only for 300 steps per second at 60 Hz):
 
 ```js
 import { createSystem, CanvasRenderer, SimulationClock } from './jiggle.esm.js';
@@ -72,13 +72,22 @@ const sim = createSystem({
     velocity: { temperature: 120, seed: 1 },
     fixes: [{ style: 'langevin', temperature: 120, damp: 100 }],
 });
-const renderer = new CanvasRenderer(canvas, { scale: canvas.width / sim.width, linkDist: 4.5 });
+const renderer = new CanvasRenderer(canvas, {
+    scale: canvas.width / sim.width,
+    look: {
+        background: '#141a26',
+        marks: [
+            { mark: 'links', within: 4.5, color: '#78b4a5', opacity: 0.5 },
+            { mark: 'disc', select: { species: 'Ar' }, fill: '#dc783c', radius: 1.7, stroke: '#111', strokeWidth: 1 },
+        ],
+    },
+});
 // 300 steps of 2 fs: 0.6 ps per second; the cap lets a slow frame catch up to a quarter second
 const clock = new SimulationClock({ stepsPerSecond: 300, maxStepsPerFrame: 76 });
 
 requestAnimationFrame(function frame(now) {
     for (let k = clock.tick(now); k > 0; k--) sim.step();
-    renderer.render(sim.store, undefined, sim);
+    renderer.render(sim);
     requestAnimationFrame(frame);
 });
 ```

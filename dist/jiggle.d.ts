@@ -1511,51 +1511,125 @@ export class AbsorbingBoundary {
     filterParticles?(store: ParticleStore, sim: Simulation): void;
 }
 
+type Context2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+type Colour = string;
+type BySpecies<T> = { by: 'species'; values: Record<string, T>; default?: T };
+type ByProperty<T> = { by: 'property'; name: string; values: Record<string, T>; default?: T };
+type ByChargeColour = { by: 'charge'; values: { positive?: Colour; negative?: Colour; zero?: Colour } };
+
+/** Which atoms a mark draws; every given key must match. */
+export interface LookSelect { species?: string | string[]; kinematic?: boolean; fixed?: boolean; indices?: number[] }
+
+interface MarkBase {
+    /** For setMark. */
+    id?: string;
+    visible?: boolean;
+}
+
+export interface SpriteMark extends MarkBase {
+    mark: 'disc' | 'square' | 'triangle';
+    select?: LookSelect;
+    /** Fixed positions in Å, drawn with constant channels, instead of select. */
+    points?: Array<[number, number]>;
+    fill?: Colour | null | BySpecies<Colour> | ByProperty<Colour> | ByChargeColour;
+    stroke?: Colour | null | BySpecies<Colour> | ByProperty<Colour> | ByChargeColour;
+    /** px at referenceScale. */
+    strokeWidth?: number;
+    /** px; default strokeWidth. */
+    glyphWidth?: number | null;
+    /** Å, or each atom's store.radius. */
+    radius?: number | BySpecies<number> | ByProperty<number> | { by: 'radius' };
+    /** px taken off the radius. */
+    inset?: number;
+    /** The fill's opacity; by charge, the whole sprite's. */
+    opacity?: number | BySpecies<number> | ByProperty<number> | ChargeOpacity;
+    glyph?: '+' | '-' | null | BySpecies<'+' | '-' | null> | ByProperty<'+' | '-' | null> | { by: 'charge' };
+    /** px between hatch lines; 0 none. */
+    hatch?: number;
+    /** Hand-drawn outlines (discs): amplitude in px, variants picked by atom index (default 4), seed (default the mark's index). */
+    wobble?: { amplitude: number; variants?: number; seed?: number } | null;
+    /** px of a hard offset shadow in the stroke colour. */
+    shadow?: number;
+    /** Radians; triangles point along +x. */
+    angle?: number | { by: 'velocity' };
+}
+
+/** |q| / max(min, fraction * M), M the mark's largest |q| smoothed over smoothMs; not drawn below cutoff. */
+export interface ChargeOpacity { by: 'charge'; abs?: boolean; normalize?: { fraction?: number; smoothMs?: number; min?: number } | null; cutoff?: number }
+
+export interface GlowMark extends MarkBase {
+    mark: 'glow';
+    select?: LookSelect;
+    points?: Array<[number, number]>;
+    color?: Colour | BySpecies<Colour> | ByProperty<Colour> | ByChargeColour;
+    radius?: number | BySpecies<number> | ByProperty<number> | { by: 'radius' };
+    opacity?: number | BySpecies<number> | ByProperty<number> | ChargeOpacity;
+}
+
+/** Lines between selected atoms closer than within Å, fading to 0 at within, by minimum image. */
+export interface LinksMark extends MarkBase { mark: 'links'; select?: LookSelect; within: number; color?: Colour; width?: number; opacity?: number }
+export interface BoxMark extends MarkBase { mark: 'box'; color?: Colour; width?: number }
+export type Mark = SpriteMark | GlowMark | LinksMark | BoxMark;
+
+export interface Look {
+    /** null: transparent. */
+    background?: Colour | null;
+    /** px/Å at which widths in px hold, following the drawing scale (strokes at least 1 px, hatching 2 px); 0 keeps them fixed. */
+    referenceScale?: number;
+    /** Drawn in order. */
+    marks?: Mark[];
+}
+
 export interface CanvasRendererOptions {
-    dotColor?: string;
-    lineColor?: string;
-    mouseColor?: string;
-    linkDist?: number;
-    mouseLinkDist?: number;
-    scale?: number;
+    look: Look;
+    /** px per Å. */
+    scale: number;
+    /** Device pixel ratio of the canvas backing store (default 1). */
     dpr?: number;
-    colorMap?: Record<string, string>;
-    boxColor?: string | null;
-    viewX?: number;
-    viewY?: number;
-    linksEnabled?: boolean;
-    mouseLinksEnabled?: boolean;
-    drawParticle?: ((ctx: CanvasRenderingContext2D, p: { x: number; y: number; vx: number; vy: number; radius: number; species: string }) => void) | null;
-    drawLink?: ((ctx: CanvasRenderingContext2D, pi: { x: number; y: number; radius: number; species: string }, pj: { x: number; y: number; radius: number; species: string }, alpha: number) => void) | null;
-    drawMouseLink?: ((ctx: CanvasRenderingContext2D, p: { x: number; y: number; radius: number; species: string }, mouse: { x: number; y: number }, alpha: number) => void) | null;
-    drawMouseNode?: ((ctx: CanvasRenderingContext2D, mouse: { x: number; y: number }) => void) | null;
+    /** CSS px of the box's top-left corner (default 0, 0). */
+    origin?: { x: number; y: number };
+    /** 'auto' (default): WebGL2 unless missing or rendered in software, else the 2D canvas. */
+    backend?: 'auto' | 'webgl2' | 'canvas2d';
+    makeCanvas?: (width: number, height: number) => HTMLCanvasElement | OffscreenCanvas;
+}
+
+/** A Simulation, or anything with a store, a box and a boundary. */
+export interface RenderSource {
+    store: Pick<ParticleStore, 'count' | 'x' | 'y'> & Partial<ParticleStore>;
+    width: number;
+    height: number;
+    boundary?: { periodicX: boolean; periodicY: boolean };
+    topologyVersion?: number;
 }
 
 export class CanvasRenderer {
-    canvas: HTMLCanvasElement;
-    ctx: CanvasRenderingContext2D;
-    scale: number;
-    dpr: number;
-    viewX: number;
-    viewY: number;
-    linksEnabled: boolean;
-    mouseLinksEnabled: boolean;
-    constructor(canvas: HTMLCanvasElement, options?: CanvasRendererOptions);
-    render(store: ParticleStore, mouse?: { x: number | null; y: number | null }, sim?: Simulation | null): void;
+    readonly canvas: HTMLCanvasElement | OffscreenCanvas;
+    readonly backend: 'webgl2' | 'canvas2d';
+    constructor(canvas: HTMLCanvasElement | OffscreenCanvas, options: CanvasRendererOptions);
+    /** elapsedMs (default 1000/60) paces smoothed encodings. */
+    render(source: Simulation | RenderSource, options?: { elapsedMs?: number }): void;
+    resize(view: { scale?: number; dpr?: number; origin?: { x: number; y: number } }): void;
+    setLook(look: Look): void;
+    /** Changes channels of the mark with that id. */
+    setMark(id: string, patch: Partial<Mark>): void;
+    destroy(): void;
 }
 
 export interface WaterSlabProfile { x: number[]; value: number[] }
 
-export interface WaterSlabTheme {
-    bg: string; line: string; water: string; h: string; Na: string; Cl: string; Au: string;
-    probe: string; chargePos: string; chargeNeg: string; guide: string; waterLine: string;
-    /** Profile line colours; unset, the atoms' fill colours. */
-    NaLine?: string; ClLine?: string;
+export interface WaterSlabPalette {
+    background: Colour; line: Colour; water: Colour; h: Colour; Na: Colour; Cl: Colour; Au: Colour;
+    probe: Colour; chargePos: Colour; chargeNeg: Colour;
 }
 
 export interface WaterSlabSizes {
-    line: number; lineGlyph: number; oScale: number; clScale: number; hRadius: number; waterAlpha: number; cursorScale: number;
-    haloScale: number; profileAlpha: number; pad: number; dash: number; guideLine: number; profWater: number; profIon: number;
+    /** Outline and glyph strokes, px. */
+    line: number; lineGlyph: number;
+    /** O and Cl radii over sigma / 2; H radius in Å. */
+    oScale: number; clScale: number; hRadius: number;
+    waterAlpha: number; cursorScale: number;
+    /** The gold glow's radius over the gold's. */
+    haloScale: number;
     /** Offset of a hard shadow in the outline colour, in CSS px; 0 draws none. */
     shadow: number;
     /** Amplitude of a hand-drawn jitter on the outlines, in CSS px; 0 draws circles. */
@@ -1566,45 +1640,15 @@ export interface WaterSlabSizes {
     referenceScale: number;
 }
 
-export const WATER_SLAB_THEME: WaterSlabTheme;
+export const WATER_SLAB_PALETTE: WaterSlabPalette;
 export const WATER_SLAB_SIZES: WaterSlabSizes;
+/** The water slab's look; the cursor is the mark with id 'cursor', hidden until shown. */
+export function waterSlabLook(options: { palette?: Partial<WaterSlabPalette>; sizes?: Partial<WaterSlabSizes>; forceField: WaterSlabForceField; cursorSigma: number }): Look;
 
-type Context2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
-
-export interface WaterSlabRendererOptions {
-    theme?: Partial<WaterSlabTheme>;
-    sizes?: Partial<WaterSlabSizes>;
-    /** Device pixel ratio of the canvas backing store. */
-    dpr?: number;
-    /** Pixels per Å. */
-    scale: number;
-    /** CSS px from the left of the canvas to the box; the bands beside the box get more gold, drawn but not simulated. Default 0. */
-    offsetPx?: number;
-    /** A second context for the concentration profiles. */
-    profiles?: Context2D | null;
-    makeCanvas?: (size: number) => HTMLCanvasElement | OffscreenCanvas;
-}
-
-export interface WaterSlabRenderer {
-    /** Draws the scene; `elapsedMs` (real time since the last draw) sets the halo brightness smoothing. */
-    draw(options?: { elapsedMs?: number }): void;
-    drawProfiles(options?: { ready?: boolean }): void;
-    resize(options: { dpr?: number; scale?: number }): void;
-    /** Replaces the theme and sizes (each over the defaults) and rebuilds the sprites; the next draw uses them. */
-    setTheme(look: { theme?: Partial<WaterSlabTheme>; sizes?: Partial<WaterSlabSizes> }): void;
-}
-
-export function createWaterSlabRenderer(ctx: Context2D, scene: WaterSlabScene, options: WaterSlabRendererOptions): WaterSlabRenderer;
-
-export interface LatticeTheme { bg: string; /** One colour per model value, in order. */ states: string[] }
-export const LATTICE_THEME: LatticeTheme;
-export interface LatticeRenderer {
-    draw(options?: { elapsedMs?: number }): void;
-    resize(options: { dpr?: number; scale?: number }): void;
-    setTheme(look: { theme?: Partial<LatticeTheme> }): void;
-}
-/** Square cells for 'sq', discs otherwise; scale in px per Å. */
-export function createLatticeRenderer(ctx: Context2D, mc: LatticeSimulation, options: { theme?: Partial<LatticeTheme>; dpr?: number; scale: number }): LatticeRenderer;
+export interface LatticePalette { background: Colour; /** One colour per model value, in order. */ states: Colour[] }
+export const LATTICE_PALETTE: LatticePalette;
+/** Square cells for 'sq', discs otherwise, coloured by the state property. */
+export function latticeLook(options: { palette?: Partial<LatticePalette>; lattice: { style: string; spacing: number }; model: { values: number[] } }): Look;
 
 export interface WaterSlabLayoutLimits {
     boxWidth?: number; boxHeight?: number; minScale?: number; maxScale?: number; minHeightPx?: number; maxHeightPx?: number;
@@ -1635,22 +1679,33 @@ export interface MountScene {
     readout(): Record<string, number>;
     observables(): Record<string, number> & { t: number };
     calls: Record<string, (...args: any[]) => void>;
-    renderer(ctx: Context2D, extras: Record<string, Context2D>, data: object): {
-        draw(o?: { elapsedMs?: number }): void;
-        /** Draws on the extra canvases, if any. */
-        drawProfiles?(o?: { ready?: boolean }): void;
-        resize?(o: { dpr?: number }): void;
-        setTheme?(look: { theme?: object; sizes?: object }): void;
-    };
+    /** Given the main canvas (to open with CanvasRenderer), the extra canvases' 2D contexts and mount's renderer data. */
+    renderer(canvas: HTMLCanvasElement | OffscreenCanvas, extras: Record<string, Context2D>, data: object): MountSceneRenderer;
     finite?(): boolean;
 }
+
+export interface MountSceneRenderer {
+    draw(o?: { elapsedMs?: number }): void;
+    /** Draws on the extra canvases, at most every 100 ms; ready is false while a reduced-motion frame is computed. */
+    drawExtras?(o?: { ready?: boolean }): void;
+    resize?(o: { dpr: number }): void;
+    /** Receives handle.setLook's data. */
+    setLook?(data: object): void;
+    destroy?(): void;
+}
+
+/** The water slab mount scene; a page module wraps it to add marks (extendLook, called again on every setLook) and draw extra canvases. */
+export function createWaterSlabScene(options: object, view: MountView, hooks?: {
+    extendLook?(look: Look, slab: WaterSlabScene, layout: { width: number; height: number; scale: number; heightPx: number; offsetPx: number }): Look;
+    drawExtras?(extras: Record<string, Context2D>, slab: WaterSlabScene, layout: { width: number; height: number; scale: number; heightPx: number; offsetPx: number }, o: { ready: boolean }): void;
+}): Promise<MountScene>;
 
 export interface MountOptions {
     /** 'waterSlab', 'lattice', or the URL of a module exporting createScene(options, view). */
     scene: string;
     /** Structured-cloneable options for the scene; for the water slab, createWaterSlab options plus start (URL or exported state), layout, sampleEveryFs, profileWindowFs, rampKPerPs; for 'lattice', createLattice input (sweep defaults to metropolis) plus cursor { field, radius } and staticSweeps, one step per sweep. */
     options?: object;
-    /** Structured-cloneable renderer data, for the water slab { theme, sizes }, for 'lattice' { theme }. */
+    /** Structured-cloneable renderer data: for the water slab { palette, sizes } or { look }, for 'lattice' { palette } or { look }; backend forces 'webgl2' or 'canvas2d'. */
     renderer?: object;
     /** Simulated fs per real second (default 600). */
     speed?: number;
@@ -1665,7 +1720,7 @@ export interface MountOptions {
     maxDpr?: number;
     /** Mouse over the canvas moves the probe (default true); a filter returning false turns it off for that event. */
     pointer?: boolean | { filter(event: PointerEvent): boolean };
-    /** Extra canvases the renderer draws into, for the water slab { profiles }. */
+    /** Extra canvases, by name, that the scene's drawExtras draws on. */
     canvases?: Record<string, HTMLCanvasElement>;
     debug?: boolean;
 }
@@ -1690,8 +1745,8 @@ export interface MountHandle {
     pause(): void;
     resume(): void;
     rebuild(options?: { options?: object; renderer?: object }): void;
-    /** Restyles the running scene without restarting it: `theme` and `sizes` replace the renderer's, and are kept for later rebuilds. */
-    setTheme(look: { theme?: object; sizes?: object }): void;
+    /** Restyles the running scene without restarting it: `data` replaces the renderer data, and is kept for later rebuilds. */
+    setLook(data: object): void;
     destroy(): void;
 }
 

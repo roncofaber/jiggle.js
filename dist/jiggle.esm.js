@@ -7589,248 +7589,177 @@ class FlockForce extends Force {
     }
 }
 
-const LINK_BUCKETS = 5;
+// Validates a look description and fills in the defaults; see docs/reference.md#renderers for the format.
+const SPRITE = ['fill', 'stroke', 'strokeWidth', 'radius', 'inset', 'opacity', 'glyph', 'glyphWidth', 'hatch', 'wobble', 'shadow', 'angle'];
+const SPRITE_DEFAULTS = {
+    fill: '#ffffff', stroke: null, strokeWidth: 1, radius: 1, inset: 0, opacity: 1, glyph: null, glyphWidth: null,
+    hatch: 0, wobble: null, shadow: 0, angle: 0,
+};
+const MARKS = {
+    disc: { channels: SPRITE, defaults: SPRITE_DEFAULTS, select: true, points: true },
+    square: { channels: SPRITE, defaults: SPRITE_DEFAULTS, select: true, points: true },
+    triangle: { channels: SPRITE, defaults: SPRITE_DEFAULTS, select: true, points: true },
+    glow: { channels: ['color', 'radius', 'opacity'], defaults: { color: '#ffffff', radius: 1, opacity: 1 }, select: true, points: true },
+    links: { channels: ['within', 'color', 'width', 'opacity'], defaults: { within: null, color: '#ffffff', width: 1, opacity: 1 }, select: true },
+    box: { channels: ['color', 'width'], defaults: { color: '#ffffff', width: 1 } },
+};
 
-class CanvasRenderer {
-    constructor(canvas, {
-        dotColor      = 'rgba(0,180,150,',
-        lineColor     = 'rgba(0,160,140,',
-        mouseColor    = 'rgba(168,96,14,',
-        linkDist      = 10,           // Å
-        mouseLinkDist = 15,           // Å
-        scale         = 1,            // pixels / Å
-        colorMap      = {},
-        boxColor      = null, // stroke color for sim box outline, e.g. 'rgba(255,255,255,0.2)'
-        dpr           = 1,    // device pixel ratio: set canvas.width = cssWidth * dpr for sharp HiDPI rendering
-        drawParticle  = null, // (ctx, p) => void - custom particle drawing
-        drawLink      = null, // (ctx, pi, pj, alpha) => void - custom link drawing
-        drawMouseLink = null, // (ctx, p, mouse, alpha) => void  (mouse is pixel {x,y})
-        drawMouseNode = null, // (ctx, mouse) => void            (mouse is pixel {x,y})
-    } = {}) {
-        this.canvas        = canvas;
-        this.ctx           = canvas.getContext('2d');
-        this.dotColor      = dotColor;
-        this.lineColor     = lineColor;
-        this.mouseColor    = mouseColor;
-        this.linkDist      = linkDist;
-        this.mouseLinkDist = mouseLinkDist;
-        this.scale         = scale;
-        this.dpr           = dpr;
-        this.viewX         = 0; // Å - viewport left edge in simulation space
-        this.viewY         = 0; // Å - viewport top  edge in simulation space
-        this.boxColor      = boxColor;
-        this.linksEnabled      = true;
-        this.mouseLinksEnabled = true;
-        this.colorMap      = colorMap;
+// The encodings each channel takes; a channel not listed takes constants only.
+const ENCODABLE = {
+    fill: ['species', 'property', 'charge'], stroke: ['species', 'property', 'charge'], color: ['species', 'property', 'charge'],
+    radius: ['species', 'property', 'radius'], opacity: ['species', 'property', 'charge'], glyph: ['species', 'property', 'charge'],
+    angle: ['velocity'],
+};
 
-        this._drawLink        = drawLink      ?? null;
-        this._drawMouseLink   = drawMouseLink ?? this._defaultDrawMouseLink.bind(this);
-        this._drawMouseNode   = drawMouseNode ?? this._defaultDrawMouseNode.bind(this);
-        this._drawParticle    = drawParticle  ?? null;
+const fail = (where, msg) => { throw new RangeError(`${where}: ${msg}`); };
+const reject = (where, given, allowed, what = 'key') => {
+    for (const k of Object.keys(given)) if (!allowed.includes(k)) fail(where, `unknown ${what} '${k}'; accepted: ${allowed.join(', ')}`);
+};
+const isObject = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 
-        this._grid    = new CellGrid();
-        this._buckets = Array.from({ length: LINK_BUCKETS }, () => []);
-
-        // Reused view objects for callbacks - avoids per-frame allocations.
-        this._viewA = { x: 0, y: 0, radius: 0, species: '', vx: 0, vy: 0 };
-        this._viewB = { x: 0, y: 0, radius: 0, species: '', vx: 0, vy: 0 };
-    }
-
-    _fillView(v, store, i) {
-        v.x       = store.x[i];
-        v.y       = store.y[i];
-        v.radius  = store.radius[i];
-        v.species = store.species[i];
-        v.vx      = store.vx[i];
-        v.vy      = store.vy[i];
-    }
-
-    // Å → pixel helpers accounting for viewport offset
-    _px(ax) { return (ax - this.viewX) * this.scale; }
-    _py(ay) { return (ay - this.viewY) * this.scale; }
-
-    _defaultDrawMouseLink(ctx, p, mouse, alpha) {
-        ctx.beginPath();
-        ctx.strokeStyle = this.mouseColor + alpha + ')';
-        ctx.lineWidth   = 1;
-        ctx.moveTo(mouse.x, mouse.y);                       // mouse is in pixels
-        ctx.lineTo(this._px(p.x), this._py(p.y));           // particle in Å → pixels
-        ctx.stroke();
-    }
-
-    _defaultDrawMouseNode(ctx, mouse) {
-        ctx.beginPath();
-        ctx.arc(mouse.x, mouse.y, 3, 0, Math.PI * 2);
-        ctx.fillStyle = this.mouseColor + '0.85)';
-        ctx.fill();
-    }
-
-    _defaultDrawParticle(ctx, store, i) {
-        ctx.beginPath();
-        ctx.arc(this._px(store.x[i]), this._py(store.y[i]), store.radius[i] * this.scale, 0, Math.PI * 2);
-        ctx.fillStyle = (this.colorMap[store.species[i]] ?? this.dotColor) + '0.7)';
-        ctx.fill();
-    }
-
-    // store: ParticleStore.
-    // mouse: { x, y } in PIXELS (or { x: null } when absent).
-    // sim: optional Simulation - used for box size and periodic boundary.
-    render(store, mouse = { x: null, y: null }, sim = null) {
-        const { ctx, canvas } = this;
-        // CSS-pixel coordinate space: canvas.width = cssWidth * dpr
-        ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-        ctx.clearRect(0, 0, canvas.width / this.dpr, canvas.height / this.dpr);
-
-        const scale = this.scale;
-        const vX    = this.viewX;
-        const vY    = this.viewY;
-        const n     = store.count;
-
-        const simW = sim ? sim.width  : canvas.width  / (scale * this.dpr);
-        const simH = sim ? sim.height : canvas.height / (scale * this.dpr);
-
-        // Simulation box outline
-        if (this.boxColor) {
-            ctx.strokeStyle = this.boxColor;
-            ctx.lineWidth   = 1;
-            ctx.strokeRect(this._px(0), this._py(0), simW * scale, simH * scale);
-        }
-
-        if (n > 1 && this.linksEnabled) {
-            const { x, y } = store;
-            const linkDist  = this.linkDist;
-            const linkDist2 = linkDist * linkDist;
-            const bc        = sim?.boundary ?? null;
-            const periodic  = bc?.isPeriodic ?? false;
-
-            this._grid.build(store, linkDist, simW, simH);
-
-            if (!this._drawLink) {
-                const buckets = this._buckets;
-                for (let b = 0; b < LINK_BUCKETS; b++) buckets[b].length = 0;
-
-                this._grid.forEachPair(n, (i, j) => {
-                    const dxr = x[i] - x[j];
-                    const dyr = y[i] - y[j];
-                    let   dx  = dxr, dy = dyr;
-                    if (periodic) {
-                        const mi = bc.minImage(dxr, dyr, sim);
-                        dx = mi[0]; dy = mi[1];
-                    }
-                    const d2 = dx * dx + dy * dy;
-                    if (d2 >= linkDist2) return;
-
-                    const alpha = (1 - Math.sqrt(d2) / linkDist) * 0.5;
-                    const b     = Math.min(LINK_BUCKETS - 1, (alpha * LINK_BUCKETS / 0.5) | 0);
-                    const bkt   = buckets[b];
-
-                    // Store in Å; offset applied when drawing
-                    bkt.push(x[i], y[i], x[i] - dx, y[i] - dy);
-
-                    if (periodic && (Math.abs(dx - dxr) + Math.abs(dy - dyr) > 1e-10)) {
-                        bkt.push(x[j] + dx, y[j] + dy, x[j], y[j]);
-                    }
-                }, periodic);
-
-                ctx.lineWidth = Math.max(0.8, this.scale * 0.5);
-                for (let b = 0; b < LINK_BUCKETS; b++) {
-                    const bkt = buckets[b];
-                    if (!bkt.length) continue;
-                    ctx.beginPath();
-                    ctx.strokeStyle = this.lineColor + ((b + 1) / LINK_BUCKETS * 0.7) + ')';
-                    for (let k = 0; k < bkt.length; k += 4) {
-                        ctx.moveTo((bkt[k]     - vX) * scale, (bkt[k + 1] - vY) * scale);
-                        ctx.lineTo((bkt[k + 2] - vX) * scale, (bkt[k + 3] - vY) * scale);
-                    }
-                    ctx.stroke();
-                }
-            } else {
-                const drawLink = this._drawLink;
-                const va = this._viewA, vb = this._viewB;
-                this._grid.forEachPair(n, (i, j) => {
-                    const dxr = x[i] - x[j];
-                    const dyr = y[i] - y[j];
-                    let   dx  = dxr, dy = dyr;
-                    if (periodic) {
-                        const mi = bc.minImage(dxr, dyr, sim);
-                        dx = mi[0]; dy = mi[1];
-                    }
-                    const d2 = dx * dx + dy * dy;
-                    if (d2 >= linkDist2) return;
-
-                    const alpha = (1 - Math.sqrt(d2) / linkDist) * 0.5;
-                    this._fillView(va, store, i);
-                    this._fillView(vb, store, j);
-                    const isPBC = periodic && (Math.abs(dx - dxr) + Math.abs(dy - dyr) > 1e-10);
-                    if (!isPBC) {
-                        drawLink(ctx, va, vb, alpha);
-                    } else {
-                        // Two edge stubs using min-image positions (matches bucketed renderer)
-                        const bx0 = vb.x, by0 = vb.y;
-                        vb.x = va.x - dx; vb.y = va.y - dy;
-                        drawLink(ctx, va, vb, alpha);
-                        va.x = bx0 + dx; va.y = by0 + dy;
-                        vb.x = bx0; vb.y = by0;
-                        drawLink(ctx, va, vb, alpha);
-                    }
-                }, periodic);
-            }
-        }
-
-        // Mouse links - mouse.x/y are PIXEL coords; convert to Å for distances
-        if (this.mouseLinksEnabled && mouse.x !== null) {
-            const { x, y } = store;
-            const mx = mouse.x / scale + vX;   // pixels → Å
-            const my = mouse.y / scale + vY;
-            const mouseLinkDist  = this.mouseLinkDist;
-            const mouseLinkDist2 = mouseLinkDist * mouseLinkDist;
-            const drawMouseLink  = this._drawMouseLink;
-            const va = this._viewA;
-            for (let k = 0; k < n; k++) {
-                const dx = x[k] - mx;
-                const dy = y[k] - my;
-                const d2 = dx * dx + dy * dy;
-                if (d2 >= mouseLinkDist2) continue;
-
-                const alpha = (1 - Math.sqrt(d2) / mouseLinkDist) * 0.7;
-                this._fillView(va, store, k);
-                drawMouseLink(ctx, va, mouse, alpha);
-            }
-            this._drawMouseNode(ctx, mouse);
-        }
-
-        // Particles
-        const drawParticle = this._drawParticle;
-        if (!drawParticle) {
-            for (let k = 0; k < n; k++) this._defaultDrawParticle(ctx, store, k);
-        } else {
-            const va = this._viewA;
-            for (let k = 0; k < n; k++) {
-                this._fillView(va, store, k);
-                drawParticle(ctx, va);
-            }
-        }
+function checkConstant(where, name, v) {
+    const num = (ok, need) => { if (typeof v !== 'number' || !Number.isFinite(v) || !ok(v)) fail(where, `${name} needs ${need}, got ${v}`); };
+    switch (name) {
+        case 'fill': case 'stroke':
+            if (v !== null && typeof v !== 'string') fail(where, `${name} needs a CSS colour or null, got ${v}`); break;
+        case 'color':
+            if (typeof v !== 'string') fail(where, `color needs a CSS colour, got ${v}`); break;
+        case 'radius': case 'within': num(x => x > 0, 'a number > 0'); break;
+        case 'opacity': num(x => x >= 0 && x <= 1, 'a number in [0, 1]'); break;
+        case 'angle': num(() => true, 'a finite number'); break;
+        case 'glyphWidth': if (v !== null) num(x => x >= 0, 'a number >= 0 or null'); break;
+        case 'glyph': if (v !== null && v !== '+' && v !== '-') fail(where, `glyph needs '+', '-' or null, got ${v}`); break;
+        case 'wobble':
+            if (v === null) break;
+            if (!isObject(v)) fail(where, `wobble needs { amplitude, variants, seed } or null, got ${v}`);
+            reject(`${where} wobble`, v, ['amplitude', 'variants', 'seed']);
+            if (!(Number.isFinite(v.amplitude) && v.amplitude >= 0)) fail(where, `wobble amplitude needs a number >= 0, got ${v.amplitude}`);
+            if (v.variants !== undefined && !(Number.isInteger(v.variants) && v.variants > 0)) fail(where, `wobble variants needs a positive integer, got ${v.variants}`);
+            if (v.seed !== undefined && !(Number.isInteger(v.seed) && v.seed >= 0)) fail(where, `wobble seed needs an integer >= 0, got ${v.seed}`);
+            break;
+        default: num(x => x >= 0, 'a number >= 0');
     }
 }
 
-const WATER_SLAB_THEME = {
-    bg: '#1E2A44', line: '#111111', water: '#EE5D50', h: '#FFFFFF', Na: '#9B5DE0', Cl: '#3DBE5A', Au: '#F2C230',
-    probe: '#FF7A45', chargePos: '#E5303C', chargeNeg: '#2F80ED', guide: '#7A808E', waterLine: '#D9483D',
-};
+function checkEncoding(where, name, enc) {
+    const allowed = ENCODABLE[name];
+    if (!allowed) fail(where, `${name} takes a constant, not an encoding`);
+    if (!allowed.includes(enc.by)) fail(where, `${name}: unknown by '${enc.by}'; accepted: ${allowed.join(', ')}`);
+    const w = `${where} ${name}`;
+    const values = (keys = null) => {
+        if (!isObject(enc.values)) fail(w, 'values needs an object');
+        if (keys) reject(w + ' values', enc.values, keys);
+        for (const v of Object.values(enc.values)) checkConstant(w, name, v);
+    };
+    if (enc.by === 'species' || enc.by === 'property') {
+        reject(w, enc, enc.by === 'species' ? ['by', 'values', 'default'] : ['by', 'name', 'values', 'default']);
+        if (enc.by === 'property' && typeof enc.name !== 'string') fail(w, 'property encoding needs a name');
+        values();
+        if (enc.default !== undefined) checkConstant(w, name, enc.default);
+        return { ...enc };
+    }
+    if (enc.by === 'charge') {
+        if (name === 'glyph') { reject(w, enc, ['by']); return { by: 'charge' }; }
+        if (name === 'opacity') {
+            reject(w, enc, ['by', 'abs', 'normalize', 'cutoff']);
+            const { abs = true, normalize = null, cutoff = 0 } = enc;
+            if (typeof abs !== 'boolean') fail(w, 'abs needs a boolean');
+            checkConstant(w, 'cutoff', cutoff);
+            let norm = null;
+            if (normalize !== null) {
+                if (!isObject(normalize)) fail(w, 'normalize needs { fraction, smoothMs, min } or null');
+                reject(w + ' normalize', normalize, ['fraction', 'smoothMs', 'min']);
+                norm = { fraction: 0.35, smoothMs: 325, min: 0.005, ...normalize };
+                for (const k of ['fraction', 'smoothMs', 'min']) checkConstant(w + ' normalize', k, norm[k]);
+            }
+            return { by: 'charge', abs, normalize: norm, cutoff };
+        }
+        reject(w, enc, ['by', 'values']);
+        values(['positive', 'negative', 'zero']);
+        return { by: 'charge', values: { ...enc.values } };
+    }
+    reject(w, enc, ['by']);
+    return { by: enc.by };
+}
 
-const WATER_SLAB_SIZES = {
-    line: 1.5, lineGlyph: 2, oScale: 0.6, clScale: 0.8, hRadius: 0.5, waterAlpha: 0.6, cursorScale: 0.6, haloScale: 2.8,
-    profileAlpha: 0.3, pad: 8, dash: 4, guideLine: 1, profWater: 1.5, profIon: 2.5, shadow: 0, wobble: 0, hatch: 0, referenceScale: 0,
-};
+function checkSelect(where, select) {
+    if (!isObject(select)) fail(where, 'select needs an object');
+    reject(where + ' select', select, ['species', 'kinematic', 'fixed', 'indices']);
+    const out = {};
+    if (select.species !== undefined) {
+        const sp = typeof select.species === 'string' ? [select.species] : select.species;
+        if (!Array.isArray(sp) || !sp.every(s => typeof s === 'string')) fail(where, 'select species needs a name or an array of names');
+        out.species = sp;
+    }
+    for (const k of ['kinematic', 'fixed']) {
+        if (select[k] === undefined) continue;
+        if (typeof select[k] !== 'boolean') fail(where, `select ${k} needs a boolean`);
+        out[k] = select[k];
+    }
+    if (select.indices !== undefined) {
+        const idx = Array.from(select.indices ?? []);
+        if (!idx.every(i => Number.isInteger(i) && i >= 0)) fail(where, 'select indices needs non-negative integers');
+        out.indices = idx;
+    }
+    return out;
+}
 
-const HALO_FRACTION = 0.35;
-const HALO_TAU_MS = 325; // smoothing of the largest |q|: 5% per frame at 60 Hz
-const HALO_MIN_Q = 0.005; // e, keeps noise near 0 V from saturating
-const HALO_MIN_ALPHA = 0.02;
-const HALO_RES = 0.5; // halo sprites are rasterized at this fraction of the canvas resolution: a radial fade loses nothing
-const PROFILE_YMAX = 4; // relative to the bulk
+function normalizeMark(raw, k) {
+    const where = `look marks[${k}]`;
+    if (!isObject(raw)) fail(where, 'needs an object');
+    const def = MARKS[raw.mark];
+    if (!def) fail(where, `unknown mark '${raw.mark}'; accepted: ${Object.keys(MARKS).join(', ')}`);
+    const at = `${where} (${raw.mark})`;
+    reject(at, raw, ['id', 'mark', 'visible', ...(def.select ? ['select'] : []), ...(def.points ? ['points'] : []), ...def.channels]);
+    if (raw.id !== undefined && typeof raw.id !== 'string') fail(at, 'id needs a string');
+    if (raw.visible !== undefined && typeof raw.visible !== 'boolean') fail(at, 'visible needs a boolean');
+    if (raw.select !== undefined && raw.points !== undefined) fail(at, 'give select or points, not both');
+    const mark = { id: raw.id ?? null, mark: raw.mark, visible: raw.visible ?? true, select: null, points: null, channels: {} };
+    if (raw.select !== undefined) mark.select = checkSelect(at, raw.select);
+    if (raw.points !== undefined) {
+        if (!Array.isArray(raw.points) || !raw.points.every(p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite))) fail(at, 'points needs an array of [x, y] in Å');
+        mark.points = raw.points.map(([x, y]) => [x, y]);
+    }
+    for (const name of def.channels) {
+        const v = raw[name] === undefined ? def.defaults[name] : raw[name];
+        if (isObject(v) && 'by' in v) {
+            if (mark.points) fail(at, `${name}: a points mark takes constants only`);
+            mark.channels[name] = checkEncoding(at, name, v);
+        } else {
+            if (name === 'within' && v === null) fail(at, 'within (Å) is required');
+            checkConstant(at, name, v);
+            mark.channels[name] = name === 'wobble' && v ? { amplitude: v.amplitude, variants: v.variants ?? 4, seed: v.seed ?? k } : v;
+        }
+    }
+    return mark;
+}
+
+function normalizeLook(look) {
+    if (!isObject(look)) fail('look', 'needs an object');
+    reject('look', look, ['background', 'referenceScale', 'marks']);
+    const { background = null, referenceScale = 0, marks = [] } = look;
+    if (background !== null && typeof background !== 'string') fail('look', `background needs a CSS colour or null, got ${background}`);
+    if (!(Number.isFinite(referenceScale) && referenceScale >= 0)) fail('look', `referenceScale needs a number >= 0, got ${referenceScale}`);
+    if (!Array.isArray(marks)) fail('look', 'marks needs an array');
+    const out = marks.map(normalizeMark);
+    const ids = out.map(m => m.id).filter(Boolean);
+    const dup = ids.find((id, k) => ids.indexOf(id) !== k);
+    if (dup) fail('look', `mark id '${dup}' is used twice`);
+    return { background, referenceScale, marks: out };
+}
+
+// Sprites drawn once with the 2D canvas API, and the atlas they are packed into for both backends.
 const WOBBLE_POINTS = 24;
-const WOBBLE_VARIANTS = 4;
+const GLOW_RES = 0.5; // glows are rasterised at this fraction of the device resolution: a radial fade loses nothing
+const PAD = 2;
+
+const defaultMakeCanvas = (w, h = w) => {
+    if (typeof OffscreenCanvas === 'function') return new OffscreenCanvas(w, h);
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    return c;
+};
 
 // A smooth closed jitter: three low harmonics with seeded phases, scaled so the largest excursion is `amp`.
 function wobbleRadii(amp, seed) {
@@ -7845,294 +7774,861 @@ function wobbleRadii(amp, seed) {
     return raw.map(v => amp * v / peak);
 }
 
-const defaultMakeCanvas = size => {
-    if (typeof OffscreenCanvas === 'function') return new OffscreenCanvas(size, size);
-    const c = document.createElement('canvas');
-    c.width = c.height = size;
-    return c;
+function glowSprite({ color, radius, opacity = 1 }, dpr, makeCanvas) {
+    const size = Math.max(1, Math.ceil(2 * radius * dpr * GLOW_RES));
+    const c = makeCanvas(size);
+    const g = c.getContext('2d');
+    const mid = size / 2;
+    g.globalAlpha = opacity;
+    g.fillStyle = color;
+    g.fillRect(0, 0, size, size);
+    g.globalAlpha = 1;
+    const fade = g.createRadialGradient(mid, mid, 0, mid, mid, mid);
+    fade.addColorStop(0, 'black');
+    fade.addColorStop(1, 'transparent');
+    g.globalCompositeOperation = 'destination-in';
+    g.fillStyle = fade;
+    g.fillRect(0, 0, size, size);
+    return { canvas: c, half: radius, dw: 2 * radius * dpr, dh: 2 * radius * dpr };
+}
+
+// spec: { shape: 'disc' | 'square' | 'triangle' | 'glow', fill, stroke, strokeWidth, radius, inset, opacity, glyph,
+// glyphWidth, hatch, wobble, seed, shadow, color }, lengths in CSS px. Returns the canvas, its half-size in CSS px and
+// the device size to draw it at. Triangles point along +x. Opacity is the fill's; outlines and glyphs stay opaque.
+function spriteFor(spec, { dpr = 1, makeCanvas = defaultMakeCanvas } = {}) {
+    if (spec.shape === 'glow') return glowSprite(spec, dpr, makeCanvas);
+    const {
+        shape, fill = null, stroke = null, strokeWidth = 0, radius, inset = 0, opacity = 1, glyph = null,
+        glyphWidth = null, hatch = 0, wobble = 0, seed = 0, shadow = 0,
+    } = spec;
+    const r = Math.max(0, radius - inset), ink = stroke ?? '#000000';
+    const size = Math.ceil((2 * (r + wobble + shadow) + 4) * dpr);
+    const c = makeCanvas(size);
+    const g = c.getContext('2d');
+    g.scale(dpr, dpr);
+    const mid = size / dpr / 2;
+    const radii = shape === 'disc' && wobble > 0 ? wobbleRadii(wobble, seed) : null;
+    // Squares have whole device pixel sides, so cells one spacing apart meet without a seam.
+    const side = Math.ceil(2 * r * dpr) / dpr;
+    const outline = (d = 0) => {
+        g.beginPath();
+        const cx = mid + d, cy = mid + d;
+        if (shape === 'square') { g.rect(cx - side / 2, cy - side / 2, side, side); return; }
+        if (shape === 'triangle') {
+            g.moveTo(cx + r, cy); g.lineTo(cx - 0.7 * r, cy + 0.6 * r); g.lineTo(cx - 0.7 * r, cy - 0.6 * r); g.closePath();
+            return;
+        }
+        if (!radii) { g.arc(cx, cy, r, 0, Math.PI * 2); return; }
+        radii.forEach((dr, j) => {
+            const t = 2 * Math.PI * j / WOBBLE_POINTS, x = cx + (r + dr) * Math.cos(t), y = cy + (r + dr) * Math.sin(t);
+            j ? g.lineTo(x, y) : g.moveTo(x, y);
+        });
+        g.closePath();
+    };
+    // The shadow is cut out under the shape so a translucent fill does not show it through.
+    if (shadow > 0) {
+        outline(shadow); g.fillStyle = ink; g.fill();
+        g.globalCompositeOperation = 'destination-out';
+        outline(); g.fill();
+        g.globalCompositeOperation = 'source-over';
+    }
+    outline();
+    if (fill !== null) { g.globalAlpha = opacity; g.fillStyle = fill; g.fill(); g.globalAlpha = 1; }
+    if (hatch > 0) {
+        g.save(); g.clip();
+        g.lineWidth = 1; g.strokeStyle = ink; g.beginPath();
+        for (let k = -2 * r; k <= 2 * r; k += hatch * Math.SQRT2) { g.moveTo(mid + k - r, mid + r); g.lineTo(mid + k + r, mid - r); }
+        g.stroke(); g.restore();
+        outline();
+    }
+    if (stroke !== null && strokeWidth > 0) { g.lineWidth = strokeWidth; g.strokeStyle = stroke; g.lineJoin = 'round'; g.stroke(); }
+    if (glyph) {
+        const a = r * 0.45;
+        g.lineWidth = glyphWidth ?? strokeWidth; g.strokeStyle = ink; g.lineCap = 'round';
+        g.beginPath(); g.moveTo(mid - a, mid); g.lineTo(mid + a, mid);
+        if (glyph === '+') { g.moveTo(mid, mid - a); g.lineTo(mid, mid + a); }
+        g.stroke();
+    }
+    return { canvas: c, half: size / dpr / 2, dw: size, dh: size };
+}
+
+// Shelf packing, tallest first, with PAD px of empty space around every sprite so linear filtering never bleeds in a
+// neighbour. Returns the atlas canvas and one rect per sprite, in device px, in the order given.
+function packAtlas(sprites, makeCanvas = defaultMakeCanvas) {
+    const order = sprites.map((s, i) => i).sort((a, b) => sprites[b].canvas.height - sprites[a].canvas.height);
+    let area = 0, widest = 0;
+    for (const s of sprites) { area += (s.canvas.width + PAD) * (s.canvas.height + PAD); widest = Math.max(widest, s.canvas.width); }
+    const width = Math.max(widest + 2 * PAD, 2 ** Math.ceil(Math.log2(Math.max(64, Math.sqrt(area)))));
+    const rects = new Array(sprites.length);
+    let x = PAD, y = PAD, shelf = 0;
+    for (const i of order) {
+        const { width: w, height: h } = sprites[i].canvas;
+        if (x + w + PAD > width) { x = PAD; y += shelf + PAD; shelf = 0; }
+        rects[i] = { x, y, w, h };
+        x += w + PAD;
+        shelf = Math.max(shelf, h);
+    }
+    const height = Math.max(1, y + shelf + PAD);
+    const canvas = makeCanvas(width, height);
+    const g = canvas.getContext('2d');
+    sprites.forEach((s, i) => g.drawImage(s.canvas, rects[i].x, rects[i].y));
+    return { canvas, rects };
+}
+
+// The distinct sprites of a renderer, each drawn once and keyed by its spec; pack() lays them out in one atlas.
+class SpriteSet {
+    constructor({ dpr = 1, makeCanvas = defaultMakeCanvas } = {}) {
+        this.dpr = dpr;
+        this.makeCanvas = makeCanvas;
+        this.list = [];
+        this.atlas = null;
+        this.dirty = false;
+        this._keys = new Map();
+    }
+
+    id(spec) {
+        const key = JSON.stringify(spec);
+        let id = this._keys.get(key);
+        if (id === undefined) {
+            id = this.list.length;
+            this.list.push(spriteFor(spec, this));
+            this._keys.set(key, id);
+            this.dirty = true;
+        }
+        return id;
+    }
+
+    pack() {
+        const { canvas, rects } = packAtlas(this.list, this.makeCanvas);
+        this.list.forEach((s, i) => { s.rect = rects[i]; });
+        this.atlas = canvas;
+        this.dirty = false;
+        return canvas;
+    }
+}
+
+// Turns a normalized look and a source into instance buffers. compileMarks resolves selections and sprite tables when
+// the look, the scale or the topology changes; buildFrame runs every frame and only reads positions and the data of
+// per-frame encodings (charge sign and opacity, property values, radius, velocity) into the buffers.
+
+const SPRITE_FLOATS = 11; // dx, dy, dw, dh, sx, sy, sw, sh (device px), alpha, angle, sprite id
+const LINE_FLOATS = 5;    // x0, y0, x1, y1, alpha; device px
+
+const isEncoding = v => v !== null && typeof v === 'object' && 'by' in v;
+const SHAPE_CHANNELS = ['fill', 'stroke', 'radius', 'glyph', 'opacity', 'color'];
+const FALLBACK = { fill: '#ffffff', stroke: null, radius: 1, glyph: null, opacity: 1, color: null };
+
+function createFrame() {
+    return { sprites: new Float32Array(1024), nSprites: 0, lines: new Float32Array(256), nLines: 0, batches: [], _pool: [] };
+}
+
+const widthsAt = (referenceScale, scale) => {
+    const k = referenceScale > 0 ? scale / referenceScale : 1;
+    return { k, floor: (v, f) => Math.max(Math.min(v, f), v * k) };
 };
 
-// Draws a createWaterSlab scene: sprites per species, gold charge halos, periodic copies across y, the cursor probe,
-// and, on an optional second context, the concentration profiles relative to the middle of the cell.
-function createWaterSlabRenderer(ctx, scene, { theme = {}, sizes = {}, dpr = 1, scale, offsetPx = 0, profiles = null, makeCanvas = defaultMakeCanvas } = {}) {
-    let COL, N;
-    const setLook = look => { COL = { ...WATER_SLAB_THEME, ...look.theme }; N = { ...WATER_SLAB_SIZES, ...look.sizes }; };
-    setLook({ theme, sizes });
-    const H = scene.sim.height;
-    let sprites = null, haloMax = 0, S = null;
+function selectAtoms(select, store) {
+    const n = store.count;
+    if (!select) return Int32Array.from({ length: n }, (_, i) => i);
+    const species = select.species ? new Set(select.species) : null;
+    const candidates = select.indices ? [...new Set(select.indices)].filter(i => i < n).sort((a, b) => a - b) : null;
+    const out = [];
+    const test = i => (!species || species.has(store.species[i]))
+        && (select.kinematic === undefined || !!store.kinematic[i] === select.kinematic)
+        && (select.fixed === undefined || !!store.fixed[i] === select.fixed);
+    if (candidates) { for (const i of candidates) if (test(i)) out.push(i); }
+    else for (let i = 0; i < n; i++) if (test(i)) out.push(i);
+    return Int32Array.from(out);
+}
 
-    function makeSprite(fill, rPx, { glyph = null, alpha = 1, hatch = false, seed = 0 } = {}) {
-        const sh = S.shadow, size = Math.ceil((2 * (rPx + S.wobble + sh) + 4) * dpr);
-        const c = makeCanvas(size);
-        const g = c.getContext('2d');
-        g.scale(dpr, dpr);
-        const mid = size / dpr / 2;
-        const radii = S.wobble > 0 ? wobbleRadii(S.wobble, seed) : null;
-        const outline = (dx = 0) => {
-            g.beginPath();
-            if (!radii) { g.arc(mid + dx, mid + dx, rPx, 0, Math.PI * 2); return; }
-            radii.forEach((d, j) => {
-                const t = 2 * Math.PI * j / WOBBLE_POINTS, x = mid + dx + (rPx + d) * Math.cos(t), y = mid + dx + (rPx + d) * Math.sin(t);
-                j ? g.lineTo(x, y) : g.moveTo(x, y);
-            });
-            g.closePath();
-        };
-        // The shadow is cut out under the disc so a translucent fill does not show it through.
-        if (sh > 0) {
-            outline(sh); g.fillStyle = COL.line; g.fill();
-            g.globalCompositeOperation = 'destination-out';
-            outline(); g.fill();
-            g.globalCompositeOperation = 'source-over';
+// The one per-frame discrete key a sprite mark may have: the sign of the charge, or a property's value.
+function dynamicOf(mark, where) {
+    let sign = false, property = null;
+    for (const name of SHAPE_CHANNELS) {
+        const c = mark.channels[name];
+        if (!isEncoding(c)) continue;
+        if (c.by === 'charge' && name !== 'opacity') sign = true;
+        if (c.by === 'property') {
+            if (property && property.name !== c.name) throw new RangeError(`${where}: encodes two properties, ${property.name} and ${c.name}; give one`);
+            property ??= { name: c.name, keys: new Set() };
+            for (const key of Object.keys(c.values)) property.keys.add(key);
         }
-        outline();
-        g.globalAlpha = alpha; g.fillStyle = fill; g.fill();
-        g.globalAlpha = 1;
-        if (hatch && S.hatch > 0) {
-            g.save(); g.clip();
-            g.lineWidth = 1; g.strokeStyle = COL.line; g.beginPath();
-            for (let k = -2 * rPx; k <= 2 * rPx; k += S.hatch * Math.SQRT2) { g.moveTo(mid + k - rPx, mid + rPx); g.lineTo(mid + k + rPx, mid - rPx); }
-            g.stroke(); g.restore();
-            outline();
-        }
-        g.lineWidth = S.line; g.strokeStyle = COL.line; g.lineJoin = 'round'; g.stroke();
-        if (glyph) {
-            const a = rPx * 0.45;
-            g.lineWidth = S.lineGlyph; g.lineCap = 'round';
-            g.beginPath(); g.moveTo(mid - a, mid); g.lineTo(mid + a, mid);
-            if (glyph === '+') { g.moveTo(mid, mid - a); g.lineTo(mid, mid + a); }
-            g.stroke();
-        }
-        return { c, half: size / dpr / 2 };
     }
+    if (sign && property) throw new RangeError(`${where}: encodes by charge and by property; give one`);
+    if (sign) return { kind: 'sign', n: 3 };
+    if (!property) return { kind: 'none', n: 1 };
+    const keys = [...property.keys];
+    const map = new Map(keys.map((key, d) => [Number.isNaN(Number(key)) ? key : Number(key), d]));
+    return { kind: 'property', name: property.name, keys, map, n: keys.length + 1 };
+}
 
-    // Wobbly outlines come in a few variants, picked by particle index so neighbours do not wobble alike.
-    function variants(seed, fill, rPx, opts) {
-        const n = S.wobble > 0 ? WOBBLE_VARIANTS : 1;
-        return Array.from({ length: n }, (_, k) => makeSprite(fill, rPx, { ...opts, seed: seed * WOBBLE_VARIANTS + k }));
+function compileSprites(mark, look, src, view, sprites, where) {
+    const { store } = src, ch = mark.channels, { scale } = view;
+    const indices = mark.points ? null : selectAtoms(mark.select, store);
+    const n = mark.points ? mark.points.length : indices.length;
+    const dyn = dynamicOf(mark, where);
+    if (dyn.kind === 'property' && !store.properties?.[dyn.name]) throw new RangeError(`${where}: the store has no property '${dyn.name}'`);
+    const { k, floor } = widthsAt(look.referenceScale, scale);
+    let rmax = 0;
+    if (isEncoding(ch.radius) && ch.radius.by === 'radius') {
+        for (let j = 0; j < n; j++) rmax = Math.max(rmax, store.radius[indices[j]]);
+        rmax ||= 1;
     }
+    const wobble = mark.mark === 'disc' && ch.wobble && ch.wobble.amplitude * k > 0 ? ch.wobble : null;
+    const variants = wobble ? wobble.variants : 1;
+    const bySpecies = SHAPE_CHANNELS.some(name => isEncoding(ch[name]) && ch[name].by === 'species');
 
-    function makeHalo(fill, rPx) {
-        const size = Math.max(1, Math.ceil(2 * rPx * dpr * HALO_RES));
-        const c = makeCanvas(size);
-        const g = c.getContext('2d');
-        const mid = size / 2;
-        g.fillStyle = fill;
-        g.fillRect(0, 0, size, size);
-        const fade = g.createRadialGradient(mid, mid, 0, mid, mid, mid);
-        fade.addColorStop(0, 'black');
-        fade.addColorStop(1, 'transparent');
-        g.globalCompositeOperation = 'destination-in';
-        g.fillStyle = fade;
-        g.fillRect(0, 0, size, size);
-        return { c, half: rPx, px: 2 * rPx * dpr };
-    }
-
-    function makeSprites() {
-        // With a reference scale the stroke sizes hold at that zoom and follow the drawing scale, never thinner than a
-        // 1 px line or a 2 px hatch spacing unless given thinner.
-        const k = N.referenceScale > 0 ? scale / N.referenceScale : 1, floor = (v, f) => Math.max(Math.min(v, f), v * k);
-        S = { line: floor(N.line, 1), lineGlyph: floor(N.lineGlyph, 1), shadow: N.shadow * k, wobble: N.wobble * k, hatch: floor(N.hatch, 2) };
-        const ff = scene.forceField, r = sp => ff[sp].sigma / 2 * scale;
-        const probeR = scene.cursor.sigma / 2 * scale * N.cursorScale;
-        sprites = {
-            Na: variants(1, COL.Na, r('Na'), { glyph: '+' }),
-            Cl: variants(2, COL.Cl, r('Cl') * N.clScale, { glyph: '-' }),
-            O: variants(3, COL.water, ff.water.sigma / 2 * scale * N.oScale, { alpha: N.waterAlpha }),
-            H: variants(4, COL.h, N.hRadius * scale),
-            Au: variants(5, COL.Au, r('Au') - 0.5, { hatch: true }),
-            probe: { '+': makeSprite(COL.probe, probeR, { glyph: '+' }), '-': makeSprite(COL.probe, probeR, { glyph: '-' }), 0: makeSprite(COL.probe, probeR) },
-            haloP: makeHalo(COL.chargePos, r('Au') * N.haloScale),
-            haloM: makeHalo(COL.chargeNeg, r('Au') * N.haloScale),
-        };
-    }
-
-    // Sprites land on whole device pixels; at a fractional position the browser resamples them and the outlines go soft
-    const px = (a, half, shift = 0) => Math.round((a * scale - half + shift) * dpr);
-    const blit = (s, xA, yA) => ctx.drawImage(s.c, px(xA, s.half, offsetPx), px(yA, s.half));
-    const blitHalo = (s, xA, yA) => ctx.drawImage(s.c, px(xA, s.half, offsetPx), px(yA, s.half), s.px, s.px);
-
-    // Gold beyond each electrode, drawn but not simulated, fills the bands beside a box narrower than the canvas: each
-    // electrode's two outer layers repeat outward at their spacing, alternating as the lattice does, until past the edge.
-    const backing = [];
-    if (offsetPx > 0) {
-        const s = scene.store, mid = scene.sim.width / 2;
-        for (const side of [-1, 1]) {
-            const atoms = scene.indices.Au.filter(i => (s.x[i] < mid) === (side < 0)).sort((a, b) => side * (s.x[b] - s.x[a]));
-            const layers = [];
-            for (const i of atoms) {
-                const last = layers[layers.length - 1];
-                if (last && Math.abs(s.x[i] - last.x) < 1) { last.ys.push(s.y[i]); last.x += (s.x[i] - last.x) / last.ys.length; }
-                else layers.push({ x: s.x[i], ys: [s.y[i]] });
+    const value = (name, species, d) => {
+        const c = ch[name];
+        if (!isEncoding(c)) return c;
+        switch (c.by) {
+            case 'species': return c.values[species] ?? c.default ?? FALLBACK[name];
+            case 'property': {
+                const key = dyn.keys[d];
+                return (key !== undefined ? c.values[key] : undefined) ?? c.default ?? FALLBACK[name];
             }
-            if (layers.length < 2) continue;
-            const step = Math.abs(layers[0].x - layers[1].x), count = Math.ceil(offsetPx / (step * scale)) + 1;
-            for (let k = 1; k <= count; k++) {
-                for (const y of layers[k % 2].ys) backing.push({ x: layers[0].x + side * k * step, y });
-            }
+            case 'charge':
+                if (name === 'opacity') return 1;
+                if (name === 'glyph') return ['-', null, '+'][d];
+                return [c.values.negative, c.values.zero, c.values.positive][d] ?? (name === 'color' ? null : FALLBACK[name]);
+            case 'radius': return rmax;
         }
-    }
-
-    function drawSpecies(sp) {
-        const s = scene.store, set = sprites[sp], n = set.length, idx = scene.indices[sp], rr = set[0].half / scale;
-        for (let k = 0; k < idx.length; k++) {
-            const i = idx[k], spr = set[i % n];
-            blit(spr, s.x[i], s.y[i]);
-            if (s.y[i] < rr) blit(spr, s.x[i], s.y[i] + H);
-            if (s.y[i] > H - rr) blit(spr, s.x[i], s.y[i] - H);
+        return FALLBACK[name];
+    };
+    const specOf = (species, variant, d) => {
+        const radius = value('radius', species, d) * scale;
+        if (mark.mark === 'glow') {
+            const color = value('color', species, d);
+            return color === null ? null : { shape: 'glow', color, radius, opacity: value('opacity', species, d) };
         }
-    }
+        return {
+            shape: mark.mark, fill: value('fill', species, d), stroke: value('stroke', species, d),
+            strokeWidth: floor(ch.strokeWidth, 1), radius, inset: ch.inset, opacity: value('opacity', species, d),
+            glyph: value('glyph', species, d), glyphWidth: ch.glyphWidth === null ? null : floor(ch.glyphWidth, 1),
+            hatch: floor(ch.hatch, 2), wobble: wobble ? wobble.amplitude * k : 0,
+            seed: wobble ? wobble.seed * wobble.variants + variant : 0, shadow: ch.shadow * k,
+        };
+    };
 
-    function drawBacking() {
-        const set = sprites.Au, n = set.length, rr = set[0].half / scale;
-        backing.forEach(({ x, y }, k) => {
-            const spr = set[k % n];
-            blit(spr, x, y);
-            if (y < rr) blit(spr, x, y + H);
-            if (y > H - rr) blit(spr, x, y - H);
-        });
+    const table = new Int32Array(n * dyn.n), bySig = new Map();
+    for (let j = 0; j < n; j++) {
+        const i = indices ? indices[j] : j;
+        const species = bySpecies ? store.species[i] : '';
+        const variant = i % variants, sig = species + '#' + variant;
+        let ids = bySig.get(sig);
+        if (!ids) {
+            ids = Int32Array.from({ length: dyn.n }, (_, d) => { const spec = specOf(species, variant, d); return spec ? sprites.id(spec) : -1; });
+            bySig.set(sig, ids);
+        }
+        table.set(ids, j * dyn.n);
     }
+    const alpha = isEncoding(ch.opacity) && ch.opacity.by === 'charge' ? ch.opacity : null;
+    const angle = ch.angle === undefined ? 0 : ch.angle;
+    return {
+        kind: 'sprites', visible: mark.visible, indices, n, table, dyn, alpha, rmax,
+        points: mark.points ? Float64Array.from(mark.points.flat()) : null,
+        angleByVelocity: isEncoding(angle), angle: isEncoding(angle) ? 0 : angle, M: 0,
+    };
+}
 
-    function drawHalos(elapsedMs) {
-        const s = scene.store, q = s.charge, gold = scene.indices.Au;
+function compileLinks(mark, look, src, view) {
+    const { store } = src, ch = mark.channels;
+    const { floor } = widthsAt(look.referenceScale, view.scale);
+    let mask = null;
+    if (mark.select) {
+        mask = new Uint8Array(store.count);
+        for (const i of selectAtoms(mark.select, store)) mask[i] = 1;
+    }
+    const c = {
+        kind: 'lines', visible: mark.visible, color: ch.color, width: floor(ch.width, 1) * view.dpr,
+        within: ch.within, opacity: ch.opacity, mask, grid: new CellGrid(), frame: null,
+    };
+    const within2 = ch.within * ch.within;
+    // Set before each pass over the pairs; one closure per mark, so a frame allocates nothing.
+    c.pair = (i, j) => {
+        if (c.mask && !(c.mask[i] && c.mask[j])) return;
+        const { s, W, H, px, py, sx, sy, ox, oy, out } = c.frame;
+        const dxr = s.x[i] - s.x[j], dyr = s.y[i] - s.y[j];
+        const dx = px ? dxr - W * Math.round(dxr / W) : dxr, dy = py ? dyr - H * Math.round(dyr / H) : dyr;
+        const d2 = dx * dx + dy * dy;
+        if (d2 >= within2) return;
+        const a = c.opacity * (1 - Math.sqrt(d2) / c.within);
+        pushLine(out, s.x[i] * sx + ox, s.y[i] * sy + oy, (s.x[i] - dx) * sx + ox, (s.y[i] - dy) * sy + oy, a);
+        if (dx !== dxr || dy !== dyr) pushLine(out, (s.x[j] + dx) * sx + ox, (s.y[j] + dy) * sy + oy, s.x[j] * sx + ox, s.y[j] * sy + oy, a);
+    };
+    return c;
+}
+
+function compileBox(mark, look, view) {
+    const { floor } = widthsAt(look.referenceScale, view.scale);
+    return { kind: 'box', visible: mark.visible, color: mark.channels.color, width: floor(mark.channels.width, 1) * view.dpr };
+}
+
+function compileMark(mark, k, look, src, view, sprites) {
+    const where = `look marks[${k}] (${mark.mark})`;
+    if (mark.mark === 'links') return compileLinks(mark, look, src, view);
+    if (mark.mark === 'box') return compileBox(mark, look, view);
+    return compileSprites(mark, look, src, view, sprites, where);
+}
+
+// view: { scale (px/Å), dpr, origin: { x, y } in CSS px }; sprites: a SpriteSet the sprite tables index into.
+function compileMarks(look, src, view, sprites) {
+    return { count: src.store.count, marks: look.marks.map((m, k) => compileMark(m, k, look, src, view, sprites)) };
+}
+
+function pushSprite(out, dx, dy, dw, dh, r, alpha, angle, id) {
+    if ((out.nSprites + 1) * SPRITE_FLOATS > out.sprites.length) {
+        const next = new Float32Array(out.sprites.length * 2);
+        next.set(out.sprites);
+        out.sprites = next;
+    }
+    const b = out.sprites, o = out.nSprites++ * SPRITE_FLOATS;
+    b[o] = dx; b[o + 1] = dy; b[o + 2] = dw; b[o + 3] = dh;
+    b[o + 4] = r.x; b[o + 5] = r.y; b[o + 6] = r.w; b[o + 7] = r.h;
+    b[o + 8] = alpha; b[o + 9] = angle; b[o + 10] = id;
+}
+
+function pushLine(out, x0, y0, x1, y1, alpha) {
+    if ((out.nLines + 1) * LINE_FLOATS > out.lines.length) {
+        const next = new Float32Array(out.lines.length * 2);
+        next.set(out.lines);
+        out.lines = next;
+    }
+    const b = out.lines, o = out.nLines++ * LINE_FLOATS;
+    b[o] = x0; b[o + 1] = y0; b[o + 2] = x1; b[o + 3] = y1; b[o + 4] = alpha;
+}
+
+function batch(out, kind, color = null, width = 0) {
+    const last = out.batches[out.batches.length - 1];
+    if (kind === 'sprites' && last?.kind === 'sprites') return last;
+    const b = out._pool[out.batches.length] ??= {};
+    b.kind = kind; b.start = kind === 'sprites' ? out.nSprites : out.nLines; b.count = 0; b.color = color; b.width = width;
+    out.batches.push(b);
+    return b;
+}
+
+function frameSprites(c, src, view, elapsedMs, out, sprites) {
+    const { store: s, width: W, height: H, periodicX, periodicY } = src;
+    const { scale, dpr, origin } = view, ox = origin.x, oy = origin.y;
+    const { indices, table, dyn, alpha: enc, n } = c;
+    const q = s.charge, prop = dyn.kind === 'property' ? s.properties[dyn.name] : null;
+    let full = 1;
+    if (enc) {
         let frameMax = 0;
-        for (const i of gold) frameMax = Math.max(frameMax, Math.abs(q[i]));
-        haloMax = haloMax ? haloMax + (1 - Math.exp(-elapsedMs / HALO_TAU_MS)) * (frameMax - haloMax) : frameMax;
-        const full = Math.max(HALO_MIN_Q, HALO_FRACTION * haloMax);
-        for (const i of gold) {
-            const alpha = Math.min(1, Math.abs(q[i]) / full);
-            if (alpha < HALO_MIN_ALPHA) continue;
-            const spr = q[i] > 0 ? sprites.haloP : sprites.haloM, rr = spr.half / scale;
-            ctx.globalAlpha = alpha;
-            blitHalo(spr, s.x[i], s.y[i]);
-            if (s.y[i] < rr) blitHalo(spr, s.x[i], s.y[i] + H);
-            if (s.y[i] > H - rr) blitHalo(spr, s.x[i], s.y[i] - H);
+        for (let j = 0; j < n; j++) frameMax = Math.max(frameMax, Math.abs(q[indices[j]]));
+        if (enc.normalize) {
+            c.M = c.M ? c.M + (1 - Math.exp(-elapsedMs / enc.normalize.smoothMs)) * (frameMax - c.M) : frameMax;
+            full = Math.max(enc.normalize.min, enc.normalize.fraction * c.M);
+        }
+    }
+    const b = batch(out, 'sprites'), before = out.nSprites;
+    const emit = (x, y, spr, ks, a, ang, id) => {
+        const half = spr.half * ks, dw = spr.dw * ks, dh = spr.dh * ks, r = spr.rect;
+        pushSprite(out, Math.round((x * scale - half + ox) * dpr), Math.round((y * scale - half + oy) * dpr), dw, dh, r, a, ang, id);
+    };
+    for (let j = 0; j < n; j++) {
+        const i = indices ? indices[j] : -1;
+        const x = indices ? s.x[i] : c.points[2 * j], y = indices ? s.y[i] : c.points[2 * j + 1];
+        let d = 0;
+        if (dyn.kind === 'sign') d = q[i] > 0 ? 2 : q[i] < 0 ? 0 : 1;
+        else if (prop) d = dyn.map.get(prop[i]) ?? dyn.n - 1;
+        const id = table[j * dyn.n + d];
+        if (id < 0) continue;
+        let a = 1;
+        if (enc) {
+            a = Math.min(1, (enc.abs ? Math.abs(q[i]) : Math.max(0, q[i])) / full);
+            if (a < enc.cutoff || a <= 0) continue;
+        }
+        const spr = sprites.list[id];
+        const ks = c.rmax ? s.radius[i] / c.rmax : 1;
+        const ang = c.angleByVelocity ? Math.atan2(s.vy[i], s.vx[i]) : c.angle;
+        emit(x, y, spr, ks, a, ang, id);
+        // Copies across a periodic edge for sprites that reach over it
+        const rr = spr.half * ks / scale;
+        const sx = periodicX ? (x < rr ? W : x > W - rr ? -W : 0) : 0;
+        const sy = periodicY ? (y < rr ? H : y > H - rr ? -H : 0) : 0;
+        if (sx) emit(x + sx, y, spr, ks, a, ang, id);
+        if (sy) emit(x, y + sy, spr, ks, a, ang, id);
+        if (sx && sy) emit(x + sx, y + sy, spr, ks, a, ang, id);
+    }
+    b.count += out.nSprites - before;
+}
+
+function buildFrame(compiled, src, view, elapsedMs, out, sprites) {
+    out.nSprites = 0;
+    out.nLines = 0;
+    out.batches.length = 0;
+    const { scale, dpr, origin } = view, sx = scale * dpr, ox = origin.x * dpr, oy = origin.y * dpr;
+    for (const c of compiled.marks) {
+        if (!c.visible) continue;
+        if (c.kind === 'sprites') { frameSprites(c, src, view, elapsedMs, out, sprites); continue; }
+        const b = batch(out, 'lines', c.color, c.width), before = out.nLines;
+        if (c.kind === 'box') {
+            const x0 = ox, y0 = oy, x1 = src.width * sx + ox, y1 = src.height * sx + oy;
+            pushLine(out, x0, y0, x1, y0, 1); pushLine(out, x1, y0, x1, y1, 1);
+            pushLine(out, x1, y1, x0, y1, 1); pushLine(out, x0, y1, x0, y0, 1);
+        } else if (src.store.count > 1) {
+            c.frame = { s: src.store, W: src.width, H: src.height, px: src.periodicX, py: src.periodicY, sx, sy: sx, ox, oy, out };
+            c.grid.build(src.store, c.within, src.width, src.height);
+            c.grid.forEachPair(src.store.count, c.pair, src.periodicX || src.periodicY);
+            c.frame.out = null;
+        }
+        b.count = out.nLines - before;
+    }
+    return out;
+}
+
+const LINE_BUCKETS = 8; // line opacities are drawn in this many steps, one path each
+
+// The fallback backend: drawImage per sprite instance, from the sprite's own canvas (in Chrome's software 2D canvas a
+// blit from a rect of the atlas costs about a third more), lines batched by opacity.
+function createCanvas2d(canvas, { opaque }) {
+    const ctx = canvas.getContext('2d', { alpha: !opaque });
+    let images = [];
+
+    function sprites(f, b) {
+        const d = f.sprites;
+        let alpha = 1;
+        for (let k = b.start, end = b.start + b.count; k < end; k++) {
+            const o = k * SPRITE_FLOATS, a = d[o + 8], ang = d[o + 9], img = images[d[o + 10]].canvas;
+            if (a !== alpha) ctx.globalAlpha = alpha = a;
+            if (ang) {
+                const c = Math.cos(ang), s = Math.sin(ang), w = d[o + 2], h = d[o + 3];
+                ctx.setTransform(c, s, -s, c, d[o] + w / 2, d[o + 1] + h / 2);
+                ctx.drawImage(img, -w / 2, -h / 2, w, h);
+                ctx.setTransform(1, 0, 0, 1, 0, 0);
+            } else if (d[o + 2] === img.width && d[o + 3] === img.height) ctx.drawImage(img, d[o], d[o + 1]);
+            else ctx.drawImage(img, d[o], d[o + 1], d[o + 2], d[o + 3]);
         }
         ctx.globalAlpha = 1;
     }
 
-    function draw({ elapsedMs = 1000 / 60 } = {}) {
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-        ctx.fillStyle = COL.bg;
-        ctx.fillRect(0, 0, ctx.canvas.width, ctx.canvas.height);
-        drawSpecies('O'); drawSpecies('H'); drawSpecies('Na'); drawSpecies('Cl');
-        drawHalos(elapsedMs);
-        drawSpecies('Au');
-        drawBacking();
-        if (scene.cursor.active) {
-            const q = scene.cursor.charge;
-            blit(sprites.probe[q > 0 ? '+' : q < 0 ? '-' : 0], scene.cursor.x, scene.cursor.y);
+    function lines(f, b) {
+        const d = f.lines;
+        ctx.strokeStyle = b.color;
+        ctx.lineWidth = b.width;
+        ctx.lineCap = 'square';
+        for (let bucket = 0; bucket < LINE_BUCKETS; bucket++) {
+            let any = false;
+            for (let k = b.start, end = b.start + b.count; k < end; k++) {
+                const o = k * LINE_FLOATS;
+                if (Math.min(LINE_BUCKETS - 1, Math.floor(d[o + 4] * LINE_BUCKETS)) !== bucket) continue;
+                if (!any) { ctx.beginPath(); any = true; }
+                ctx.moveTo(d[o], d[o + 1]);
+                ctx.lineTo(d[o + 2], d[o + 3]);
+            }
+            if (!any) continue;
+            ctx.globalAlpha = (bucket + 1) / LINE_BUCKETS;
+            ctx.stroke();
         }
+        ctx.globalAlpha = 1;
     }
-
-    function drawProfiles({ ready = true } = {}) {
-        if (!profiles) return;
-        const h = profiles.canvas.height, xPx = xA => (xA * scale + offsetPx) * dpr;
-        profiles.setTransform(1, 0, 0, 1, 0, 0);
-        profiles.clearRect(0, 0, profiles.canvas.width, h);
-        if (!ready) return;
-        profiles.globalAlpha = N.profileAlpha;
-        const pad = N.pad * dpr, base = h - pad, span = h - 2 * pad;
-        const yOf = v => base - Math.min(v, PROFILE_YMAX) / PROFILE_YMAX * span;
-        const rel = scene.relativeProfiles(), xl = rel.from, xr = rel.to;
-        profiles.setLineDash([N.dash * dpr, N.dash * dpr]); profiles.strokeStyle = COL.guide; profiles.lineWidth = N.guideLine * dpr;
-        profiles.beginPath(); profiles.moveTo(xPx(xl), yOf(1)); profiles.lineTo(xPx(xr), yOf(1)); profiles.stroke();
-        profiles.setLineDash([]);
-        const series = [
-            [rel.water, COL.waterLine, N.profWater],
-            [rel.Na, COL.NaLine ?? COL.Na, N.profIon],
-            [rel.Cl, COL.ClLine ?? COL.Cl, N.profIon],
-        ];
-        for (const [{ x, value }, col, lw] of series) {
-            profiles.strokeStyle = col; profiles.lineWidth = lw * dpr; profiles.lineJoin = 'round';
-            profiles.beginPath();
-            value.forEach((v, k) => { k ? profiles.lineTo(xPx(x[k]), yOf(v)) : profiles.moveTo(xPx(x[k]), yOf(v)); });
-            profiles.stroke();
-        }
-        profiles.globalAlpha = 1;
-    }
-
-    makeSprites();
 
     return {
-        draw,
-        drawProfiles,
-        resize(next) {
-            ({ dpr = dpr, scale = scale } = next);
-            makeSprites();
+        name: 'canvas2d',
+        lost: false,
+        setAtlas(atlas, list) { images = list; },
+        draw(f, background) {
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            ctx.globalAlpha = 1;
+            if (background !== null) { ctx.fillStyle = background; ctx.fillRect(0, 0, canvas.width, canvas.height); }
+            else ctx.clearRect(0, 0, canvas.width, canvas.height);
+            for (const b of f.batches) {
+                if (!b.count) continue;
+                if (b.kind === 'sprites') sprites(f, b); else lines(f, b);
+            }
         },
-        setTheme(look = {}) {
-            setLook(look);
-            makeSprites();
+        destroy() { images = []; },
+    };
+}
+
+// Sprites are instanced quads textured from the atlas, lines instanced quads of the batch's width; both in device px,
+// with premultiplied alpha. The quad corners come from gl_VertexID, so there is no vertex buffer.
+const SPRITE_VS = `#version 300 es
+layout(location = 0) in vec4 a_dst;
+layout(location = 1) in vec4 a_src;
+layout(location = 2) in vec2 a_misc;
+uniform vec2 u_canvas;
+uniform vec2 u_atlas;
+out vec2 v_uv;
+out float v_alpha;
+void main() {
+    vec2 c = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
+    vec2 p = (c - 0.5) * a_dst.zw;
+    float s = sin(a_misc.y), k = cos(a_misc.y);
+    p = vec2(k * p.x - s * p.y, s * p.x + k * p.y) + a_dst.xy + 0.5 * a_dst.zw;
+    gl_Position = vec4(p.x / u_canvas.x * 2.0 - 1.0, 1.0 - p.y / u_canvas.y * 2.0, 0.0, 1.0);
+    v_uv = (a_src.xy + c * a_src.zw) / u_atlas;
+    v_alpha = a_misc.x;
+}`;
+const SPRITE_FS = `#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+in vec2 v_uv;
+in float v_alpha;
+out vec4 o;
+void main() { o = texture(u_tex, v_uv) * v_alpha; }`;
+const LINE_VS = `#version 300 es
+layout(location = 0) in vec4 a_seg;
+layout(location = 1) in float a_alpha;
+uniform vec2 u_canvas;
+uniform float u_width;
+out float v_alpha;
+void main() {
+    vec2 c = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1) * 2.0 - 1.0);
+    vec2 d = a_seg.zw - a_seg.xy;
+    float len = length(d);
+    vec2 t = len > 0.0 ? d / len : vec2(1.0, 0.0);
+    vec2 p = mix(a_seg.xy, a_seg.zw, c.x) + (c.x - 0.5) * u_width * t + 0.5 * c.y * u_width * vec2(-t.y, t.x);
+    gl_Position = vec4(p.x / u_canvas.x * 2.0 - 1.0, 1.0 - p.y / u_canvas.y * 2.0, 0.0, 1.0);
+    v_alpha = a_alpha;
+}`;
+const LINE_FS = `#version 300 es
+precision highp float;
+uniform vec4 u_color;
+in float v_alpha;
+out vec4 o;
+void main() { o = u_color * v_alpha; }`;
+
+// CSS colour to premultiplied [r, g, b, a] in 0..1: hex and rgb() directly, anything else through a 1 px 2D canvas.
+function parseColor(css, makeCanvas) {
+    let r, g, b, a = 1;
+    const hex = /^#([0-9a-f]{3,8})$/i.exec(css);
+    const rgb = /^rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)(?:[\s,/]+([\d.]+%?))?\s*\)$/i.exec(css);
+    if (hex && [3, 4, 6, 8].includes(hex[1].length)) {
+        const h = hex[1], short = h.length < 6;
+        const part = k => parseInt(short ? h[k] + h[k] : h.slice(2 * k, 2 * k + 2), 16) / 255;
+        [r, g, b] = [part(0), part(1), part(2)];
+        if (h.length === 4 || h.length === 8) a = part(3);
+    } else if (rgb) {
+        [r, g, b] = [rgb[1], rgb[2], rgb[3]].map(v => Number(v) / 255);
+        if (rgb[4] !== undefined) a = rgb[4].endsWith('%') ? parseFloat(rgb[4]) / 100 : Number(rgb[4]);
+    } else {
+        const g2 = makeCanvas(1, 1).getContext('2d');
+        g2.fillStyle = css;
+        g2.fillRect(0, 0, 1, 1);
+        const d = g2.getImageData(0, 0, 1, 1).data;
+        [r, g, b, a] = [d[0] / 255, d[1] / 255, d[2] / 255, d[3] / 255];
+    }
+    return [r * a, g * a, b * a, a];
+}
+
+function createWebgl2(canvas, gl, { makeCanvas }) {
+    let res = null, atlas = null, lost = false, cap = { sprites: 0, lines: 0 };
+    const colors = new Map();
+    const color = css => { let c = colors.get(css); if (!c) colors.set(css, c = parseColor(css, makeCanvas)); return c; };
+
+    function program(vs, fs) {
+        const p = gl.createProgram();
+        for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+            const s = gl.createShader(type);
+            gl.shaderSource(s, src);
+            gl.compileShader(s);
+            if (!gl.getShaderParameter(s, gl.COMPILE_STATUS) && !gl.isContextLost()) throw new Error('CanvasRenderer shader: ' + gl.getShaderInfoLog(s));
+            gl.attachShader(p, s);
+            gl.deleteShader(s);
+        }
+        gl.linkProgram(p);
+        if (!gl.getProgramParameter(p, gl.LINK_STATUS) && !gl.isContextLost()) throw new Error('CanvasRenderer program: ' + gl.getProgramInfoLog(p));
+        return p;
+    }
+
+    function init() {
+        const sp = program(SPRITE_VS, SPRITE_FS), lp = program(LINE_VS, LINE_FS);
+        res = {
+            sp, lp, spriteBuf: gl.createBuffer(), lineBuf: gl.createBuffer(), spriteVao: gl.createVertexArray(), lineVao: gl.createVertexArray(),
+            tex: gl.createTexture(), atlasW: 1, atlasH: 1,
+            u: {
+                sCanvas: gl.getUniformLocation(sp, 'u_canvas'), sAtlas: gl.getUniformLocation(sp, 'u_atlas'), sTex: gl.getUniformLocation(sp, 'u_tex'),
+                lCanvas: gl.getUniformLocation(lp, 'u_canvas'), lWidth: gl.getUniformLocation(lp, 'u_width'), lColor: gl.getUniformLocation(lp, 'u_color'),
+            },
+        };
+        cap = { sprites: 0, lines: 0 };
+        gl.bindVertexArray(res.spriteVao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, res.spriteBuf);
+        for (let k = 0; k < 3; k++) { gl.enableVertexAttribArray(k); gl.vertexAttribDivisor(k, 1); }
+        gl.bindVertexArray(res.lineVao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, res.lineBuf);
+        for (let k = 0; k < 2; k++) { gl.enableVertexAttribArray(k); gl.vertexAttribDivisor(k, 1); }
+        gl.bindVertexArray(null);
+        if (atlas) upload();
+    }
+
+    function upload() {
+        gl.bindTexture(gl.TEXTURE_2D, res.tex);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlas);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        res.atlasW = atlas.width;
+        res.atlasH = atlas.height;
+    }
+
+    // Grows the buffer by doubling and uploads the used part only.
+    function fill(buf, which, data, used) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+        if (data.length > cap[which]) { gl.bufferData(gl.ARRAY_BUFFER, data.byteLength, gl.DYNAMIC_DRAW); cap[which] = data.length; }
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, data, 0, used);
+    }
+
+    const onLost = e => { e.preventDefault(); lost = true; res = null; };
+    const onRestored = () => { lost = false; colors.clear(); init(); };
+    canvas.addEventListener?.('webglcontextlost', onLost);
+    canvas.addEventListener?.('webglcontextrestored', onRestored);
+    init();
+
+    return {
+        name: 'webgl2',
+        get lost() { return lost || gl.isContextLost(); },
+        setAtlas(c) { atlas = c; if (res && !this.lost) upload(); },
+        draw(f, background) {
+            if (!res || this.lost) return;
+            const W = canvas.width, H = canvas.height;
+            gl.viewport(0, 0, W, H);
+            const bg = background === null ? [0, 0, 0, 0] : color(background);
+            gl.clearColor(bg[0], bg[1], bg[2], bg[3]);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            gl.enable(gl.BLEND);
+            gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+            if (f.nSprites) fill(res.spriteBuf, 'sprites', f.sprites, f.nSprites * SPRITE_FLOATS);
+            if (f.nLines) fill(res.lineBuf, 'lines', f.lines, f.nLines * LINE_FLOATS);
+            for (const b of f.batches) {
+                if (!b.count) continue;
+                if (b.kind === 'sprites') {
+                    gl.useProgram(res.sp);
+                    gl.bindVertexArray(res.spriteVao);
+                    gl.bindBuffer(gl.ARRAY_BUFFER, res.spriteBuf);
+                    const stride = SPRITE_FLOATS * 4, base = b.start * stride;
+                    gl.vertexAttribPointer(0, 4, gl.FLOAT, false, stride, base);
+                    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, stride, base + 16);
+                    gl.vertexAttribPointer(2, 2, gl.FLOAT, false, stride, base + 32);
+                    gl.activeTexture(gl.TEXTURE0);
+                    gl.bindTexture(gl.TEXTURE_2D, res.tex);
+                    gl.uniform1i(res.u.sTex, 0);
+                    gl.uniform2f(res.u.sCanvas, W, H);
+                    gl.uniform2f(res.u.sAtlas, res.atlasW, res.atlasH);
+                } else {
+                    gl.useProgram(res.lp);
+                    gl.bindVertexArray(res.lineVao);
+                    gl.bindBuffer(gl.ARRAY_BUFFER, res.lineBuf);
+                    const stride = LINE_FLOATS * 4, base = b.start * stride;
+                    gl.vertexAttribPointer(0, 4, gl.FLOAT, false, stride, base);
+                    gl.vertexAttribPointer(1, 1, gl.FLOAT, false, stride, base + 16);
+                    gl.uniform2f(res.u.lCanvas, W, H);
+                    gl.uniform1f(res.u.lWidth, b.width);
+                    gl.uniform4fv(res.u.lColor, color(b.color));
+                }
+                gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, b.count);
+            }
+            gl.bindVertexArray(null);
+        },
+        destroy() {
+            canvas.removeEventListener?.('webglcontextlost', onLost);
+            canvas.removeEventListener?.('webglcontextrestored', onRestored);
+            if (!res || this.lost) return;
+            for (const p of [res.sp, res.lp]) gl.deleteProgram(p);
+            for (const b of [res.spriteBuf, res.lineBuf]) gl.deleteBuffer(b);
+            for (const v of [res.spriteVao, res.lineVao]) gl.deleteVertexArray(v);
+            gl.deleteTexture(res.tex);
+            res = null;
         },
     };
 }
 
-const LATTICE_THEME = { bg: '#141A26', states: ['#2E5E8C', '#F2C230'] };
+const BACKENDS = ['auto', 'webgl2', 'canvas2d'];
+
+function checkView(where, { scale, dpr, origin }) {
+    if (!(Number.isFinite(scale) && scale > 0)) throw new RangeError(`${where}: scale (px/Å) needs a number > 0, got ${scale}`);
+    if (!(Number.isFinite(dpr) && dpr > 0)) throw new RangeError(`${where}: dpr needs a number > 0, got ${dpr}`);
+    if (!(origin && Number.isFinite(origin.x) && Number.isFinite(origin.y))) throw new RangeError(`${where}: origin needs { x, y } in CSS px`);
+}
+
+const SOFTWARE_GL = /swiftshader|llvmpipe|softpipe|software|basic render/i;
+
+// WebGL2 drawn on the CPU is fill-bound and several times slower than the 2D canvas, so 'auto' asks a throwaway 1 px
+// context for its renderer first: a canvas that has handed out a WebGL context cannot give a 2D one. The answer is
+// kept per makeCanvas, so a page asks once.
+const probed = new WeakMap();
+function softwareGl(makeCanvas) {
+    if (!probed.has(makeCanvas)) probed.set(makeCanvas, probeGl(makeCanvas));
+    return probed.get(makeCanvas);
+}
+
+function probeGl(makeCanvas) {
+    try {
+        const gl = makeCanvas(1, 1).getContext('webgl2');
+        if (!gl) return false;
+        const info = gl.getExtension('WEBGL_debug_renderer_info');
+        const name = String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER) ?? '');
+        gl.getExtension('WEBGL_lose_context')?.loseContext();
+        return SOFTWARE_GL.test(name);
+    } catch {
+        return false;
+    }
+}
+
+function openBackend(canvas, backend, opaque, makeCanvas) {
+    if (backend === 'webgl2' || (backend === 'auto' && !softwareGl(makeCanvas))) {
+        const gl = canvas.getContext('webgl2', { alpha: !opaque, antialias: false, premultipliedAlpha: true, depth: false, stencil: false });
+        if (gl) return createWebgl2(canvas, gl, { makeCanvas });
+        if (backend === 'webgl2') throw new Error('CanvasRenderer: WebGL2 is not available');
+    }
+    return createCanvas2d(canvas, { opaque });
+}
+
+// Draws a look description (see docs/reference.md#renderers) of a Simulation, or of any { store, width, height,
+// boundary }, on WebGL2 or the 2D canvas.
+class CanvasRenderer {
+    constructor(canvas, options = {}) {
+        rejectUnknown('CanvasRenderer', options, ['look', 'scale', 'dpr', 'origin', 'backend', 'makeCanvas']);
+        const { look, scale, dpr = 1, origin = { x: 0, y: 0 }, backend = 'auto', makeCanvas = defaultMakeCanvas } = options;
+        if (!BACKENDS.includes(backend)) throw new RangeError(`CanvasRenderer: unknown backend '${backend}'; accepted: ${BACKENDS.join(', ')}`);
+        checkView('CanvasRenderer', { scale, dpr, origin });
+        this.canvas = canvas;
+        this._look = normalizeLook(look);
+        this._raw = { ...look, marks: [...(look.marks ?? [])] };
+        this._view = { scale, dpr, origin: { x: origin.x, y: origin.y } };
+        this._makeCanvas = makeCanvas;
+        this._sprites = new SpriteSet({ dpr, makeCanvas });
+        this._compiled = null;
+        this._stale = new Set();
+        this._topology = -1;
+        this._frame = createFrame();
+        this._src = { store: null, width: 0, height: 0, periodicX: false, periodicY: false };
+        this._gfx = openBackend(canvas, backend, this._look.background !== null, makeCanvas);
+    }
+
+    get backend() { return this._gfx.name; }
+
+    render(source, { elapsedMs = 1000 / 60 } = {}) {
+        if (this._gfx.lost) return;
+        const src = this._src;
+        src.store = source.store;
+        src.width = source.width;
+        src.height = source.height;
+        src.periodicX = !!source.boundary?.periodicX;
+        src.periodicY = !!source.boundary?.periodicY;
+        const topology = source.topologyVersion ?? 0;
+        // A new store or a new species list is a new topology even at the same count and version (a reset simulation).
+        if (!this._compiled || this._compiled.count !== src.store.count || this._topology !== topology
+            || this._store !== src.store || this._species !== src.store.species) {
+            this._store = src.store;
+            this._species = src.store.species;
+            this._compiled = compileMarks(this._look, src, this._view, this._sprites);
+            this._topology = topology;
+            this._stale.clear();
+        } else if (this._stale.size) {
+            for (const k of this._stale) this._compiled.marks[k] = compileMark(this._look.marks[k], k, this._look, src, this._view, this._sprites);
+            this._stale.clear();
+        }
+        if (this._sprites.dirty) this._gfx.setAtlas(this._sprites.pack(), this._sprites.list);
+        buildFrame(this._compiled, src, this._view, elapsedMs, this._frame, this._sprites);
+        this._gfx.draw(this._frame, this._look.background);
+    }
+
+    resize(next = {}) {
+        rejectUnknown('CanvasRenderer resize', next, ['scale', 'dpr', 'origin']);
+        const view = { ...this._view, ...next };
+        checkView('CanvasRenderer resize', view);
+        const restyle = view.scale !== this._view.scale || view.dpr !== this._view.dpr;
+        this._view = { scale: view.scale, dpr: view.dpr, origin: { x: view.origin.x, y: view.origin.y } };
+        if (restyle) this._restyle();
+    }
+
+    setLook(look) {
+        const normalized = normalizeLook(look);
+        this._look = normalized;
+        this._raw = { ...look, marks: [...(look.marks ?? [])] };
+        this._restyle();
+    }
+
+    // Changes channels of the mark with that id, such as { visible, glyph, fill }; sprites already drawn are kept.
+    setMark(id, patch) {
+        const k = this._raw.marks.findIndex(m => m.id === id);
+        if (k < 0) throw new RangeError(`CanvasRenderer setMark: no mark with id '${id}'`);
+        const raw = { ...this._raw.marks[k], ...patch, id };
+        const mark = normalizeMark(raw, k);
+        this._raw.marks[k] = raw;
+        this._look.marks[k] = mark;
+        this._stale.add(k);
+    }
+
+    destroy() {
+        this._gfx.destroy();
+        this._compiled = null;
+    }
+
+    _restyle() {
+        this._sprites = new SpriteSet({ dpr: this._view.dpr, makeCanvas: this._makeCanvas });
+        this._compiled = null;
+    }
+}
+
+const WATER_SLAB_PALETTE = {
+    background: '#1E2A44', line: '#111111', water: '#EE5D50', h: '#FFFFFF', Na: '#9B5DE0', Cl: '#3DBE5A', Au: '#F2C230',
+    probe: '#FF7A45', chargePos: '#E5303C', chargeNeg: '#2F80ED',
+};
+
+const WATER_SLAB_SIZES = {
+    line: 1.5, lineGlyph: 2, oScale: 0.6, clScale: 0.8, hRadius: 0.5, waterAlpha: 0.6, cursorScale: 0.6, haloScale: 2.8,
+    shadow: 0, wobble: 0, hatch: 0, referenceScale: 0,
+};
+
+// The water slab's look: water O then H, Na and Cl with their charge glyphs, the gold's charge glow, the gold, and the
+// cursor (id 'cursor', hidden until the scene shows it). Radii are each species' sigma / 2, scaled as the sizes say;
+// line, lineGlyph, shadow, wobble and hatch are px at referenceScale px/Å (0: fixed px).
+function waterSlabLook({ palette = {}, sizes = {}, forceField, cursorSigma }) {
+    rejectUnknown('waterSlabLook palette', palette, Object.keys(WATER_SLAB_PALETTE));
+    rejectUnknown('waterSlabLook sizes', sizes, Object.keys(WATER_SLAB_SIZES));
+    const P = { ...WATER_SLAB_PALETTE, ...palette }, S = { ...WATER_SLAB_SIZES, ...sizes };
+    const r = sp => forceField[sp].sigma / 2;
+    // The wobble seeds are the ones the hero was tuned with, so each species keeps its outlines.
+    const ink = (seed, variants = 4) => ({
+        stroke: P.line, strokeWidth: S.line, glyphWidth: S.lineGlyph, shadow: S.shadow,
+        wobble: { amplitude: S.wobble, variants, seed },
+    });
+    return {
+        background: P.background,
+        referenceScale: S.referenceScale,
+        marks: [
+            { mark: 'disc', select: { species: 'O' }, fill: P.water, opacity: S.waterAlpha, radius: forceField.water.sigma / 2 * S.oScale, ...ink(3) },
+            { mark: 'disc', select: { species: 'H' }, fill: P.h, radius: S.hRadius, ...ink(4) },
+            { mark: 'disc', select: { species: 'Na' }, fill: P.Na, radius: r('Na'), glyph: '+', ...ink(1) },
+            { mark: 'disc', select: { species: 'Cl' }, fill: P.Cl, radius: r('Cl') * S.clScale, glyph: '-', ...ink(2) },
+            {
+                mark: 'glow', select: { species: 'Au' }, radius: r('Au') * S.haloScale,
+                color: { by: 'charge', values: { positive: P.chargePos, negative: P.chargeNeg } },
+                opacity: { by: 'charge', abs: true, normalize: { fraction: 0.35, smoothMs: 325, min: 0.005 }, cutoff: 0.02 },
+            },
+            { mark: 'disc', select: { species: 'Au' }, fill: P.Au, radius: r('Au'), inset: 0.5, hatch: S.hatch, ...ink(5) },
+            { id: 'cursor', mark: 'disc', select: { species: 'P' }, fill: P.probe, radius: cursorSigma / 2 * S.cursorScale, visible: false, ...ink(0, 1) },
+        ],
+    };
+}
+
+const LATTICE_PALETTE = { background: '#141A26', states: ['#2E5E8C', '#F2C230'] };
 
 const hues = q => Array.from({ length: q }, (_, k) => `hsl(${Math.round(360 * k / q)}, 65%, 58%)`);
 
-// Draws a LatticeSimulation: square cells for 'sq', discs one spacing across otherwise, one colour per state value
-// (theme.states, in the order of model.values, extended with generated hues when the model has more states). Sites
-// near an edge are drawn again across it, as the lattice is periodic.
-function createLatticeRenderer(ctx, mc, { theme = {}, dpr = 1, scale } = {}) {
-    const { lattice, model } = mc;
-    const { x, y, count, spacing, width, height } = lattice;
-    const index = new Map(model.values.map((v, k) => [v, k]));
-    let col, px;
-    const setLook = look => {
-        col = { ...LATTICE_THEME, ...look.theme };
-        const n = model.values.length;
-        if (col.states.length < n) col = { ...col, states: [...col.states, ...hues(n).slice(col.states.length)] };
-    };
-    setLook({ theme });
-    const setScale = () => { px = scale * dpr; };
-    setScale();
-
-    function draw() {
-        const W = ctx.canvas?.width ?? width * px, H = ctx.canvas?.height ?? height * px;
-        ctx.fillStyle = col.bg;
-        ctx.fillRect(0, 0, W, H);
-        const half = spacing / 2, r = half * px, square = lattice.style === 'sq';
-        const { state } = mc;
-        for (let k = 0; k < model.values.length; k++) {
-            ctx.beginPath();
-            const shape = (cx, cy) => {
-                if (square) {
-                    const x0 = Math.round((cx - half) * px), y0 = Math.round((cy - half) * px);
-                    ctx.rect(x0, y0, Math.round((cx + half) * px) - x0, Math.round((cy + half) * px) - y0);
-                } else {
-                    ctx.moveTo(cx * px + r, cy * px);
-                    ctx.arc(cx * px, cy * px, r, 0, 2 * Math.PI);
-                }
-            };
-            for (let i = 0; i < count; i++) {
-                if (index.get(state[i]) !== k) continue;
-                const cx = x[i], cy = y[i];
-                shape(cx, cy);
-                const sx = cx < half ? width : cx > width - half ? -width : 0;
-                const sy = cy < half ? height : cy > height - half ? -height : 0;
-                if (sx) shape(cx + sx, cy);
-                if (sy) shape(cx, cy + sy);
-                if (sx && sy) shape(cx + sx, cy + sy);
-            }
-            ctx.fillStyle = col.states[k];
-            ctx.fill();
-        }
-    }
-
+// A lattice's look: square cells on 'sq', discs one spacing across otherwise, one colour per state value (states, in
+// the order of model.values, extended with generated hues when the model has more states).
+function latticeLook({ palette = {}, lattice, model }) {
+    rejectUnknown('latticeLook palette', palette, Object.keys(LATTICE_PALETTE));
+    const { background, states } = { ...LATTICE_PALETTE, ...palette };
+    const n = model.values.length;
+    const colours = states.length < n ? [...states, ...hues(n).slice(states.length)] : states;
+    const values = Object.fromEntries(model.values.map((v, k) => [String(v), colours[k]]));
     return {
-        draw,
-        resize(next) {
-            ({ dpr = dpr, scale = scale } = next);
-            setScale();
-        },
-        setTheme(look = {}) { setLook(look); },
+        background,
+        marks: [{ mark: lattice.style === 'sq' ? 'square' : 'disc', radius: lattice.spacing / 2, fill: { by: 'property', name: 'state', values } }],
     };
 }
 
 const STALL_S = 0.25; // a frame after a longer gap runs at most this much real time of steps
 const STATS_MS = 250;
-const PROFILES_MS = 100; // extra canvases (profile strips) are redrawn at most this often
+const EXTRAS_MS = 100; // extra canvases (profile strips) are redrawn at most this often
 const STATIC_FS = 8000; // reduced motion: simulated time run before the single frame, unless the scene sets staticFs
 const STATIC_SLICE_MS = 12;
 const STATIC_STEPS = 12; // steps between budget checks in a static slice
@@ -8150,16 +8646,15 @@ function createEngine({
     requestFrame, cancelFrame, reduced = false, debug = false, setTimer = (fn, ms) => setTimeout(fn, ms),
 }) {
     if (!requestFrame) [requestFrame, cancelFrame] = defaultFrame();
-    const ctx = canvas.getContext('2d', { alpha: false });
     const extraCtx = Object.fromEntries(Object.entries(extras).map(([k, c]) => [k, c.getContext('2d')]));
     const clock = new SimulationClock({ stepsPerSecond: 300, maxFrameSeconds: STALL_S });
     let scene = null, renderer = null, buildId = 0, staticId = 0, loopId = 0, active = true, failed = false;
     // The latest call per method and setting; while a build is pending, calls are only recorded here and the new scene gets them.
     let memory = { calls: {}, set: {} }, pending = false;
     const lateCalls = new Set();
-    let speed = 600, budgetMs = 20, probePx = null, dirty = true, profilesReady = true, lateView = null, look = {};
+    let speed = 600, budgetMs = 20, probePx = null, dirty = true, extrasReady = true, lateView = null, look = {};
     let everyFs = 0, nextObs = Infinity;
-    let lastFrame = 0, lastProfiles = -Infinity, sinceDraw = 0;
+    let lastFrame = 0, lastExtras = -Infinity, sinceDraw = 0;
     const stats = { t0: 0, frames: 0, fs0: 0, physMs: 0, drawMs: 0 };
 
     function setSpeed(fsPerS) {
@@ -8206,7 +8701,7 @@ function createEngine({
             const t1 = now();
             sinceDraw += elapsedMs;
             if (ran || dirty) { renderer.draw({ elapsedMs: sinceDraw }); sinceDraw = 0; dirty = false; }
-            if (t - lastProfiles >= PROFILES_MS) { renderer.drawProfiles?.({ ready: true }); lastProfiles = t; }
+            if (t - lastExtras >= EXTRAS_MS) { renderer.drawExtras?.({ ready: true }); lastExtras = t; }
             const t2 = now();
             if (samples.length) post({ type: 'samples', list: samples });
             stats.frames++;
@@ -8260,8 +8755,8 @@ function createEngine({
 
     async function renderStatic() {
         const bid = buildId, sid = ++staticId;
-        profilesReady = false;
-        renderer.drawProfiles?.({ ready: false });
+        extrasReady = false;
+        renderer.drawExtras?.({ ready: false });
         renderer.draw({ elapsedMs: 0 });
         let left = Math.round((scene.staticFs ?? STATIC_FS) / scene.dt);
         const samples = [];
@@ -8271,9 +8766,9 @@ function createEngine({
         });
         if (!ok) return;
         if (samples.length) post({ type: 'samples', list: samples });
-        profilesReady = true;
+        extrasReady = true;
         renderer.draw({ elapsedMs: 0 });
-        renderer.drawProfiles?.({ ready: profilesReady });
+        renderer.drawExtras?.({ ready: extrasReady });
         post({ type: 'stats', readout: scene.readout(), speed: 0, simSpeed: 0 });
     }
 
@@ -8308,7 +8803,8 @@ function createEngine({
             budgetMs = memory.set.budgetMs ?? budgetMs;
             setSpeed(memory.set.speed ?? speed);
             size(msg.view, scene.layout);
-            renderer = scene.renderer(ctx, extraCtx, look);
+            renderer?.destroy?.();
+            renderer = scene.renderer(canvas, extraCtx, look);
             post({ type: 'layout', ...scene.layout });
             if (scene.fresh) {
                 if (reduced) {
@@ -8322,7 +8818,7 @@ function createEngine({
             if (everyFs) restartObserve();
             post({ type: 'ready' });
             if (reduced) redrawStatic();
-            else { renderer.draw({ elapsedMs: 0 }); renderer.drawProfiles?.({ ready: true }); start(); }
+            else { renderer.draw({ elapsedMs: 0 }); renderer.drawExtras?.({ ready: true }); start(); }
         } catch (err) {
             if (id === buildId) fail(err);
         }
@@ -8333,7 +8829,7 @@ function createEngine({
         size(view, scene.layout);
         renderer.resize?.({ dpr: view.dpr });
         renderer.draw({ elapsedMs: 0 });
-        renderer.drawProfiles?.({ ready: profilesReady });
+        renderer.drawExtras?.({ ready: extrasReady });
     }
 
     function replay(methods) {
@@ -8370,10 +8866,10 @@ function createEngine({
             if (pending || !scene) lateView = msg.view;
             else applyView(msg.view);
             break;
-        case 'theme':
-            look = { ...look, theme: msg.theme, sizes: msg.sizes };
-            renderer?.setTheme?.(look);
-            if (!pending && scene) { renderer.draw({ elapsedMs: 0 }); renderer.drawProfiles?.({ ready: profilesReady }); }
+        case 'look':
+            look = msg.data ?? {};
+            renderer?.setLook?.(look);
+            if (!pending && scene) { renderer.draw({ elapsedMs: 0 }); renderer.drawExtras?.({ ready: extrasReady }); }
             break;
         case 'observe':
             everyFs = msg.everyFs || 0;
@@ -8387,6 +8883,8 @@ function createEngine({
             buildId++;
             active = false;
             stop();
+            renderer?.destroy?.();
+            renderer = null;
             break;
         }
     }
@@ -8407,7 +8905,7 @@ function goldRow(auLayers, ljCutoff, gold) {
 // The box is at most boxWidth wide and drawn at no less than minScale px/Å; its height is a whole number of relaxed
 // gold rows, so the gold starts unstrained. Width and height are computed in Å directly: cssWidth / (cssWidth / boxWidth)
 // can round to just above boxWidth, larger than a stored start. Past maxScale the box stops growing and sits in the
-// middle of the canvas, offsetPx in from each side; the renderer fills those bands with more gold, drawn but not simulated.
+// middle of the canvas, offsetPx in from each side; a page may fill those bands (see createWaterSlabScene).
 function layout({ cssWidth }, limits = {}, { auLayers = 3, ljCutoff = 6, latticeA = null, forceField = {} } = {}) {
     const { boxWidth, boxHeight, minScale, maxScale, minHeightPx, maxHeightPx } = { ...LAYOUT, ...limits };
     const scale = Math.max(minScale, Math.min(maxScale, cssWidth / boxWidth));
@@ -8429,7 +8927,12 @@ async function loadStart(start) {
     }
 }
 
-async function createScene$1(options = {}, view) {
+// The water slab mount scene. A page module can wrap it, as `export const createScene = (options, view) =>
+// createWaterSlabScene(options, view, hooks)`: extendLook(look, slab, layout) returns the look to draw (called again on
+// every setLook) and drawExtras(extras, slab, layout, { ready }) draws on the extra canvases.
+async function createWaterSlabScene(options = {}, view, hooks = {}) {
+    rejectUnknown('createWaterSlabScene hooks', hooks, ['extendLook', 'drawExtras']);
+    const { extendLook = null, drawExtras = null } = hooks;
     const { start, layout: limits, sampleEveryFs = 10, profileWindowFs = 10000, rampKPerPs = 50, ...slabOptions } = options;
     const box = layout(view, limits, slabOptions);
     const opts = { ...slabOptions, width: box.width, height: box.height, window: Math.round(profileWindowFs / sampleEveryFs) };
@@ -8483,7 +8986,40 @@ async function createScene$1(options = {}, view) {
             setTemperature: T => { goal = T; },
             setCursorCharge: q => slab.setCursorCharge(q),
         },
-        renderer: (ctx, extras = {}, data = {}) => createWaterSlabRenderer(ctx, slab, { ...data, dpr: view.dpr, scale: box.scale, offsetPx: box.offsetPx, profiles: extras.profiles ?? null }),
+        renderer: (canvas, extras = {}, data = {}) => slabRenderer(slab, box, view, canvas, extras, data, extendLook, drawExtras),
+    };
+}
+
+const createScene$1 = (options, view) => createWaterSlabScene(options, view);
+
+// The renderer option: { palette, sizes } for waterSlabLook, or { look } for a whole look; backend as CanvasRenderer's.
+function slabRenderer(slab, box, view, canvas, extras, data, extendLook, drawExtras) {
+    const lookOf = d => {
+        rejectUnknown('water slab renderer', d, ['palette', 'sizes', 'look', 'backend']);
+        if (d.look && (d.palette || d.sizes)) throw new RangeError('water slab renderer: give a look or palette and sizes, not both');
+        const look = d.look ?? waterSlabLook({ palette: d.palette, sizes: d.sizes, forceField: slab.forceField, cursorSigma: slab.cursor.sigma });
+        return extendLook ? extendLook(look, slab, box) : look;
+    };
+    let look = lookOf(data);
+    const r = new CanvasRenderer(canvas, { look, scale: box.scale, dpr: view.dpr, origin: { x: box.offsetPx, y: 0 }, backend: data.backend ?? 'auto' });
+    let shown;
+    const hasCursor = () => look.marks?.some(m => m.id === 'cursor');
+    return {
+        draw({ elapsedMs = 0 } = {}) {
+            const { active, charge } = slab.cursor;
+            const state = active ? (charge > 0 ? '+' : charge < 0 ? '-' : '0') : null;
+            if (state !== shown && hasCursor()) r.setMark('cursor', { visible: state !== null, glyph: state === '+' || state === '-' ? state : null });
+            shown = state;
+            r.render(slab.sim, { elapsedMs });
+        },
+        drawExtras({ ready = true } = {}) { drawExtras?.(extras, slab, box, { ready }); },
+        resize({ dpr }) { r.resize({ dpr }); },
+        setLook(d = {}) {
+            look = lookOf(d);
+            r.setLook(look);
+            shown = undefined;
+        },
+        destroy() { r.destroy(); },
     };
 }
 
@@ -8491,6 +9027,7 @@ var waterSlab = /*#__PURE__*/Object.freeze({
     __proto__: null,
     LAYOUT: LAYOUT,
     createScene: createScene$1,
+    createWaterSlabScene: createWaterSlabScene,
     layout: layout
 });
 
@@ -8554,7 +9091,29 @@ async function createScene(options = {}, view) {
         calls: {
             setTemperature: T => { mc.temperature = T; },
         },
-        renderer: (ctx, extras = {}, data = {}) => createLatticeRenderer(ctx, mc, { ...data, dpr: view.dpr, scale }),
+        renderer: (canvas, extras = {}, data = {}) => latticeRenderer(mc, canvas, data, view.dpr, scale),
+    };
+}
+
+// The renderer option: { palette } for latticeLook, or { look } for a whole look; backend as CanvasRenderer's. The
+// lattice is drawn through a store of its sites, whose state property is the model's current state.
+function latticeRenderer(mc, canvas, data, dpr, scale) {
+    const { lattice, model } = mc;
+    const lookOf = d => {
+        rejectUnknown('lattice renderer', d, ['palette', 'look', 'backend']);
+        if (d.look && d.palette) throw new RangeError('lattice renderer: give a look or a palette, not both');
+        return d.look ?? latticeLook({ palette: d.palette, lattice, model });
+    };
+    const source = {
+        store: { count: lattice.count, x: lattice.x, y: lattice.y, properties: { get state() { return mc.state; } } },
+        width: lattice.width, height: lattice.height, boundary: { periodicX: true, periodicY: true },
+    };
+    const r = new CanvasRenderer(canvas, { look: lookOf(data), scale, dpr, backend: data.backend ?? 'auto' });
+    return {
+        draw({ elapsedMs = 0 } = {}) { r.render(source, { elapsedMs }); },
+        resize({ dpr: next }) { r.resize({ dpr: next }); },
+        setLook(d = {}) { r.setLook(lookOf(d)); },
+        destroy() { r.destroy(); },
     };
 }
 
@@ -8809,9 +9368,9 @@ function mount(canvas, {
         probe: live((x, y) => queueProbe(x == null ? { x: null } : { x, y })),
         pause: live(() => { paused = true; sendRun(); }),
         resume: live(() => { paused = false; sendRun(); }),
-        setTheme: live(({ theme, sizes } = {}) => {
-            rendererData = { ...rendererData, theme, sizes };
-            send({ type: 'theme', theme, sizes });
+        setLook: live((data = {}) => {
+            rendererData = data;
+            send({ type: 'look', data });
         }),
         rebuild: live(({ options: o, renderer: r } = {}) => {
             if (o) opts = { ...opts, ...o, ...(typeof o.start === 'string' ? { start: resolve(o.start) } : {}) };
@@ -8836,4 +9395,4 @@ function mount(canvas, {
     };
 }
 
-export { AU_ION_2D, AU_ION_3D, AbsorbingBoundary, AndersenThermostat, AtomSet, AttractorForce, BAOABIntegrator, BerendsenThermostat, BondedForce, BoundaryForce, BuckinghamForce, COULOMB_K, CSVRThermostat, CanvasRenderer, CellGrid, Channel, ConstantPotential, Constraint, CoulombPairForce, DSFKernel, ELECTRODE_FF, EnergyLedger, EwaldForce, EwaldKernel, FENEBondForce, FORCE_CONV, FiniteFieldForce, FlockForce, Force, GravityForce, Group, GroupRecenter, HarmonicAngleForce, HarmonicBondForce, IntegrableSet, Integrator, IsingModel, KB, KCAL_PER_VOLT, KinematicSite, LATTICE_THEME, LJForce, LangevinThermostat, Lattice, LatticeGasModel, LatticeModel, LatticeSimulation, MeanSquaredDisplacement, MorseForce, MouseForce, MouseLJForce, NoseHooverChainThermostat, PPPMForce, PackedPairForce, PairForce, ParticleStore, PeriodicBoundary, PottsModel, RadialDistribution, RattleConstraint, ReflectiveBoundary, RegionalCSVRThermostat, RepulsionForce, RigidBodySet, RollingProfile, ScreenedCoulomb2DForce, Simulation, SimulationClock, SlabBoundary, SoftForce, SpecialPairs, SpringForce, TIP3P, Thermostat, UNIT_STYLES, VelocityVerletIntegrator, VortexForce, WATER_SLAB_FF, WATER_SLAB_SIZES, WATER_SLAB_THEME, YukawaForce, createElectrodeSlab, createLattice, createLatticeRenderer, createScene as createLatticeScene, createRng, createSystem, createUnits, createWaterSlab, createWaterSlabRenderer, glauber, harmonicRestraint, honeycombLattice, kawasaki, metropolis, mount, potentialProfile, registerAngleStyle, registerBondStyle, registerFixStyle, registerLatticeStyle, registerModelStyle, registerPairStyle, registerSweepStyle, relaxGoldSlab, squareLattice, swendsenWang, triangularLattice, waterSlabInput, layout as waterSlabLayout, wham, wolff, yAveragedKernel };
+export { AU_ION_2D, AU_ION_3D, AbsorbingBoundary, AndersenThermostat, AtomSet, AttractorForce, BAOABIntegrator, BerendsenThermostat, BondedForce, BoundaryForce, BuckinghamForce, COULOMB_K, CSVRThermostat, CanvasRenderer, CellGrid, Channel, ConstantPotential, Constraint, CoulombPairForce, DSFKernel, ELECTRODE_FF, EnergyLedger, EwaldForce, EwaldKernel, FENEBondForce, FORCE_CONV, FiniteFieldForce, FlockForce, Force, GravityForce, Group, GroupRecenter, HarmonicAngleForce, HarmonicBondForce, IntegrableSet, Integrator, IsingModel, KB, KCAL_PER_VOLT, KinematicSite, LATTICE_PALETTE, LJForce, LangevinThermostat, Lattice, LatticeGasModel, LatticeModel, LatticeSimulation, MeanSquaredDisplacement, MorseForce, MouseForce, MouseLJForce, NoseHooverChainThermostat, PPPMForce, PackedPairForce, PairForce, ParticleStore, PeriodicBoundary, PottsModel, RadialDistribution, RattleConstraint, ReflectiveBoundary, RegionalCSVRThermostat, RepulsionForce, RigidBodySet, RollingProfile, ScreenedCoulomb2DForce, Simulation, SimulationClock, SlabBoundary, SoftForce, SpecialPairs, SpringForce, TIP3P, Thermostat, UNIT_STYLES, VelocityVerletIntegrator, VortexForce, WATER_SLAB_FF, WATER_SLAB_PALETTE, WATER_SLAB_SIZES, YukawaForce, createElectrodeSlab, createLattice, createScene as createLatticeScene, createRng, createSystem, createUnits, createWaterSlab, createWaterSlabScene, glauber, harmonicRestraint, honeycombLattice, kawasaki, latticeLook, metropolis, mount, potentialProfile, registerAngleStyle, registerBondStyle, registerFixStyle, registerLatticeStyle, registerModelStyle, registerPairStyle, registerSweepStyle, relaxGoldSlab, squareLattice, swendsenWang, triangularLattice, waterSlabInput, layout as waterSlabLayout, waterSlabLook, wham, wolff, yAveragedKernel };

@@ -29,7 +29,7 @@
 <script type="module">
 import { Simulation, LangevinThermostat, LJForce, CanvasRenderer, ReflectiveBoundary, SimulationClock }
     from '../src/index.js';
-import { fullscreenCanvas, statsOverlay } from './demo.js';
+import { fullscreenCanvas, statsOverlay, boxView } from './demo.js';
 
 const { canvas, dpr } = fullscreenCanvas();
 
@@ -49,17 +49,14 @@ const thermal = new LangevinThermostat({ temperature: 800, gamma: 0.002 });
 sim.addForce(lj).addThermostat(thermal);
 
 // ── Renderer ──────────────────────────────────────────────────────────
-const scale = Math.min(window.innerWidth / simW, window.innerHeight / simH) * 0.92;
 const renderer = new CanvasRenderer(canvas, {
     dpr,
-    scale,
-    dotColor:      'rgba(220,120,60,',
-    lineColor:     'rgba(220,120,60,',
-    linksEnabled:  false,
-    boxColor:      'rgba(255,255,255,0.18)',
+    ...boxView(simW, simH),
+    look: { marks: [
+        { mark: 'box', color: 'rgba(255,255,255,0.18)' },
+        { mark: 'disc', fill: 'rgb(220,120,60)', opacity: 0.7, radius: { by: 'radius' } },
+    ] },
 });
-renderer.viewX = simW / 2 - window.innerWidth  / (2 * scale);
-renderer.viewY = simH / 2 - window.innerHeight / (2 * scale);
 
 // ── Loop ──────────────────────────────────────────────────────────────
 const tempEl = document.getElementById('temp');
@@ -70,7 +67,7 @@ const clock = new SimulationClock({ stepsPerSecond: 120 });
 function loop(now) {
     const steps = clock.tick(now);
     for (let i = 0; i < steps; i++) sim.step();
-    renderer.render(sim.store, { x: null, y: null }, sim);
+    renderer.render(sim);
     stats.frame(now, sim);
     requestAnimationFrame(loop);
 }
@@ -78,10 +75,7 @@ requestAnimationFrame(loop);
 
 window.addEventListener('resize', () => {
     canvas.width = window.innerWidth * dpr; canvas.height = window.innerHeight * dpr;
-    const s = Math.min(window.innerWidth / simW, window.innerHeight / simH) * 0.92;
-    renderer.scale = s;
-    renderer.viewX = simW / 2 - window.innerWidth  / (2 * s);
-    renderer.viewY = simH / 2 - window.innerHeight / (2 * s);
+    renderer.resize(boxView(simW, simH));
 });
 </script>
 </body>

@@ -2,7 +2,7 @@ import { SimulationClock } from '../core/SimulationClock.js';
 
 const STALL_S = 0.25; // a frame after a longer gap runs at most this much real time of steps
 const STATS_MS = 250;
-const PROFILES_MS = 100; // extra canvases (profile strips) are redrawn at most this often
+const EXTRAS_MS = 100; // extra canvases (profile strips) are redrawn at most this often
 const STATIC_FS = 8000; // reduced motion: simulated time run before the single frame, unless the scene sets staticFs
 const STATIC_SLICE_MS = 12;
 const STATIC_STEPS = 12; // steps between budget checks in a static slice
@@ -20,16 +20,15 @@ export function createEngine({
     requestFrame, cancelFrame, reduced = false, debug = false, setTimer = (fn, ms) => setTimeout(fn, ms),
 }) {
     if (!requestFrame) [requestFrame, cancelFrame] = defaultFrame();
-    const ctx = canvas.getContext('2d', { alpha: false });
     const extraCtx = Object.fromEntries(Object.entries(extras).map(([k, c]) => [k, c.getContext('2d')]));
     const clock = new SimulationClock({ stepsPerSecond: 300, maxFrameSeconds: STALL_S });
     let scene = null, renderer = null, buildId = 0, staticId = 0, loopId = 0, active = true, failed = false;
     // The latest call per method and setting; while a build is pending, calls are only recorded here and the new scene gets them.
     let memory = { calls: {}, set: {} }, pending = false;
     const lateCalls = new Set();
-    let speed = 600, budgetMs = 20, probePx = null, dirty = true, profilesReady = true, lateView = null, look = {};
+    let speed = 600, budgetMs = 20, probePx = null, dirty = true, extrasReady = true, lateView = null, look = {};
     let everyFs = 0, nextObs = Infinity;
-    let lastFrame = 0, lastProfiles = -Infinity, sinceDraw = 0;
+    let lastFrame = 0, lastExtras = -Infinity, sinceDraw = 0;
     const stats = { t0: 0, frames: 0, fs0: 0, physMs: 0, drawMs: 0 };
 
     function setSpeed(fsPerS) {
@@ -76,7 +75,7 @@ export function createEngine({
             const t1 = now();
             sinceDraw += elapsedMs;
             if (ran || dirty) { renderer.draw({ elapsedMs: sinceDraw }); sinceDraw = 0; dirty = false; }
-            if (t - lastProfiles >= PROFILES_MS) { renderer.drawProfiles?.({ ready: true }); lastProfiles = t; }
+            if (t - lastExtras >= EXTRAS_MS) { renderer.drawExtras?.({ ready: true }); lastExtras = t; }
             const t2 = now();
             if (samples.length) post({ type: 'samples', list: samples });
             stats.frames++;
@@ -130,8 +129,8 @@ export function createEngine({
 
     async function renderStatic() {
         const bid = buildId, sid = ++staticId;
-        profilesReady = false;
-        renderer.drawProfiles?.({ ready: false });
+        extrasReady = false;
+        renderer.drawExtras?.({ ready: false });
         renderer.draw({ elapsedMs: 0 });
         let left = Math.round((scene.staticFs ?? STATIC_FS) / scene.dt);
         const samples = [];
@@ -141,9 +140,9 @@ export function createEngine({
         });
         if (!ok) return;
         if (samples.length) post({ type: 'samples', list: samples });
-        profilesReady = true;
+        extrasReady = true;
         renderer.draw({ elapsedMs: 0 });
-        renderer.drawProfiles?.({ ready: profilesReady });
+        renderer.drawExtras?.({ ready: extrasReady });
         post({ type: 'stats', readout: scene.readout(), speed: 0, simSpeed: 0 });
     }
 
@@ -178,7 +177,8 @@ export function createEngine({
             budgetMs = memory.set.budgetMs ?? budgetMs;
             setSpeed(memory.set.speed ?? speed);
             size(msg.view, scene.layout);
-            renderer = scene.renderer(ctx, extraCtx, look);
+            renderer?.destroy?.();
+            renderer = scene.renderer(canvas, extraCtx, look);
             post({ type: 'layout', ...scene.layout });
             if (scene.fresh) {
                 if (reduced) {
@@ -192,7 +192,7 @@ export function createEngine({
             if (everyFs) restartObserve();
             post({ type: 'ready' });
             if (reduced) redrawStatic();
-            else { renderer.draw({ elapsedMs: 0 }); renderer.drawProfiles?.({ ready: true }); start(); }
+            else { renderer.draw({ elapsedMs: 0 }); renderer.drawExtras?.({ ready: true }); start(); }
         } catch (err) {
             if (id === buildId) fail(err);
         }
@@ -203,7 +203,7 @@ export function createEngine({
         size(view, scene.layout);
         renderer.resize?.({ dpr: view.dpr });
         renderer.draw({ elapsedMs: 0 });
-        renderer.drawProfiles?.({ ready: profilesReady });
+        renderer.drawExtras?.({ ready: extrasReady });
     }
 
     function replay(methods) {
@@ -240,10 +240,10 @@ export function createEngine({
             if (pending || !scene) lateView = msg.view;
             else applyView(msg.view);
             break;
-        case 'theme':
-            look = { ...look, theme: msg.theme, sizes: msg.sizes };
-            renderer?.setTheme?.(look);
-            if (!pending && scene) { renderer.draw({ elapsedMs: 0 }); renderer.drawProfiles?.({ ready: profilesReady }); }
+        case 'look':
+            look = msg.data ?? {};
+            renderer?.setLook?.(look);
+            if (!pending && scene) { renderer.draw({ elapsedMs: 0 }); renderer.drawExtras?.({ ready: extrasReady }); }
             break;
         case 'observe':
             everyFs = msg.everyFs || 0;
@@ -257,6 +257,8 @@ export function createEngine({
             buildId++;
             active = false;
             stop();
+            renderer?.destroy?.();
+            renderer = null;
             break;
         }
     }

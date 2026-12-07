@@ -33,7 +33,7 @@
 <script type="module">
 import { Simulation, LangevinThermostat, LJForce, CanvasRenderer, PeriodicBoundary, SimulationClock }
     from '../src/index.js';
-import { fullscreenCanvas, statsOverlay } from './demo.js';
+import { fullscreenCanvas, statsOverlay, boxView } from './demo.js';
 
 const { canvas, dpr } = fullscreenCanvas();
 
@@ -69,17 +69,15 @@ const thermal = new LangevinThermostat({ temperature: 200, gamma: 0.01 });
 sim.addForce(lj).addThermostat(thermal);
 
 // ── Renderer ──────────────────────────────────────────────────────────
-const scale = Math.min(window.innerWidth / simW, window.innerHeight / simH) * 0.92;
 const renderer = new CanvasRenderer(canvas, {
     dpr,
-    scale,
-    colorMap:  { A: 'rgba(0,212,176,', B: 'rgba(220,100,60,' },
-    lineColor: 'rgba(120,180,165,',
-    linkDist:  S_AA * 1.4,
-    boxColor:  'rgba(255,255,255,0.12)',
+    ...boxView(simW, simH),
+    look: { marks: [
+        { mark: 'box', color: 'rgba(255,255,255,0.12)' },
+        { mark: 'links', within: S_AA * 1.4, color: 'rgb(120,180,165)', opacity: 0.6 },
+        { mark: 'disc', fill: { by: 'species', values: { A: 'rgb(0,212,176)', B: 'rgb(220,100,60)' } }, opacity: 0.7, radius: { by: 'radius' } },
+    ] },
 });
-renderer.viewX = simW / 2 - window.innerWidth  / (2 * scale);
-renderer.viewY = simH / 2 - window.innerHeight / (2 * scale);
 
 // ── Loop ──────────────────────────────────────────────────────────────
 const fpsEl  = document.getElementById('fps');
@@ -90,7 +88,7 @@ const clock = new SimulationClock({ stepsPerSecond: 180 });
 function loop(now) {
     const steps = clock.tick(now);
     for (let i = 0; i < steps; i++) sim.step();
-    renderer.render(sim.store, { x: null, y: null }, sim);
+    renderer.render(sim);
     stats.frame(now, sim);
     requestAnimationFrame(loop);
 }
@@ -98,10 +96,7 @@ requestAnimationFrame(loop);
 
 window.addEventListener('resize', () => {
     canvas.width = window.innerWidth * dpr; canvas.height = window.innerHeight * dpr;
-    const s = Math.min(window.innerWidth / simW, window.innerHeight / simH) * 0.92;
-    renderer.scale = s;
-    renderer.viewX = simW / 2 - window.innerWidth  / (2 * s);
-    renderer.viewY = simH / 2 - window.innerHeight / (2 * s);
+    renderer.resize(boxView(simW, simH));
 });
 </script>
 </body>

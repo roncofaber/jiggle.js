@@ -29,7 +29,7 @@
 <script type="module">
 import { Simulation, LangevinThermostat, FlockForce, CanvasRenderer, PeriodicBoundary, SimulationClock }
     from '../src/index.js';
-import { fullscreenCanvas, statsOverlay } from './demo.js';
+import { fullscreenCanvas, statsOverlay, boxView } from './demo.js';
 
 const { canvas, dpr } = fullscreenCanvas();
 
@@ -45,34 +45,15 @@ const flock   = new FlockForce({ separationWeight: 0.002, alignmentWeight: 0.1, 
 const thermal = new LangevinThermostat({ temperature: 30, gamma: 0.02 });
 sim.addForce(flock).addThermostat(thermal);
 
-// ── Custom particle drawing: oriented triangles ───────────────────────
-function drawBoid(ctx, p) {
-    const angle = Math.atan2(p.vy, p.vx);
-    const r     = Math.max(1, p.radius * renderer.scale);
-    ctx.save();
-    ctx.translate(renderer._px(p.x), renderer._py(p.y));
-    ctx.rotate(angle);
-    ctx.beginPath();
-    ctx.moveTo( r * 1.8,  0);
-    ctx.lineTo(-r * 1.0,  r * 0.7);
-    ctx.lineTo(-r * 1.0, -r * 0.7);
-    ctx.closePath();
-    ctx.fillStyle = 'rgba(160,220,100,0.8)';
-    ctx.fill();
-    ctx.restore();
-}
-
 // ── Renderer ──────────────────────────────────────────────────────────
-const scale = Math.min(window.innerWidth / simW, window.innerHeight / simH) * 0.92;
 const renderer = new CanvasRenderer(canvas, {
     dpr,
-    scale,
-    linksEnabled:  false,
-    drawParticle:  drawBoid,
-    boxColor:      'rgba(255,255,255,0.10)',
+    ...boxView(simW, simH),
+    look: { marks: [
+        { mark: 'box', color: 'rgba(255,255,255,0.10)' },
+        { mark: 'triangle', fill: 'rgb(160,220,100)', opacity: 0.8, radius: 2.2, angle: { by: 'velocity' } },   // boids turned along their velocity
+    ] },
 });
-renderer.viewX = simW / 2 - window.innerWidth  / (2 * scale);
-renderer.viewY = simH / 2 - window.innerHeight / (2 * scale);
 
 // ── Loop ──────────────────────────────────────────────────────────────
 const fpsEl = document.getElementById('fps');
@@ -82,7 +63,7 @@ const clock = new SimulationClock({ stepsPerSecond: 120 });
 function loop(now) {
     const steps = clock.tick(now);
     for (let i = 0; i < steps; i++) sim.step();
-    renderer.render(sim.store, { x: null, y: null }, sim);
+    renderer.render(sim);
     stats.frame(now, sim);
     requestAnimationFrame(loop);
 }
@@ -90,10 +71,7 @@ requestAnimationFrame(loop);
 
 window.addEventListener('resize', () => {
     canvas.width = window.innerWidth * dpr; canvas.height = window.innerHeight * dpr;
-    const s = Math.min(window.innerWidth / simW, window.innerHeight / simH) * 0.92;
-    renderer.scale = s;
-    renderer.viewX = simW / 2 - window.innerWidth  / (2 * s);
-    renderer.viewY = simH / 2 - window.innerHeight / (2 * s);
+    renderer.resize(boxView(simW, simH));
 });
 </script>
 </body>

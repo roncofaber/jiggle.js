@@ -192,14 +192,14 @@ test('a change of device pixel ratio resizes the canvas without rebuilding', asy
     sim.destroy();
 });
 
-test('setTheme restyles the renderer being built, the running one, and the one after a resize', async () => {
+test('setLook restyles the renderer being built, the running one, and the one after a resize', async () => {
     globalThis.__sceneCalls = [];
     globalThis.__looks = [];
     const { page, canvas } = fakePage(200);
-    const sim = mount(canvas, { scene: FIXTURE, worker: false, renderer: { theme: { bg: 'a' } } });
-    sim.setTheme({ theme: { bg: 'b' } });
+    const sim = mount(canvas, { scene: FIXTURE, worker: false, renderer: { palette: { background: 'a' } } });
+    sim.setLook({ palette: { background: 'b' } });
     await once(sim, 'ready');
-    sim.setTheme({ theme: { bg: 'c' }, sizes: { shadow: 2 } });
+    sim.setLook({ palette: { background: 'c' }, sizes: { shadow: 2 } });
     page.width = 300;
     page.resize();
     await once(sim, 'ready');

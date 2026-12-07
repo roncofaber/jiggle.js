@@ -25,7 +25,7 @@ handle.on('stats', s => console.log(s.simSpeed, 'ps/s'));
 |--------|---------|-------------|
 | `scene` | required | `'waterSlab'`, `'lattice'`, or the URL of a module exporting `createScene(options, view)` (see [Custom scenes](#custom-scenes)) |
 | `options` | `{}` | The scene's options: [water slab](#mounting-the-water-slab), [lattice](#the-lattice-scene) |
-| `renderer` | `{}` | `{ theme, sizes }` for the scene's renderer |
+| `renderer` | `{}` | The look: `{ palette, sizes }` (water slab), `{ palette }` (lattice) or a whole `{ look }`; `backend` forces `'webgl2'` or `'canvas2d'` |
 | `speed` | `600` | Simulated time per real second, in the scene's time unit (see [Time and speed](#time-and-speed)) |
 | `budgetMs` | `20` | Most ms of stepping per frame |
 | `worker` | `'auto'` | `'auto'`, `false` (main thread), or a function returning a `Worker` (see [Worker](#worker)) |
@@ -33,7 +33,7 @@ handle.on('stats', s => console.log(s.simSpeed, 'ps/s'));
 | `reducedMotion` | `'auto'` | `'auto'` follows `prefers-reduced-motion`; `true` or `false` forces it |
 | `maxDpr` | `2` | Cap on the device pixel ratio |
 | `pointer` | `true` | Mouse over the canvas moves the scene's cursor; `false` turns that off; `{ filter }` turns it off where `filter(event)` returns false |
-| `canvases` | `{}` | Extra canvases by name, such as `{ profiles }` for the water slab's concentration strip |
+| `canvases` | `{}` | Extra canvases by name, handed to the scene's `drawExtras` as 2D contexts, such as `{ profiles }` for a concentration strip |
 | `debug` | `false` | Adds `finite` to the `stats` event |
 
 ### Time and speed
@@ -72,7 +72,7 @@ The scene fills the canvas's CSS width, and the scene sets its height: `mount` s
 | `on(event, fn)` | Subscribes to an event; returns a function that unsubscribes |
 | `probe(x, y)` / `probe(null)` | Moves the scene's cursor to CSS px relative to the canvas, or removes it: for a canvas under other elements, use `pointer: false` and call `probe` from their pointer events |
 | `pause()` / `resume()` | Stop and restart stepping |
-| `setTheme({ theme, sizes })` | Restyles the renderer while running |
+| `setLook(data)` | Replaces the `renderer` data and restyles while running |
 | `rebuild({ options, renderer })` | Rebuilds the scene, with `options` merged over the current ones and `renderer` replacing the current one |
 | `destroy()` | Stops the scene and the worker and removes the listeners |
 | `canvas` | The canvas in use (a copy if a failed worker took the original) |
@@ -102,7 +102,7 @@ To convert the water slab's energies to meV, multiply by `1000 / KCAL_PER_VOLT`.
 
 ### Custom scenes
 
-Any other value of `scene` is the URL of a module exporting `createScene(options, view)`, which returns a `MountScene` (see `dist/jiggle.d.ts`): `dt`, `timeFs`, `layout`, `fresh` (true to have the engine call `relax(steps)` before `ready`, which it must then provide), `warning` (a string or `null`), `step()`, `afterStep()`, `setProbe(point, steps)`, `readout()`, `observables()`, `calls` and `renderer(ctx, extras, data)`, and optionally `staticFs`, the simulated time run before the single frame under reduced motion (default 8000), and `finite()`, which `debug` reports. It runs where the engine runs, usually the worker; a module that registers styles must import the same `jiggle.esm.js` the page uses.
+Any other value of `scene` is the URL of a module exporting `createScene(options, view)`, which returns a `MountScene` (see `dist/jiggle.d.ts`): `dt`, `timeFs`, `layout`, `fresh` (true to have the engine call `relax(steps)` before `ready`, which it must then provide), `warning` (a string or `null`), `step()`, `afterStep()`, `setProbe(point, steps)`, `readout()`, `observables()`, `calls` and `renderer(canvas, extras, data)` (given the main canvas, to open with `CanvasRenderer`, the extra canvases' 2D contexts and mount's `renderer` option; it returns `{ draw({ elapsedMs }), drawExtras?({ ready }), resize({ dpr }), setLook(data), destroy?() }`, `drawExtras` called at most every 100 ms), and optionally `staticFs`, the simulated time run before the single frame under reduced motion (default 8000), and `finite()`, which `debug` reports. It runs where the engine runs, usually the worker; a module that registers styles must import the same `jiggle.esm.js` the page uses.
 
 ## The water slab
 
@@ -142,9 +142,49 @@ As `scene: 'waterSlab'`, `options` are the [water slab options](#water-slab-opti
 | `profileWindowFs` | `10000` | Simulated fs the profiles average over |
 | `rampKPerPs` | `50` | K per ps at which the thermostat target follows `call('setTemperature', T)` |
 
-The `layout` limits and their defaults are `{ boxWidth: 205, boxHeight: 74, minScale: 4, maxScale: Infinity, minHeightPx: 440, maxHeightPx: 640 }` (Å and px). The drawing scale is `cssWidth / boxWidth` clamped to `[minScale, maxScale]`; the box is `boxWidth` wide, or narrower on a canvas below `boxWidth * minScale` px; its height is the whole number of relaxed gold rows nearest to `boxHeight * scale` clamped to `[minHeightPx, maxHeightPx]`. Past `maxScale` the box stops growing and sits in the middle of the canvas, and the renderer fills the side bands, `offsetPx` wide, with drawn gold. `waterSlabLayout({ cssWidth }, limits, options)` returns the same `{ width, height, scale, heightPx, offsetPx }` as the `layout` event, for a page that has to size its stage before the scene is built; pass the same `limits` as `options.layout`, and the slab options that change the gold rows (`auLayers`, `ljCutoff`, `latticeA`, `forceField`).
+The `layout` limits and their defaults are `{ boxWidth: 205, boxHeight: 74, minScale: 4, maxScale: Infinity, minHeightPx: 440, maxHeightPx: 640 }` (Å and px). The drawing scale is `cssWidth / boxWidth` clamped to `[minScale, maxScale]`; the box is `boxWidth` wide, or narrower on a canvas below `boxWidth * minScale` px; its height is the whole number of relaxed gold rows nearest to `boxHeight * scale` clamped to `[minHeightPx, maxHeightPx]`. Past `maxScale` the box stops growing and sits in the middle of the canvas, leaving side bands `offsetPx` wide, which a wrapper (below) can fill. `waterSlabLayout({ cssWidth }, limits, options)` returns the same `{ width, height, scale, heightPx, offsetPx }` as the `layout` event, for a page that has to size its stage before the scene is built; pass the same `limits` as `options.layout`, and the slab options that change the gold rows (`auLayers`, `ljCutoff`, `latticeA`, `forceField`).
 
-The scene is drawn by `createWaterSlabRenderer` (also usable on its own), themed with `renderer: { theme, sizes }` over `WATER_SLAB_THEME` and `WATER_SLAB_SIZES`, and restyled while running with `handle.setTheme({ theme, sizes })`. The sizes `shadow` (hard offset shadow), `wobble` (hand-drawn outlines, four variants per species) and `hatch` (hatched gold) are off by default; with `referenceScale` (px/Å) the stroke sizes hold at that zoom and follow the drawing scale, never thinner than a 1 px line or a 2 px hatch spacing. `canvases: { profiles }` adds a concentration-profile strip. On its own, `createWaterSlabRenderer(ctx, scene, { scale, dpr, theme, sizes, profiles })` reads `scene.indices`, `scene.relativeProfiles()`, `scene.store`, `scene.forceField`, `scene.cursor` and `scene.sim.height`.
+The scene is drawn by `CanvasRenderer` with `waterSlabLook({ palette, sizes, forceField, cursorSigma })`, themed with `renderer: { palette, sizes }` over `WATER_SLAB_PALETTE` (`background, line, water, h, Na, Cl, Au, probe, chargePos, chargeNeg`) and `WATER_SLAB_SIZES` (`line` and `lineGlyph`, the outline and glyph strokes in px; `oScale`, `clScale`, the O and Cl radii over sigma / 2; `hRadius` in Å; `waterAlpha`; `cursorScale`; `haloScale`, the gold glow's radius over the gold's; `shadow`, `wobble`, `hatch`; `referenceScale`), and restyled while running with `handle.setLook({ palette, sizes })`. The sizes `shadow` (hard offset shadow), `wobble` (hand-drawn outlines, four variants per species) and `hatch` (hatched gold) are off by default; with `referenceScale` (px/Å) the stroke sizes hold at that zoom and follow the drawing scale, never thinner than a 1 px line or a 2 px hatch spacing. The cursor is the look's mark with id `'cursor'`, which the scene shows with the sign of its charge.
+
+A page extends the scene from its own module, which `mount` loads by URL (in the worker, so it imports the same `jiggle.esm.js` the page uses). `createWaterSlabScene(options, view, { extendLook, drawExtras })` takes `extendLook(look, slab, layout)`, which returns the look to draw and is called again on every `setLook`, and `drawExtras(extras, slab, layout, { ready })`, which draws on the extra canvases (`ready` is false while a reduced-motion frame is being computed). Gold drawn in the side bands, and a concentration-profile strip:
+
+```js
+// hero-scene.js
+import { createWaterSlabScene } from './jiggle.esm.js';
+
+function extendLook(look, slab, layout) {
+    if (!layout.offsetPx) return look;
+    const s = slab.store, points = [];
+    for (const side of [-1, 1]) {
+        // This electrode's layers, outermost first
+        const atoms = slab.indices.Au.filter(i => (s.x[i] < layout.width / 2) === (side < 0)).sort((a, b) => side * (s.x[b] - s.x[a]));
+        const layers = [];
+        for (const i of atoms) {
+            const last = layers.at(-1);
+            if (last && Math.abs(s.x[i] - last.x) < 1) last.ys.push(s.y[i]); else layers.push({ x: s.x[i], ys: [s.y[i]] });
+        }
+        // The two outer layers repeat outward at their spacing, alternating as the lattice does, past the canvas edge
+        const step = Math.abs(layers[0].x - layers[1].x), count = Math.ceil(layout.offsetPx / (step * layout.scale)) + 1;
+        for (let k = 1; k <= count; k++) for (const y of layers[k % 2].ys) points.push([layers[0].x + side * k * step, y]);
+    }
+    const { select, ...gold } = look.marks.find(m => m.mark === 'disc' && m.select?.species === 'Au');
+    return { ...look, marks: [...look.marks, { ...gold, points }] };
+}
+
+function drawExtras({ profiles: g }, slab, layout, { ready }) {
+    if (!g) return;
+    g.clearRect(0, 0, g.canvas.width, g.canvas.height);
+    if (!ready) return;
+    const rel = slab.relativeProfiles();                 // { from, to, water, Na, Cl }, each { x, value }
+    // ... draw rel.water, rel.Na and rel.Cl across x * layout.scale + layout.offsetPx
+}
+
+export const createScene = (options, view) => createWaterSlabScene(options, view, { extendLook, drawExtras });
+```
+
+```js
+mount(canvas, { scene: new URL('./hero-scene.js', import.meta.url).href, canvases: { profiles: strip } });
+```
 
 ### Model
 
@@ -327,6 +367,6 @@ As `scene: 'lattice'`, `options` are a [`createLattice` input](lattice.md) (`swe
 | `staticSweeps` | `100` | Sweeps run before the single frame under reduced motion |
 | `stepsPerSweep` | `1` | Engine steps per sweep; above 1 a single-site sweep is spread over frames, so a slow lattice changes a little every frame instead of all at once (`mc.runMoves(moves)` does the same by hand); the cluster sweeps (`wolff`, `swendsen-wang`) throw for values above 1 |
 
-The engine counts sweeps: `speed` is sweeps per second, `stats.simSpeed` sweeps per ms and `observe(everySweeps, fn)` samples every so many sweeps. The lattice is `nx` by `ny` sites whatever the canvas size and is drawn across the canvas width, so a wider canvas draws bigger sites; to keep the site size, `rebuild` with new `nx` and `ny`. `call('setTemperature', T)` sets the temperature, in the units style. `createLatticeRenderer` draws it (square cells on `sq`, discs otherwise), themed with `renderer: { theme: { bg, states } }` over `LATTICE_THEME`, one colour per model value.
+The engine counts sweeps: `speed` is sweeps per second, `stats.simSpeed` sweeps per ms and `observe(everySweeps, fn)` samples every so many sweeps. The lattice is `nx` by `ny` sites whatever the canvas size and is drawn across the canvas width, so a wider canvas draws bigger sites; to keep the site size, `rebuild` with new `nx` and `ny`. `call('setTemperature', T)` sets the temperature, in the units style. `CanvasRenderer` draws it with `latticeLook({ palette, lattice, model })` (square cells on `sq`, discs otherwise), themed with `renderer: { palette: { background, states } }` over `LATTICE_PALETTE`, one colour per model value in the order of `model.values`, extended with generated hues for more states.
 
 In the default worker the scene uses the worker's own registries, so a style registered on the page is unknown there: mount with `worker: false`, or give `scene` the URL of a module that imports the same `jiggle.esm.js`, registers the style and has `export const createScene = createLatticeScene;`.

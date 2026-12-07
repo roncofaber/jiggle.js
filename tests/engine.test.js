@@ -14,11 +14,12 @@ function harness({ stepMs = 0 } = {}) {
         readout() { return { temperature: 300, timeFs: this.timeFs }; },
         observables() { return { t: this.timeFs }; },
         calls: { setPotential: v => h.calls.push(['setPotential', v]) },
-        renderer: () => ({ draw() {}, drawProfiles() {} }),
+        renderer: () => ({ draw() {}, drawExtras() {} }),
     };
     h.scene = scene;
     h.engine = createEngine({
-        canvas: h.canvas = { width: 0, height: 0, getContext: () => ({}) },
+        canvas: h.canvas = { width: 0, height: 0, getContext: () => { throw new Error('the renderer, not the engine, opens the canvas'); } },
+        extras: h.extras = { strip: { width: 0, height: 0, getContext: type => ({ type }) } },
         post: msg => h.posts.push(msg),
         loadScene: async () => ({ createScene: async () => (h.creates = (h.creates ?? 0) + 1, scene) }),
         now: () => h.t,
@@ -151,7 +152,7 @@ test('the probe keeps its place on the canvas when a rebuild changes the scale',
 test('each draw gets the real time since the previous draw, also when frames run no steps', async () => {
     const h = harness();
     const elapsed = [];
-    h.scene.renderer = () => ({ draw: o => elapsed.push(o.elapsedMs), drawProfiles() {} });
+    h.scene.renderer = () => ({ draw: o => elapsed.push(o.elapsedMs), drawExtras() {} });
     await h.build({ speed: 60 });
     h.frames(1, 0);
     elapsed.length = 0;
@@ -163,7 +164,7 @@ test('each draw gets the real time since the previous draw, also when frames run
 test('a view message resizes the canvases and the renderer without rebuilding the scene', async () => {
     const h = harness();
     const resized = [];
-    h.scene.renderer = () => ({ draw() {}, drawProfiles() {}, resize: o => resized.push(o.dpr) });
+    h.scene.renderer = () => ({ draw() {}, drawExtras() {}, resize: o => resized.push(o.dpr) });
     await h.build();
     h.engine.handle({ type: 'view', view: { cssWidth: 200, cssHeight: 0, dpr: 2 } });
     assert.deepEqual([h.canvas.width, h.canvas.height, resized, h.creates], [400, 240, [2], 1]);
@@ -179,3 +180,27 @@ test('the probe is off over the side bands and offset into the box between them'
     assert.deepEqual(probes.map(p => p && [p.x, p.y]), [null, [10, 5], null]);
 });
 
+
+test('the scene renderer gets the main canvas, 2D contexts of the extras and the renderer data; a rebuild destroys it', async () => {
+    const h = harness();
+    const made = [];
+    h.scene.renderer = (canvas, extras, data) => { const r = { canvas, extras, data, destroyed: 0, draw() {}, destroy() { r.destroyed++; } }; made.push(r); return r; };
+    await h.build({ renderer: { palette: { background: '#000' } } });
+    assert.equal(made[0].canvas, h.canvas);
+    assert.deepEqual(made[0].extras, { strip: { type: '2d' } });
+    assert.deepEqual(made[0].data, { palette: { background: '#000' } });
+    await h.build();
+    assert.deepEqual(made.map(r => r.destroyed), [1, 0]);
+});
+
+test('a look message restyles the running renderer and redraws', async () => {
+    const h = harness();
+    const looks = [];
+    let draws = 0;
+    h.scene.renderer = () => ({ draw() { draws++; }, setLook: d => looks.push(d) });
+    await h.build();
+    const before = draws;
+    h.engine.handle({ type: 'look', data: { palette: { background: '#fff' } } });
+    assert.deepEqual(looks, [{ palette: { background: '#fff' } }]);
+    assert.equal(draws, before + 1);
+});

@@ -1,8 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createScene } from '../src/mount/scenes/lattice.js';
+import { latticeLook, LATTICE_PALETTE } from '../src/lattice/latticeLook.js';
+import { makeCanvas, fakeContext } from './helpers/canvas.js';
 
-const fakeCtx = () => new Proxy({}, { get: (t, k) => t[k] ?? (() => {}), set: (t, k, v) => { t[k] = v; return true; } });
+globalThis.OffscreenCanvas ??= class { constructor(w, h) { return makeCanvas(w, h); } };
+
+function canvas2d() {
+    const c = { width: 320, height: 320 };
+    const ctx = fakeContext(c);
+    c.getContext = type => (type === '2d' ? ctx : null);
+    c.ctx = ctx;
+    return c;
+}
 
 test('the lattice scene runs one sweep per step, fills the canvas width, and its cursor field orders the sites under it', async () => {
     const scene = await createScene({
@@ -20,7 +30,6 @@ test('the lattice scene runs one sweep per step, fills the canvas width, and its
     assert.equal(scene.timeFs, 200);
     assert.ok(mean(true) > 0.8, `under the cursor ${mean(true)}`);
     assert.ok(Math.abs(mean(false)) < 0.2, `elsewhere ${mean(false)}`);
-    scene.renderer(fakeCtx(), {}, {}).draw({ elapsedMs: 0 });
 });
 
 test('stepsPerSweep splits a single-site sweep over steps, and cluster sweeps refuse it', async () => {
@@ -55,4 +64,35 @@ test('cursor heat melts the order under it and leaves the rest ordered, and clus
     assert.ok(under < 0.5, `|m| under the cursor ${under}`);
     assert.ok(mean(false) > 0.9, `elsewhere ${mean(false)}`);
     await assert.rejects(createScene({ ...base, sweep: { style: 'wolff' }, cursor: { heat: 1 } }, view), /no local temperature/);
+});
+
+test('the lattice draws squares on sq and discs otherwise, coloured by state, every frame', async () => {
+    const shapes = async style => {
+        const scene = await createScene({ units: 'lj', lattice: { style, nx: 8, ny: 8 }, model: { style: 'ising', J: 1 }, temperature: 2, seed: 1 }, { cssWidth: 320, cssHeight: 0, dpr: 1 });
+        const c = canvas2d(), r = scene.renderer(c, {}, {});
+        r.draw({ elapsedMs: 0 });
+        const drawn = () => c.ctx.calls.filter(k => k.name === 'drawImage').map(k => k.args[0]);
+        const sprites = [...new Set(drawn())].map(img => img.contexts[0].calls);
+        const fills = new Set(sprites.flatMap(calls => calls.filter(k => k.name === 'fill').map(k => k.fill)));
+        const blits = () => drawn().map(img => img.contexts[0].calls.find(k => k.name === 'fill').fill);
+        const first = blits();
+        scene.mc.state.fill(1);
+        c.ctx.calls.length = 0;
+        r.draw({ elapsedMs: 0 });
+        return { square: sprites.some(calls => calls.some(k => k.name === 'rect')), fills, changed: blits().join() !== first.join() };
+    };
+    const sq = await shapes('sq'), tri = await shapes('tri');
+    assert.deepEqual([sq.square, tri.square], [true, false]);
+    assert.deepEqual(sq.fills, new Set(LATTICE_PALETTE.states));
+    assert.ok(sq.changed, 'the sprites follow the state');
+});
+
+test('extra states get generated hues, and unknown palette keys are refused', () => {
+    const lattice = { style: 'sq', spacing: 1 };
+    const look = latticeLook({ palette: { states: ['#000'] }, lattice, model: { values: [0, 1, 2] } });
+    const { values } = look.marks[0].fill;
+    assert.deepEqual(Object.keys(values), ['0', '1', '2']);
+    assert.equal(values[0], '#000');
+    assert.match(values[2], /^hsl\(240, 65%, 58%\)$/);
+    assert.throws(() => latticeLook({ palette: { bg: '#000' }, lattice, model: { values: [0, 1] } }), /unknown option 'bg'/);
 });
