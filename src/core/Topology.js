@@ -1,8 +1,10 @@
 import { TermTable }    from './TermTable.js';
 import { SpecialPairs, specialRow } from './SpecialPairs.js';
 import { rejectUnknown } from '../utils/validate.js';
+import { RigidBodySet } from '../integrate/RigidBodySet.js';
 
 const SPECIES_UNITS = { mass: 'mass', q: 'charge' };
+const POSE_UNITS    = { x: 'length', y: 'length', theta: null, vx: 'velocity', vy: 'velocity', omega: 'frequency' };
 
 // The simulation's bonded terms, rigid membership and special pairs. Special levels are kept as per-atom rows
 // (partner to level) and updated locally on every edit; special() compiles them into a SpecialPairs snapshot.
@@ -145,6 +147,8 @@ export class Topology {
     removeAngle(i, j, k)           { this._once('removeAngle', tx => tx.removeAngle(i, j, k)); }
     setSpecies(i, name, options)   { this._once('setSpecies', tx => tx.setSpecies(i, name, options)); }
     setCharge(i, q)                { this._once('setCharge', tx => tx.setCharge(i, q)); }
+    dissolve(set, b)               { this._once('dissolve', tx => tx.dissolve(set, b)); }
+    adopt(set, members, pose)      { this._once('adopt', tx => tx.adopt(set, members, pose)); }
 
     _once(command, fn) {
         if (this._tx) throw new RangeError(`topology.${command}: a transaction is open; call ${command} on it, or commit or roll it back first`);
@@ -154,12 +158,14 @@ export class Topology {
     _committed() {
         this.version++;
         this.sim.markTopologyStale();
+        this.sim._forcesStale = true;
         this.sim.ledger.bump();
     }
 
     // ── Atom removal (sim.removeParticle) ─────────────────────────────
 
     _removeAtomTerms(i) {
+        if (this._rigid[i]) throw new RangeError(`topology: cannot remove atom ${i}, a member of a rigid body; dissolve the body first`);
         this._syncIds();
         let removed = false;
         for (const [kind, table] of Object.entries(this.tables)) {
@@ -213,9 +219,13 @@ export class Topology {
 
     _touch(atoms) { this._recompute(this._near(atoms)); }
 
-    // members: the rigid body the given atoms now belong to, or null to leave their body
+    // members: a new rigid body, with atoms its members, or null with atoms every member of one body, which they leave
     _setRigid(members, atoms) {
-        const body = members ? Array.from(members) : undefined;
+        const body = members ? Array.from(members) : undefined, was = this._rigid[atoms[0]];
+        const whole = members
+            ? atoms.length === body.length && new Set(atoms).size === body.length && atoms.every(a => body.includes(a) && !this._rigid[a])
+            : was && atoms.length === was.length && atoms.every(a => this._rigid[a] === was);
+        if (!whole) throw new RangeError(`topology._setRigid: atoms must be every member of one rigid body${members ? ', none in a body yet' : ''}`);
         for (const a of atoms) {
             this._rigidAtoms += (body ? 1 : 0) - (this._rigid[a] ? 1 : 0);
             this._rigid[a] = body;
@@ -277,6 +287,10 @@ class Transaction {
         this._atoms(where, atoms);
         const typeIndex = this._type(where, kind, type);
         if (top.tables[kind].find(atoms) >= 0) throw new RangeError(`${where}: ${exists}`);
+        const body = this._body(atoms[0]);
+        if (body && atoms.every(a => body.set.owns(a) && top.sim.store.body[a] === body.b)) {
+            throw new RangeError(`${where}: atoms ${atoms.join(', ')} are members of rigid body ${body.b}, which keeps them rigid`);
+        }
         const t = top._addTerm(kind, typeIndex, atoms);
         this._undo.push(() => top._removeTerm(kind, t));
     }
@@ -320,6 +334,83 @@ class Transaction {
         this._undo.push(() => { store.charge[i] = old; });
     }
 
+    // The rigid body atom i belongs to, as { set, b }, or null.
+    _body(i) {
+        const b = this._top.sim.store.body[i];
+        if (b < 0) return null;
+        const set = this._top.sim._userSets.find(s => s instanceof RigidBodySet && s.owns(i));
+        return set ? { set, b } : null;
+    }
+
+    _rigidSet(where, set) {
+        if (!(set instanceof RigidBodySet) || !this._top.sim._userSets.includes(set)) throw new RangeError(`${where}: set must be a RigidBodySet added to the simulation (sim.addRigidBodies)`);
+    }
+
+    _keep(atoms) {
+        const store = this._top.sim.store, keys = ['x', 'y', 'vx', 'vy', 'imageX', 'imageY', 'fixed'];
+        const old = keys.map(k => atoms.map(i => store[k][i]));
+        return () => keys.forEach((k, n) => atoms.forEach((i, p) => { store[k][i] = old[n][p]; }));
+    }
+
+    // Body b's members become free atoms with the velocities they have in the body, v = V + omega x r, so the momentum,
+    // angular momentum and kinetic energy stay the body's; they join the free atoms at the next refresh.
+    dissolve(set, b) {
+        const where = this._where('dissolve'), top = this._top, t = set?.template?.length;
+        this._rigidSet(where, set);
+        if (!Number.isInteger(b) || b < 0 || b >= set.count) throw new RangeError(`${where}: body ${b} is out of range 0 to ${set.count - 1}`);
+        const members = Array.from(set.members.subarray(b * t, b * t + t)), restore = this._keep(members);
+        set._place(b, top.sim);
+        const removed = set.remove(b), rigid = !!top._rigid[members[0]];
+        if (rigid) top._setRigid(null, members);
+        this._undo.push(() => {
+            if (rigid) top._setRigid(members, members);
+            set._restore(b, removed);
+            restore();
+        });
+    }
+
+    // Free atoms (in template order, matching its species) become a new body of set at pose { x, y, theta, vx, vy,
+    // omega } (units style), or without a pose at the one fitted to their positions and velocities (RigidBodySet.fit).
+    // The members snap onto the template about the pose.
+    adopt(set, members, pose) {
+        const where = this._where('adopt'), top = this._top, sim = top.sim, store = sim.store;
+        this._rigidSet(where, set);
+        const template = set.template;
+        if (!Array.isArray(members) || members.length !== template.length) throw new RangeError(`${where}: members must list the template's ${template.length} atoms`);
+        this._atoms(where, members);
+        members.forEach((i, p) => {
+            const owner = sim._userSets.find(s => s.owns(i));
+            if (owner) throw new RangeError(`${where}: atom ${i} already belongs to ${store.body[i] >= 0 ? `rigid body ${store.body[i]}` : `a ${owner.constructor.name}`}`);
+            const want = template[p].species;
+            if (want !== undefined && store.species[i] !== want) throw new RangeError(`${where}: atom ${i} is species '${store.species[i]}', template member ${p} is '${want}'`);
+        });
+        for (const [kind, table] of Object.entries(top.tables)) for (const i of members) for (const term of table.termsOf(i)) {
+            const atoms = Array.from(table.atoms.subarray(term * table.arity, (term + 1) * table.arity));
+            if (atoms.every(a => members.includes(a))) throw new RangeError(`${where}: atoms ${atoms.join(kind === 'bond' ? ' and ' : '-')} are ${kind === 'bond' ? 'bonded' : 'in an angle'}; remove the ${kind} before making them one rigid body`);
+        }
+        const at = pose === undefined ? null : this._pose(where, pose), restore = this._keep(members);
+        const b = set.add(store, at ?? set.fit(sim, members), members);
+        set._snap(b, sim);
+        top._setRigid(members, members);
+        this._undo.push(() => {
+            top._setRigid(null, members);
+            set.remove(b);
+            restore();
+        });
+    }
+
+    _pose(where, pose) {
+        if (!pose || typeof pose !== 'object') throw new RangeError(`${where}: pose must be { x, y, theta, vx, vy, omega }`);
+        rejectUnknown(`${where} pose`, pose, Object.keys(POSE_UNITS));
+        const units = this._top.sim.units, out = {};
+        for (const [key, dim] of Object.entries(POSE_UNITS)) {
+            const v = pose[key] ?? (key === 'x' || key === 'y' ? undefined : 0);
+            if (!Number.isFinite(v)) throw new RangeError(`${where}: pose ${key} must be a finite number`);
+            out[key] = dim ? units.toInternal(dim, v) : v;
+        }
+        return out;
+    }
+
     commit() {
         this._where('commit');
         this._close();
@@ -336,6 +427,7 @@ class Transaction {
         top.version++;
         if (this._atomsChanged) top.speciesVersion++;
         top.sim.markTopologyStale();
+        top.sim._forcesStale = true;
     }
 
     _close() {

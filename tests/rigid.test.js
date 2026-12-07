@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     Simulation, RigidBodySet, LJForce, LangevinThermostat, CSVRThermostat, NoseHooverChainThermostat, VelocityVerletIntegrator,
-    PeriodicBoundary, SlabBoundary, ReflectiveBoundary, createRng, KB, FORCE_CONV,
+    PeriodicBoundary, SlabBoundary, ReflectiveBoundary, createRng, createSystem, KB, FORCE_CONV,
 } from '../src/index.js';
 
 // An equilateral triangle of three equal masses, 1.5 Å from its centre
@@ -159,4 +159,59 @@ test('a rigid member past the periodic x edge still meets its neighbours across 
 test('a template without rotational inertia needs an explicit one', () => {
     assert.throws(() => new RigidBodySet({ template: [{ mass: 10, dx: 0, dy: 0 }] }), /inertia/);
     assert.equal(new RigidBodySet({ template: [{ mass: 10, dx: 0, dy: 0 }], inertia: 5 }).bodyInertia, 5);
+});
+
+test('dissolving and re-adopting a rigid water leaves the next step unchanged', () => {
+    const input = {
+        box: { width: 30, height: 30 }, timestep: 1, seed: 5, velocity: { temperature: 300 },
+        forceField: { O: { mass: 16, q: -0.8, epsilon: 0.1, sigma: 3 }, H: { mass: 1, q: 0.4 } },
+        atoms: [], pair: { style: 'lj/sf/coul/dsf', cutoff: 8 },
+        rigid: {
+            templates: { w: [{ species: 'O', dx: 0, dy: 0 }, { species: 'H', dx: 0.8, dy: 0.6 }, { species: 'H', dx: -0.8, dy: 0.6 }] },
+            molecules: Array.from({ length: 16 }, (_, k) => ({ template: 'w', x: 3.75 + 7.5 * (k % 4), y: 3.75 + 7.5 * Math.floor(k / 4), theta: k })),
+        },
+    };
+    const a = createSystem(input), b = createSystem(input), top = b.topology, { store } = b, n = store.count;
+    a.step(); b.step();
+    const set = b.sets.find(s => s instanceof RigidBodySet), members = [...set.members.subarray(0, 3)];
+    const pose = { x: set.x[0], y: set.y[0], theta: set.theta[0], vx: set.vx[0], vy: set.vy[0], omega: set.omega[0] };
+    const state = () => ({
+        bodies: ['x', 'y', 'theta', 'vx', 'vy', 'omega', 'fx', 'fy', 'torque', 'imageX', 'imageY'].map(k => [...set[k].subarray(0, set.count)]),
+        members: [...set.members.subarray(0, 3 * set.count)],
+        atoms: ['x', 'y', 'vx', 'vy', 'imageX', 'imageY', 'fixed', 'body'].map(k => [...store[k].subarray(0, n)]),
+        levels: Array.from({ length: n * n }, (_, k) => top.special()?.level(Math.floor(k / n), k % n) ?? 0),
+    });
+    const near = (x, y, what, tol = 1e-12) => assert.ok(Math.abs(x - y) <= tol * Math.max(1, Math.abs(y)), `${what}: ${x} vs ${y}`);
+    const before = state(), dof = b.degreesOfFreedom();
+    const tx = top.begin();
+    tx.dissolve(set, 0);
+    tx.rollback();
+    assert.deepEqual(state(), before);
+
+    top.dissolve(set, 0);
+    assert.equal(set.count, 15);
+    assert.deepEqual(members.map(i => store.body[i]), [-1, -1, -1]);
+    for (let k = 0; k < set.count; k++) for (const i of set.members.subarray(3 * k, 3 * k + 3)) assert.equal(store.body[i], k);
+    assert.equal(top.special().level(members[0], members[1]), 0);
+    assert.equal(b.degreesOfFreedom(), dof + 3);
+    let px = 0, py = 0, L = 0, ke = 0;
+    for (const i of members) {
+        const m = store.mass[i], [rx, ry] = b.boundary.minImage(store.x[i] - pose.x, store.y[i] - pose.y, b);
+        px += m * store.vx[i]; py += m * store.vy[i]; L += m * (rx * store.vy[i] - ry * store.vx[i]);
+        ke += 0.5 * m * (store.vx[i] ** 2 + store.vy[i] ** 2);
+    }
+    near(px, set.bodyMass * pose.vx, 'px'); near(py, set.bodyMass * pose.vy, 'py'); near(L, set.bodyInertia * pose.omega, 'L');
+    near(ke, 0.5 * set.bodyMass * (pose.vx ** 2 + pose.vy ** 2) + 0.5 * set.bodyInertia * pose.omega ** 2, 'kinetic energy');
+
+    const free = state().atoms, fit = top.begin();
+    fit.adopt(set, members);
+    const k = set.count - 1;
+    for (const [got, want] of [[set.x[k], pose.x], [set.y[k], pose.y], [Math.cos(set.theta[k]), Math.cos(pose.theta)], [Math.sin(set.theta[k]), Math.sin(pose.theta)],
+        [set.vx[k], pose.vx], [set.vy[k], pose.vy], [set.omega[k], pose.omega]]) near(got, want, 'fitted pose', 1e-9);
+    for (const i of members) { near(store.x[i], free[0][i], `x[${i}]`); near(store.y[i], free[1][i], `y[${i}]`); }
+    fit.rollback();
+
+    top.adopt(set, members, pose);
+    a.step(); b.step();
+    for (let i = 0; i < n; i++) for (const key of ['x', 'y', 'vx', 'vy']) near(b.store[key][i], a.store[key][i], `${key}[${i}]`);
 });

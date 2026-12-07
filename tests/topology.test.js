@@ -131,6 +131,8 @@ test('bond types and species convert coefficients from the units style', () => {
 test('removing a bonded atom keeps the other bonds on the same atoms', () => {
     const sim = chain(6, 4), top = sim.topology, store = sim.store;
     top._setRigid([0, 5], [0, 5]);
+    assert.throws(() => top._setRigid(null, [0]), /every member/);
+    assert.throws(() => sim.removeParticle(5), /rigid body; dissolve/);
     sim.removeParticle(1);
     const byId = new Set();
     for (let i = 0; i < store.count; i++) for (const { atoms } of top.terms('bond', i)) byId.add(atoms.map(a => store.id[a]).sort().join('-'));
@@ -198,4 +200,19 @@ test('bonded exclusions in lj/sf/coul/dsf match the input-built system', () => {
     for (let i = 0; i < atoms.length; i++) for (let j = i + 1; j <= i + 3 && j < atoms.length; j++) expected -= pairEnergy(createSystem({ ...input, atoms: [atoms[i], atoms[j]], bonds: [] }));
     const got = pairEnergy(a);
     assert.ok(Math.abs(got - expected) <= 1e-9 * Math.abs(expected), `pair energy ${got} vs ${expected}`);
+});
+
+test('a bond or angle inside one rigid body is refused', () => {
+    const sim = createSystem({
+        box: { width: 30, height: 30 }, forceField: { O: { mass: 16, q: -0.8, epsilon: 0.1, sigma: 3 }, H: { mass: 1, q: 0.4 }, bonds: { OH: { K: 450, r0: 1 } }, angles: { HOH: { K: 55, theta0: 109.5 } } },
+        atoms: [{ species: 'O', x: 20, y: 20 }, { species: 'H', x: 20.8, y: 20.6 }, { species: 'H', x: 19.2, y: 20.6 }], pair: { style: 'lj/sf/coul/dsf', cutoff: 8 },
+        bond: { style: 'harmonic' }, angle: { style: 'harmonic' }, bonds: [], angles: [],
+        rigid: { templates: { w: [{ species: 'O', dx: 0, dy: 0 }, { species: 'H', dx: 0.8, dy: 0.6 }, { species: 'H', dx: -0.8, dy: 0.6 }] }, molecules: [{ template: 'w', x: 10, y: 10 }] },
+    });
+    const top = sim.topology, set = sim._userSets[0], [o, h1, h2] = set.members;
+    assert.throws(() => top.addBond('OH', o, h1), /^RangeError: topology\.addBond: atoms 3, 4 are members of rigid body 0/);
+    assert.throws(() => top.addAngle('HOH', h1, o, h2), /rigid body 0/);
+    top.addAngle('HOH', 1, o, h2);
+    top.addBond('OH', 0, 1);
+    assert.throws(() => top.adopt(set, [0, 1, 2]), /atoms 0 and 1 are bonded/);
 });

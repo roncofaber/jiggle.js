@@ -3,6 +3,7 @@ import { Channel }       from './Channel.js';
 import { wrapCoordinate } from '../boundary/wrap.js';
 
 const grow = (a, n) => { const b = new a.constructor(n); b.set(a); return b; };
+const BODY_FIELDS = ['x', 'y', 'theta', 'vx', 'vy', 'omega', 'fx', 'fy', 'torque', 'cos', 'sin', 'mass', 'inertia', 'imageX', 'imageY'];
 
 // Planar rigid bodies, as HOOMD's central-particle bodies: each body is a centre (x, y), an angle theta and their
 // velocities, with members stored as fixed atoms (store.body = the body index) at body-frame offsets (dx, dy) from the
@@ -68,6 +69,94 @@ export class RigidBodySet extends IntegrableSet {
         this._store = store;
         this.version++;
         return b;
+    }
+
+    // Swap-removes body b (the last body takes its index) and frees its members: no longer fixed, store.body -1.
+    // Returns the removed body for _restore.
+    remove(b) {
+        const t = this.template.length, last = this.count - 1, store = this._store;
+        if (!Number.isInteger(b) || b < 0 || b > last) throw new RangeError(`RigidBodySet.remove: body ${b} is out of range 0 to ${last}`);
+        const removed = { fields: BODY_FIELDS.map(k => this[k][b]), members: Array.from(this.members.subarray(b * t, b * t + t)) };
+        for (const i of removed.members) { store.fixed[i] = 0; store.body[i] = -1; this._owned.delete(i); }
+        if (b !== last) {
+            for (const k of BODY_FIELDS) this[k][b] = this[k][last];
+            this.members.copyWithin(b * t, last * t, last * t + t);
+            for (let p = 0; p < t; p++) store.body[this.members[b * t + p]] = b;
+        }
+        this.count = last;
+        this._channels = null;
+        this.version++;
+        return removed;
+    }
+
+    // Undoes remove(b): the body now at b goes back to the end and the removed one to b.
+    _restore(b, removed) {
+        const t = this.template.length, n = this.count, store = this._store;
+        if (n >= this.x.length) this._alloc(2 * this.x.length);
+        if (b !== n) {
+            for (const k of BODY_FIELDS) this[k][n] = this[k][b];
+            this.members.copyWithin(n * t, b * t, b * t + t);
+            for (let p = 0; p < t; p++) store.body[this.members[n * t + p]] = n;
+        }
+        BODY_FIELDS.forEach((k, f) => { this[k][b] = removed.fields[f]; });
+        removed.members.forEach((i, p) => { this.members[b * t + p] = i; store.fixed[i] = 1; store.body[i] = b; this._owned.add(i); });
+        this.count = n + 1;
+        this._channels = null;
+        this.version++;
+    }
+
+    // The pose that fits free atoms (in template order) best: their centre of mass and its velocity, the angle that
+    // overlays the template on their offsets in the mass-weighted least-squares sense, and omega from their angular
+    // momentum about the centre. The centre is in the image of the first atom.
+    fit(sim, atoms) {
+        const { x, y, vx, vy, mass } = sim.store, { dx, dy } = this, i0 = atoms[0], t = atoms.length;
+        const rx = new Float64Array(t), ry = new Float64Array(t);
+        let M = 0, cx = 0, cy = 0, px = 0, py = 0;
+        for (let p = 0; p < t; p++) {
+            const i = atoms[p], m = mass[i];
+            [rx[p], ry[p]] = sim.boundary.minImage(x[i] - x[i0], y[i] - y[i0], sim);
+            M += m; cx += m * rx[p]; cy += m * ry[p]; px += m * vx[i]; py += m * vy[i];
+        }
+        cx /= M; cy /= M;
+        const VX = px / M, VY = py / M;
+        let cs = 0, sn = 0, L = 0;
+        for (let p = 0; p < t; p++) {
+            const i = atoms[p], m = mass[i], qx = rx[p] - cx, qy = ry[p] - cy;
+            cs += m * (dx[p] * qx + dy[p] * qy);
+            sn += m * (dx[p] * qy - dy[p] * qx);
+            L += m * (qx * (vy[i] - VY) - qy * (vx[i] - VX));
+        }
+        return { x: x[i0] + cx, y: y[i0] + cy, theta: Math.atan2(sn, cs), vx: VX, vy: VY, omega: L / this.bodyInertia };
+    }
+
+    // Snaps the members of a body just adopted onto the template about its pose, keeping their unwrapped positions: the
+    // body's images follow its first member, and each member's imageX takes up a whole-box shift of its x.
+    _snap(b, sim) {
+        const t = this.template.length, base = b * t, store = sim.store, i0 = this.members[base];
+        const c = Math.cos(this.theta[b]), s = Math.sin(this.theta[b]), oldX = Array.from(this.members.subarray(base, base + t), i => store.x[i]);
+        this.cos[b] = c; this.sin[b] = s;
+        const v0 = this.y[b] + s * this.dx[0] + c * this.dy[0];
+        this.imageY[b] = store.imageY[i0] + (sim.boundary.periodicY ? Math.round((store.y[i0] - v0) / sim.height) : 0);
+        this._place(b, sim);
+        if (sim.boundary.periodicX) for (let p = 0; p < t; p++) { const i = this.members[base + p]; store.imageX[i] += Math.round((oldX[p] - store.x[i]) / sim.width); }
+        this.imageX[b] = store.imageX[i0];
+    }
+
+    // Body b's member positions and velocities from its pose, as afterDrift and afterKick write them.
+    _place(b, sim) {
+        const { dx, dy, members } = this, t = this.template.length, base = b * t, { x, y, vx, vy, imageY } = sim.store;
+        const c = Math.cos(this.theta[b]), s = Math.sin(this.theta[b]), X = this.x[b], Y = this.y[b], iy = this.imageY[b];
+        const w = this.omega[b], vX = this.vx[b], vY = this.vy[b], H = sim.height, wrapY = sim.boundary.periodicY;
+        for (let p = 0; p < t; p++) {
+            const i = members[base + p];
+            x[i] = X + c * dx[p] - s * dy[p];
+            const v = Y + s * dx[p] + c * dy[p];
+            if (!wrapY || (v >= 0 && v < H)) { y[i] = v; imageY[i] = iy; }
+            else { y[i] = wrapCoordinate(v, H); imageY[i] = iy + Math.round((v - y[i]) / H); }
+            const rx = c * dx[p] - s * dy[p], ry = s * dx[p] + c * dy[p];
+            vx[i] = vX - w * ry;
+            vy[i] = vY + w * rx;
+        }
     }
 
     owns(i) { return this._owned.has(i); }
