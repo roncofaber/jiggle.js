@@ -148,8 +148,11 @@ function setTemperature(sim, { temperature, seed }) {
     sim.initVelocities(temperature, seed === undefined ? sim.rng : createRng(seed));
     const t = sim.units.toInternal('temperature', sim.temperature());
     if (t <= 0) return;
-    const s = Math.sqrt(temperature / t), { vx, vy, count } = sim.store;
-    for (let i = 0; i < count; i++) { vx[i] *= s; vy[i] *= s; }
+    const s = Math.sqrt(temperature / t);
+    for (const set of sim.sets) {
+        for (const { slot, v } of set.channels()) for (const comp of v) for (const j of slot) comp[j] *= s;
+        set.afterKick(sim);
+    }
 }
 
 // Converts every dimensioned number of an input from its units style to the internal real units, once, using the

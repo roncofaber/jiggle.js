@@ -96,7 +96,7 @@ export class PairForce extends Force {
         for (let k = 0; k < count; k++) { this._ref[2 * k] = x[k]; this._ref[2 * k + 1] = y[k]; }
 
         let n = 0;
-        this._grid.build(store, rl, sim.width, sim.height);
+        this._grid.build(store, rl, sim.width, sim.height, bc);
         this._grid.forEachPair(count, (i, j) => {
             let dx = x[i] - x[j];
             let dy = y[i] - y[j];
@@ -135,7 +135,7 @@ export class PairForce extends Force {
         const periodic = bc?.isPeriodic ?? false;
         const typeOf   = this._types(store);
         let   pe       = 0;
-        this._grid.build(store, maxRc, sim.width, sim.height);
+        this._grid.build(store, maxRc, sim.width, sim.height, bc);
         this._grid.forEachPair(count, (i, j) => {
             const ti = typeOf[i]; if (ti < 0) return;
             const tj = typeOf[j]; if (tj < 0) return;
@@ -193,7 +193,7 @@ export class PairForce extends Force {
             return;
         }
 
-        this._grid.build(store, maxRc, sim.width, sim.height);
+        this._grid.build(store, maxRc, sim.width, sim.height, bc);
         this._grid.forEachPair(count, pair, periodic);
     }
 }

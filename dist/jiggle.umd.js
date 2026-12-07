@@ -213,20 +213,38 @@
         };
     }
 
-    // Seedable uniform and Gaussian deviates (mulberry32). Without a seed, the seed comes from Math.random.
-    function createRng(seed = Math.floor(Math.random() * 0x100000000)) {
-        let state = seed >>> 0;
-        const random = () => {
-            state = (state + 0x6D2B79F5) >>> 0;
-            let t = state;
-            t = Math.imul(t ^ (t >>> 15), t | 1);
-            t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-            return ((t ^ (t >>> 14)) >>> 0) / 0x100000000;
+    const rotl = (x, k) => (x << k) | (x >>> (32 - k));
+
+    // xoshiro128** (Blackman and Vigna), period 2^128 - 1: returns the generator of 32-bit outputs from state a, b, c, d.
+    function xoshiro128ss(a, b, c, d) {
+        return () => {
+            const r = Math.imul(rotl(Math.imul(b, 5), 7), 9) >>> 0, t = b << 9;
+            c ^= a; d ^= b; b ^= c; a ^= d; c ^= t; d = rotl(d, 11);
+            return r;
         };
+    }
+
+    // Seedable uniform and Gaussian deviates. The 32-bit seed is spread over the 128-bit state by the MurmurHash3
+    // finalizer of a Weyl sequence; without a seed, it comes from Math.random. Gaussians come in Box-Muller pairs.
+    function createRng(seed = Math.floor(Math.random() * 0x100000000)) {
+        let w = seed >>> 0;
+        const mix = () => {
+            w = (w + 0x9E3779B9) >>> 0;
+            let z = w;
+            z = Math.imul(z ^ (z >>> 16), 0x85EBCA6B);
+            z = Math.imul(z ^ (z >>> 13), 0xC2B2AE35);
+            return (z ^ (z >>> 16)) >>> 0;
+        };
+        const next = xoshiro128ss(mix(), mix(), mix(), mix());
+        const random = () => next() / 0x100000000;
+        let spare = null;
         const gaussian = () => {
+            if (spare !== null) { const g = spare; spare = null; return g; }
             let u;
             do { u = random(); } while (u === 0);
-            return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * random());
+            const r = Math.sqrt(-2 * Math.log(u)), phi = 2 * Math.PI * random();
+            spare = r * Math.sin(phi);
+            return r * Math.cos(phi);
         };
         return { random, gaussian, get seed() { return seed >>> 0; } };
     }
@@ -606,12 +624,14 @@
 
         reservoir() { return 0; }
 
-        // The degrees of freedom of one of its channels. A thermostat that covers every free atom of a fully periodic box
-        // leaves out the two momentum degrees of freedom the integrator conserves, as Simulation.temperature() does.
+        // The degrees of freedom of one of its channels, less those the constraints remove from the atoms and, for a
+        // thermostat on the whole system, the momentum degrees of freedom, as Simulation.temperature() counts them.
         dof(channel, sim) {
-            if (channel.name !== 'atoms') return channel.dof;
             const group = typeof this.group === 'string' ? sim.groups.get(this.group) : this.group;
-            return channel.dof - sim.constraintDof(group) - (this.group === null ? sim.momentumDof() : 0);
+            let dof = channel.dof;
+            if (channel.name === 'atoms') dof -= sim.constraintDof(group);
+            if (this.group === null && channel === sim.momentumChannel()) dof -= sim.momentumDof();
+            return dof;
         }
 
         // The channels this thermostat acts on, rebuilt when the simulation's topology changes.
@@ -877,8 +897,13 @@
             const owned = new Uint8Array(store.count);
             for (const set of this._userSets) for (let i = 0; i < store.count; i++) if (set.owns(i)) owned[i] = 1;
             const free = [];
-            for (let i = 0; i < store.count; i++) if (!store.fixed[i] && !store.kinematic[i] && !owned[i]) free.push(i);
+            let integrated = 0;
+            for (let i = 0; i < store.count; i++) {
+                if (owned[i]) integrated++;
+                else if (!store.fixed[i] && !store.kinematic[i]) { free.push(i); integrated++; }
+            }
             this._atoms = new AtomSet(store, free);
+            this._everyAtomIntegrated = integrated === store.count;
             this.sets = [this._atoms, ...this._userSets];
             // Bodies added since the last refresh have their members placed
             for (const set of this._userSets) { set.afterDrift(this); set.afterKick(this); }
@@ -898,7 +923,8 @@
             this._forcesStale = false;
         }
 
-        // Subtracts the centre-of-mass velocity and the rigid rotation about the centre of mass of the free atoms.
+        // Subtracts the centre-of-mass velocity of the free atoms and, in a box with no periodic direction, their rigid
+        // rotation about the centre of mass.
         removeDrift() {
             const { x, y, vx, vy, mass } = this.store, idx = this._atoms?.indices ?? [];
             if (!idx.length) return;
@@ -906,6 +932,7 @@
             for (const i of idx) { px += mass[i] * vx[i]; py += mass[i] * vy[i]; M += mass[i]; }
             const vcx = px / M, vcy = py / M;
             for (const i of idx) { vx[i] -= vcx; vy[i] -= vcy; }
+            if (this.boundary?.periodicX || this.boundary?.periodicY) return;
             let comX = 0, comY = 0;
             for (const i of idx) { comX += mass[i] * x[i]; comY += mass[i] * y[i]; }
             comX /= M; comY /= M;
@@ -999,15 +1026,27 @@
             return n;
         }
 
-        // 2 when the total momentum is conserved: every atom free in a fully periodic box, no thermostat that kicks
-        // atoms independently or acts on part of them, and nothing recentred.
+        // The degrees of freedom the total momentum takes: those zeroCOMVelocity removes (2, and 1 more for the rotation
+        // in a box with no periodic direction), else 2 when the momentum is conserved: every atom free or in a rigid body
+        // in a fully periodic box, no thermostat that kicks atoms independently, acts on part of them or scales the
+        // translations of free atoms and bodies apart, and nothing recentred.
         momentumDof() {
             this.refresh();
-            const n = this._atoms.indices.length, bc = this.boundary;
-            const conserved = bc?.periodicX && bc?.periodicY && n === this.store.count && n > 1
-                && this.thermostats.every(t => t.enabled === false || (t.conservesMomentum && t.group === null))
+            const bc = this.boundary;
+            if (this.zeroCOMVelocity && this._atoms.indices.length > 1) return bc?.periodicX || bc?.periodicY ? 2 : 3;
+            const carriers = this.sets.flatMap(s => s.channels()).filter(c => c.v.length === 2 && c.count);
+            const n = carriers.reduce((k, c) => k + c.count, 0);
+            const conserved = bc?.periodicX && bc?.periodicY && this._everyAtomIntegrated && n > 1
+                && this.thermostats.every(t => t.enabled === false || (t.conservesMomentum && t.group === null && !(t.perChannel && carriers.length > 1)))
                 && this.constraints.every(c => c.holonomic !== false);
             return conserved ? 2 : 0;
+        }
+
+        // The channel the momentum degrees of freedom are taken from: the first that carries translations.
+        momentumChannel() {
+            this.refresh();
+            for (const set of this.sets) for (const c of set.channels()) if (c.v.length === 2 && c.count) return c;
+            return null;
         }
 
         // Removes the velocity components the holonomic constraints forbid; thermostats call it after acting.
@@ -1031,14 +1070,16 @@
             const kBT = KB * temperature * FORCE_CONV; // amu·(Å/fs)²
             for (let i = 0; i < count; i++) if (fixed[i] && !this._userSets.some(s => s.owns(i))) { vx[i] = 0; vy[i] = 0; }
             for (const set of this.sets) set.initVelocities(kBT, rng);
-            // subtract the free atoms' COM velocity
-            const idx = this._atoms.indices;
+            const carriers = this.sets.flatMap(s => s.channels()).filter(c => c.v.length === 2);
             let px = 0, py = 0, M = 0;
-            for (const i of idx) { px += mass[i] * vx[i]; py += mass[i] * vy[i]; M += mass[i]; }
+            for (const { slot, v: [cx, cy], mass: m } of carriers) {
+                for (const j of slot) { px += m[j] * cx[j]; py += m[j] * cy[j]; M += m[j]; }
+            }
             if (M > 0) {
                 const vcx = px / M, vcy = py / M;
-                for (const i of idx) { vx[i] -= vcx; vy[i] -= vcy; }
+                for (const { slot, v: [cx, cy] } of carriers) for (const j of slot) { cx[j] -= vcx; cy[j] -= vcy; }
             }
+            for (const set of this._userSets) set.afterKick(this);
             this.projectVelocities();
             return this;
         }
@@ -1420,8 +1461,9 @@
             this._cellH = 0;
         }
 
-        // store: ParticleStore
-        build(store, cutoff, width, height) {
+        // store: ParticleStore. A boundary periodic in x or y folds that coordinate into the box, so an atom outside it
+        // (a rigid-body member, which does not wrap on its own) lands in its image's cell.
+        build(store, cutoff, width, height, boundary = null) {
             const nx = Math.max(1, Math.floor(width  / cutoff));
             const ny = Math.max(1, Math.floor(height / cutoff));
             this._nx    = nx;
@@ -1437,10 +1479,12 @@
                 for (let i = 0; i < total; i++) this._cells[i].length = 0;
             }
 
-            const { x, y, count } = store;
+            const { x, y, count } = store, foldX = !!boundary?.periodicX, foldY = !!boundary?.periodicY;
             for (let k = 0; k < count; k++) {
-                const ci = Math.max(0, Math.min(nx - 1, (x[k] / this._cellW) | 0));
-                const cj = Math.max(0, Math.min(ny - 1, (y[k] / this._cellH) | 0));
+                const xk = foldX ? x[k] - width * Math.floor(x[k] / width) : x[k];
+                const yk = foldY ? y[k] - height * Math.floor(y[k] / height) : y[k];
+                const ci = Math.max(0, Math.min(nx - 1, (xk / this._cellW) | 0));
+                const cj = Math.max(0, Math.min(ny - 1, (yk / this._cellH) | 0));
                 this._cells[cj * nx + ci].push(k);
             }
         }
@@ -1593,7 +1637,7 @@
             for (let k = 0; k < count; k++) { this._ref[2 * k] = x[k]; this._ref[2 * k + 1] = y[k]; }
 
             let n = 0;
-            this._grid.build(store, rl, sim.width, sim.height);
+            this._grid.build(store, rl, sim.width, sim.height, bc);
             this._grid.forEachPair(count, (i, j) => {
                 let dx = x[i] - x[j];
                 let dy = y[i] - y[j];
@@ -1632,7 +1676,7 @@
             const periodic = bc?.isPeriodic ?? false;
             const typeOf   = this._types(store);
             let   pe       = 0;
-            this._grid.build(store, maxRc, sim.width, sim.height);
+            this._grid.build(store, maxRc, sim.width, sim.height, bc);
             this._grid.forEachPair(count, (i, j) => {
                 const ti = typeOf[i]; if (ti < 0) return;
                 const tj = typeOf[j]; if (tj < 0) return;
@@ -1690,7 +1734,7 @@
                 return;
             }
 
-            this._grid.build(store, maxRc, sim.width, sim.height);
+            this._grid.build(store, maxRc, sim.width, sim.height, bc);
             this._grid.forEachPair(count, pair, periodic);
         }
     }
@@ -1930,6 +1974,21 @@
         }
     }
 
+    // v folded into [0, L): unchanged when already inside, and 0 if rounding lands on L
+    function wrapCoordinate(v, L) {
+        if (v >= 0 && v < L) return v;
+        const r = v % L + (v < 0 ? L : 0);
+        return r < L || r !== r ? r : 0;
+    }
+
+    // Pair loops take one image of each pair, which misses the second one when a periodic length is under twice the cutoff.
+    function checkCutoff(sim, rc, who) {
+        const bc = sim.boundary, periodic = bc?.isPeriodic ?? false;
+        if (((bc?.periodicX ?? periodic) && rc > sim.width / 2) || ((bc?.periodicY ?? periodic) && rc > sim.height / 2)) {
+            throw new RangeError(`${who}: the cutoff (${rc} Å) must be at most half of each periodic box length (${sim.width} x ${sim.height} Å)`);
+        }
+    }
+
     // Real-space Coulomb pairs within kernel.rc for any Simulation, through a cell list and the boundary's minimum
     // image (needs rc below half of each periodic box length). exclude(i, j) marks pairs left out of the real-space
     // sum; with a kernel that has exclusion tables (EwaldKernel) they get its correction instead, which assumes
@@ -1961,6 +2020,7 @@
         _pairs(store, sim, visit) {
             const { x, y, charge, count } = store, { rc2 } = this.kernel, bc = sim.boundary;
             const rc = this.kernel.rc, W = sim.width, H = sim.height;
+            checkCutoff(sim, rc, 'CoulombPairForce');
             const nx = Math.max(1, Math.floor(W / rc)), ny = Math.max(1, Math.floor(H / rc));
             const exclude = this.exclude, corrected = !!this.kernel.exclusionFOverR, special = this._special, wc = this._coul, wl = this._lj;
             const check = (i, j) => {
@@ -2058,7 +2118,8 @@
     class CSVRThermostat extends Thermostat {
         constructor({ tau = 100, partition = 'channel', ...options } = {}) {
             super(options);
-            this.conservesMomentum = partition === 'all';
+            this.conservesMomentum = true;
+            this.perChannel = partition === 'channel';
             if (!(tau > 0)) throw new RangeError('CSVRThermostat: tau must be positive');
             if (partition !== 'channel' && partition !== 'all') throw new RangeError(`CSVRThermostat: partition must be 'channel' or 'all', got ${partition}`);
             this.tau = tau;
@@ -2502,7 +2563,8 @@
             let n = 0;
             for (let i = 0; i < count; i++) {
                 if (ljType[i] < 0 && charge[i] === 0 && !alwaysCharged[i]) continue;
-                const c = Math.min(nx - 1, Math.max(0, (x[i] / cw) | 0)) * ny + Math.min(ny - 1, Math.max(0, (y[i] / ch) | 0));
+                const xi = px ? x[i] - W * Math.floor(x[i] / W) : x[i];
+                const c = Math.min(nx - 1, Math.max(0, (xi / cw) | 0)) * ny + Math.min(ny - 1, Math.max(0, (y[i] / ch) | 0));
                 cellOf[i] = c;
                 cstart[c + 1]++;
                 n++;
@@ -3461,6 +3523,7 @@
             const { nActive: n, active: gold, coulomb, _rowStart } = this;
             const rc2 = coulomb.rc2, H = sim.height;
             const bc = sim.boundary, wrap = bc?.isPeriodic ?? false;
+            checkCutoff(sim, coulomb.rc, 'ConstantPotential');
             let cols = this._cols, vals = this._vals, nnz = 0;
             for (let a = 0; a < n; a++) {
                 _rowStart[a] = nnz;
@@ -3638,7 +3701,8 @@
         },
     });
 
-    // Shifted-force LJ (the exact derivative of U(r) - U(rc) + fc (r^2 - rc^2) / 2, as LAMMPS lj/smooth/linear) and Coulomb
+    // Shifted-force LJ (the exact derivative of U(r) - U(rc) + fc (r^2 - rc^2) / 2, with fc the force over r at rc; LAMMPS
+    // lj/smooth/linear shifts the force itself, so the two differ by a few percent inside the cutoff) and Coulomb
     // on one PackedPairForce, which needs a box periodic in y and leaves out pairs within a rigid molecule; species with no
     // epsilon and sigma carry no LJ site. Pairs between two frozen atoms are skipped.
     function packedPair(style, params, { sim, species, pairs, neighbor, checkCutoff, frozen, charged, molecules, weights, bonded }, makeKernel) {
@@ -3699,6 +3763,7 @@
         },
         make({ left, right, planeLeft, planeRight, ...rest }, { sim, rng, coulomb, kspace, field }) {
             if (!coulomb) throw new RangeError("createSystem fix 'electrode/conp': needs a pair style with Coulomb");
+            if (kspace && !field) throw new RangeError("createSystem fix 'electrode/conp': with kspace it needs the efield fix, which sets the potential drop across the periodic x boundary; without it the electrodes also face each other across that boundary");
             const indices = name => {
                 const g = sim.groups.get(name);
                 if (!g) throw new RangeError(`createSystem fix 'electrode/conp': unknown group '${name}'`);
@@ -3934,6 +3999,7 @@
             this.indices = indices;
             this.x0      = null;
             this.y0      = null;
+            this.xu      = null;
             this.yu      = null;
             this.M       = 0;
         }
@@ -3942,12 +4008,14 @@
             const n = this.indices.length;
             this.x0 = new Float64Array(n);
             this.y0 = new Float64Array(n);
+            this.xu = new Float64Array(n);
             this.yu = new Float64Array(n);
             this.M  = 0;
             for (let k = 0; k < n; k++) {
                 const i = this.indices[k];
                 this.x0[k] = store.x[i];
                 this.y0[k] = store.y[i];
+                this.xu[k] = store.x[i];
                 this.yu[k] = store.y[i];
                 if (!store.fixed[i]) this.M += store.mass[i];
             }
@@ -3960,11 +4028,12 @@
                 const i = this.indices[k];
                 if (store.fixed[i]) continue;
                 const m = store.mass[i];
-                let ddy = store.y[i] - this.yu[k];
-                if (sim.boundary.isPeriodic) ddy = sim.boundary.minImage(0, ddy, sim)[1];
+                let ddx = store.x[i] - this.xu[k], ddy = store.y[i] - this.yu[k];
+                if (sim.boundary.isPeriodic) [ddx, ddy] = sim.boundary.minImage(ddx, ddy, sim);
+                this.xu[k] += ddx;
                 this.yu[k] += ddy;
                 this.M += m;
-                dx += m * (store.x[i] - this.x0[k]);
+                dx += m * (this.xu[k] - this.x0[k]);
                 dy += m * (this.yu[k] - this.y0[k]);
                 px += m * store.vx[i];
                 py += m * store.vy[i];
@@ -3990,6 +4059,7 @@
                 store.x[i] -= dx;
                 store.y[i] -= dy;
                 if (sim.boundary.isPeriodic) sim.boundary.applyPosition(store, i, sim);
+                this.xu[k] -= dx;
                 this.yu[k] -= dy;
                 store.vx[i] -= vcx;
                 store.vy[i] -= vcy;
@@ -4005,6 +4075,7 @@
             if (this.x0) {
                 this.x0 = Float64Array.from(kept, k => this.x0[k]);
                 this.y0 = Float64Array.from(kept, k => this.y0[k]);
+                this.xu = Float64Array.from(kept, k => this.xu[k]);
                 this.yu = Float64Array.from(kept, k => this.yu[k]);
             }
         }
@@ -4014,6 +4085,7 @@
             for (let k = 0; k < this.indices.length; k++) {
                 this.x0[k] *= sx;
                 this.y0[k] *= sy;
+                this.xu[k] *= sx;
                 this.yu[k] *= sy;
             }
         }
@@ -4420,13 +4492,6 @@
         }
     }
 
-    // v folded into [0, L): unchanged when already inside, and 0 if rounding lands on L
-    function wrapCoordinate(v, L) {
-        if (v >= 0 && v < L) return v;
-        const r = v % L + (v < 0 ? L : 0);
-        return r < L || r !== r ? r : 0;
-    }
-
     const grow = (a, n) => { const b = new a.constructor(n); b.set(a); return b; };
 
     // Planar rigid bodies, as HOOMD's central-particle bodies: each body is a centre (x, y), an angle theta and their
@@ -4823,8 +4888,11 @@
         sim.initVelocities(temperature, seed === undefined ? sim.rng : createRng(seed));
         const t = sim.units.toInternal('temperature', sim.temperature());
         if (t <= 0) return;
-        const s = Math.sqrt(temperature / t), { vx, vy, count } = sim.store;
-        for (let i = 0; i < count; i++) { vx[i] *= s; vy[i] *= s; }
+        const s = Math.sqrt(temperature / t);
+        for (const set of sim.sets) {
+            for (const { slot, v } of set.channels()) for (const comp of v) for (const j of slot) comp[j] *= s;
+            set.afterKick(sim);
+        }
     }
 
     // Converts every dimensioned number of an input from its units style to the internal real units, once, using the
@@ -5635,6 +5703,7 @@
         }
 
         _forEachPair(store, sim, pair) {
+            checkCutoff(sim, this.rc, 'ScreenedCoulomb2DForce');
             const { x, y, charge, count } = store;
             const sites = this.sites;
             sites.length = 0;
@@ -7363,7 +7432,8 @@
     }
 
     // Harmonic spring between explicitly bonded particle index pairs.
-    // bonds: [[i, j, restLength?], ...]  - restLength defaults to current distance at construction
+    // bonds: [[i, j, restLength?], ...]  - an omitted restLength is the current distance when calibrate() runs, and until then
+    // the bond exerts no force
     // Includes optional velocity damping along the bond axis to prevent oscillation.
     class SpringForce extends Force {
         constructor({ bonds = [], stiffness = 0.1, damping = 0.02 } = {}) {

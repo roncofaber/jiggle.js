@@ -1,3 +1,4 @@
+import { checkCutoff } from '../boundary/wrap.js';
 import { KB } from '../utils/units.js';
 import { createRng } from '../utils/random.js';
 import { reciprocalPairTable } from '../kspace/ewald2d.js';
@@ -459,6 +460,7 @@ export class ConstantPotential extends Force {
         const { nActive: n, active: gold, coulomb, _rowStart } = this;
         const rc2 = coulomb.rc2, H = sim.height;
         const bc = sim.boundary, wrap = bc?.isPeriodic ?? false;
+        checkCutoff(sim, coulomb.rc, 'ConstantPotential');
         let cols = this._cols, vals = this._vals, nnz = 0;
         for (let a = 0; a < n; a++) {
             _rowStart[a] = nnz;

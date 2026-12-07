@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createElectrodeSlab, KB, FORCE_CONV, KCAL_PER_VOLT } from '../src/index.js';
 import { ELECTRODE_FF } from '../src/scenes/forcefields.js';
 
-const BOX = { width: 90, height: 36 };
+const BOX = { width: 90, height: 48 };
 const stepsFor = ps => Math.round(ps * 1000 / 0.75);
 
 // Fixed random input keeps finite-time physics thresholds reproducible.
@@ -69,7 +69,7 @@ function positiveScreening() {
     if (screeningExperiment) return screeningExperiment;
     randomState = 1;
     const scene = createElectrodeSlab({
-        width: 60, height: 30, charge: 0.5, gamma: 0.001,
+        width: 60, height: 48, charge: 0.5, gamma: 0.001,
         electrodeMode: 'anchored', pairsPerWater: 1 / 6,
     });
     scene.relax();

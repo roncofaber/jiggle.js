@@ -1,3 +1,4 @@
+import { checkCutoff } from '../boundary/wrap.js';
 import { besselK0, besselK1 } from '../utils/bessel.js';
 import { Force } from '../force/Force.js';
 
@@ -46,6 +47,7 @@ export class ScreenedCoulomb2DForce extends Force {
     }
 
     _forEachPair(store, sim, pair) {
+        checkCutoff(sim, this.rc, 'ScreenedCoulomb2DForce');
         const { x, y, charge, count } = store;
         const sites = this.sites;
         sites.length = 0;

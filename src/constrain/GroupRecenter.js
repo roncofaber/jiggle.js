@@ -11,6 +11,7 @@ export class GroupRecenter extends Constraint {
         this.indices = indices;
         this.x0      = null;
         this.y0      = null;
+        this.xu      = null;
         this.yu      = null;
         this.M       = 0;
     }
@@ -19,12 +20,14 @@ export class GroupRecenter extends Constraint {
         const n = this.indices.length;
         this.x0 = new Float64Array(n);
         this.y0 = new Float64Array(n);
+        this.xu = new Float64Array(n);
         this.yu = new Float64Array(n);
         this.M  = 0;
         for (let k = 0; k < n; k++) {
             const i = this.indices[k];
             this.x0[k] = store.x[i];
             this.y0[k] = store.y[i];
+            this.xu[k] = store.x[i];
             this.yu[k] = store.y[i];
             if (!store.fixed[i]) this.M += store.mass[i];
         }
@@ -37,11 +40,12 @@ export class GroupRecenter extends Constraint {
             const i = this.indices[k];
             if (store.fixed[i]) continue;
             const m = store.mass[i];
-            let ddy = store.y[i] - this.yu[k];
-            if (sim.boundary.isPeriodic) ddy = sim.boundary.minImage(0, ddy, sim)[1];
+            let ddx = store.x[i] - this.xu[k], ddy = store.y[i] - this.yu[k];
+            if (sim.boundary.isPeriodic) [ddx, ddy] = sim.boundary.minImage(ddx, ddy, sim);
+            this.xu[k] += ddx;
             this.yu[k] += ddy;
             this.M += m;
-            dx += m * (store.x[i] - this.x0[k]);
+            dx += m * (this.xu[k] - this.x0[k]);
             dy += m * (this.yu[k] - this.y0[k]);
             px += m * store.vx[i];
             py += m * store.vy[i];
@@ -67,6 +71,7 @@ export class GroupRecenter extends Constraint {
             store.x[i] -= dx;
             store.y[i] -= dy;
             if (sim.boundary.isPeriodic) sim.boundary.applyPosition(store, i, sim);
+            this.xu[k] -= dx;
             this.yu[k] -= dy;
             store.vx[i] -= vcx;
             store.vy[i] -= vcy;
@@ -82,6 +87,7 @@ export class GroupRecenter extends Constraint {
         if (this.x0) {
             this.x0 = Float64Array.from(kept, k => this.x0[k]);
             this.y0 = Float64Array.from(kept, k => this.y0[k]);
+            this.xu = Float64Array.from(kept, k => this.xu[k]);
             this.yu = Float64Array.from(kept, k => this.yu[k]);
         }
     }
@@ -91,6 +97,7 @@ export class GroupRecenter extends Constraint {
         for (let k = 0; k < this.indices.length; k++) {
             this.x0[k] *= sx;
             this.y0[k] *= sy;
+            this.xu[k] *= sx;
             this.yu[k] *= sy;
         }
     }

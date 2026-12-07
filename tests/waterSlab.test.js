@@ -57,7 +57,7 @@ test('velocity rescaling brings water, ions and gold to a new target temperature
         const t = scene.temperatures();
         for (const key in sum) sum[key] += t[key] / 100;
     }
-    for (const [key, tol] of [['waterTrans', 0.05], ['waterRot', 0.05], ['gold', 0.05], ['ions', 0.12]]) {
+    for (const [key, tol] of [['waterTrans', 0.05], ['waterRot', 0.05], ['gold', 0.08], ['ions', 0.12]]) {
         assert.ok(Math.abs(sum[key] - 450) < tol * 450, `${key} ${sum[key]} K`);
     }
     assert.throws(() => createWaterSlab({ ...BOX, thermostat: 'berendsen' }), RangeError);

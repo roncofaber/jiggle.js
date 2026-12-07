@@ -21,7 +21,7 @@ function slabStart() {
     return JSON.parse(JSON.stringify(source.exportState()));
 }
 
-const ELECTRODE = { width: 60, height: 30, seed: 7, gamma: 0 };
+const ELECTRODE = { width: 60, height: 48, seed: 7, gamma: 0 };
 const ARGON = { Ar: { mass: 39.95, epsilon: 0.238, sigma: 3.4 } };
 
 // name: () => a scene (anything with sim, optionally step), or { scene, before(k) } to act before step k

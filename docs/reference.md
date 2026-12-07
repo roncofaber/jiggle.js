@@ -47,14 +47,14 @@ A `fromMixture` group takes `species`, `count`, `radius` (or `radiusMin` and `ra
 | `sim.hooks` | `{ postForce: [], endOfStep: [] }`, functions called with `sim` |
 | `sim.addParticle(desc)` / `removeParticle(index)` | O(1) removal |
 | `sim.temperature()` | Instantaneous temperature, `2 KE / (dof kB)`, in the units style (K for real) |
-| `sim.degreesOfFreedom(group?)` | Two per free atom and three per planar rigid body, less those the constraints remove, less two when the box is periodic in x and y, nothing is fixed and every thermostat conserves momentum |
+| `sim.degreesOfFreedom(group?)` | Two per free atom and three per planar rigid body, less those the constraints remove and those of the total momentum: two when the box is periodic in x and y, every atom is free or in a body and every thermostat conserves momentum, or with `zeroCOMVelocity` two (three in a box with no periodic direction) |
 | `sim.initVelocities(temperature)` | Chainable Maxwell-Boltzmann velocity initialization in K |
 | `sim.kineticEnergy()` | Total kinetic energy in amu Å²/fs², the integrator's internal units |
 | `sim.energy()` | `{ kinetic, potential, total, heat, work, conserved, epoch }` in the units style (kcal/mol for real): the potential sums `potentialEnergy(store, sim)` of every enabled force that has one; see [the ledger](#energy-ledger) |
 | `sim.timeFs` | Simulated time in fs, advanced by every step |
 | `sim.particleCount` | Live particle count |
 | `sim.store` | Structure-of-arrays backing store; `store.addProperty(name, { type, value })` adds a per-atom array at `store.properties[name]` |
-| `sim.zeroCOMVelocity` | Subtract COM drift each step (off by default; meaningless with periodic boundaries) |
+| `sim.zeroCOMVelocity` | Subtract the free atoms' COM velocity each step, and their rotation about the COM in a box with no periodic direction (off by default) |
 | `sim.dt`, `sim.maxSpeed`, `sim.width`, `sim.height`, `sim.boundary` | The constructor options, as properties |
 | `sim.units` | The units style's converter (`style`, `toInternal(dim, v)`, `toUser(dim, v)`, `label(dim)`); the store and `dt` stay in real units |
 | `sim.rng` | Random source of `initVelocities` and the `from*` initialisers |
@@ -145,7 +145,7 @@ Mixing: `σ_AB = (σ_A + σ_B) / 2`, `ε_AB = √(ε_A × ε_B)`.
 
 #### ScreenedCoulomb2DForce
 
-Two-dimensional screened Coulomb interactions between particles with nonzero `charge`: `U = coupling * qi * qj * K0(r / lambda)`. Charges are in e, energies in kcal/mol, and distances in Å. The force uses a shifted-force cutoff at `rcMult * lambda`, where both force and energy go smoothly to zero. Runtime charge changes are used on the next `apply()`.
+Two-dimensional screened Coulomb interactions between particles with nonzero `charge`: `U = coupling * qi * qj * K0(r / lambda)`. Charges are in e, energies in kcal/mol, and distances in Å. The force uses a shifted-force cutoff at `rcMult * lambda`, where both force and energy go smoothly to zero; a box periodic in a direction must be at least twice the cutoff long in it, or `apply()` throws. Runtime charge changes are used on the next `apply()`.
 
 ```js
 const coulomb = new ScreenedCoulomb2DForce({ coupling: 2.0, lambda: 6.0 });

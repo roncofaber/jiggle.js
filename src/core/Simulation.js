@@ -220,8 +220,13 @@ export class Simulation {
         const owned = new Uint8Array(store.count);
         for (const set of this._userSets) for (let i = 0; i < store.count; i++) if (set.owns(i)) owned[i] = 1;
         const free = [];
-        for (let i = 0; i < store.count; i++) if (!store.fixed[i] && !store.kinematic[i] && !owned[i]) free.push(i);
+        let integrated = 0;
+        for (let i = 0; i < store.count; i++) {
+            if (owned[i]) integrated++;
+            else if (!store.fixed[i] && !store.kinematic[i]) { free.push(i); integrated++; }
+        }
         this._atoms = new AtomSet(store, free);
+        this._everyAtomIntegrated = integrated === store.count;
         this.sets = [this._atoms, ...this._userSets];
         // Bodies added since the last refresh have their members placed
         for (const set of this._userSets) { set.afterDrift(this); set.afterKick(this); }
@@ -241,7 +246,8 @@ export class Simulation {
         this._forcesStale = false;
     }
 
-    // Subtracts the centre-of-mass velocity and the rigid rotation about the centre of mass of the free atoms.
+    // Subtracts the centre-of-mass velocity of the free atoms and, in a box with no periodic direction, their rigid
+    // rotation about the centre of mass.
     removeDrift() {
         const { x, y, vx, vy, mass } = this.store, idx = this._atoms?.indices ?? [];
         if (!idx.length) return;
@@ -249,6 +255,7 @@ export class Simulation {
         for (const i of idx) { px += mass[i] * vx[i]; py += mass[i] * vy[i]; M += mass[i]; }
         const vcx = px / M, vcy = py / M;
         for (const i of idx) { vx[i] -= vcx; vy[i] -= vcy; }
+        if (this.boundary?.periodicX || this.boundary?.periodicY) return;
         let comX = 0, comY = 0;
         for (const i of idx) { comX += mass[i] * x[i]; comY += mass[i] * y[i]; }
         comX /= M; comY /= M;
@@ -342,15 +349,27 @@ export class Simulation {
         return n;
     }
 
-    // 2 when the total momentum is conserved: every atom free in a fully periodic box, no thermostat that kicks
-    // atoms independently or acts on part of them, and nothing recentred.
+    // The degrees of freedom the total momentum takes: those zeroCOMVelocity removes (2, and 1 more for the rotation
+    // in a box with no periodic direction), else 2 when the momentum is conserved: every atom free or in a rigid body
+    // in a fully periodic box, no thermostat that kicks atoms independently, acts on part of them or scales the
+    // translations of free atoms and bodies apart, and nothing recentred.
     momentumDof() {
         this.refresh();
-        const n = this._atoms.indices.length, bc = this.boundary;
-        const conserved = bc?.periodicX && bc?.periodicY && n === this.store.count && n > 1
-            && this.thermostats.every(t => t.enabled === false || (t.conservesMomentum && t.group === null))
+        const bc = this.boundary;
+        if (this.zeroCOMVelocity && this._atoms.indices.length > 1) return bc?.periodicX || bc?.periodicY ? 2 : 3;
+        const carriers = this.sets.flatMap(s => s.channels()).filter(c => c.v.length === 2 && c.count);
+        const n = carriers.reduce((k, c) => k + c.count, 0);
+        const conserved = bc?.periodicX && bc?.periodicY && this._everyAtomIntegrated && n > 1
+            && this.thermostats.every(t => t.enabled === false || (t.conservesMomentum && t.group === null && !(t.perChannel && carriers.length > 1)))
             && this.constraints.every(c => c.holonomic !== false);
         return conserved ? 2 : 0;
+    }
+
+    // The channel the momentum degrees of freedom are taken from: the first that carries translations.
+    momentumChannel() {
+        this.refresh();
+        for (const set of this.sets) for (const c of set.channels()) if (c.v.length === 2 && c.count) return c;
+        return null;
     }
 
     // Removes the velocity components the holonomic constraints forbid; thermostats call it after acting.
@@ -374,14 +393,16 @@ export class Simulation {
         const kBT = KB * temperature * FORCE_CONV; // amu·(Å/fs)²
         for (let i = 0; i < count; i++) if (fixed[i] && !this._userSets.some(s => s.owns(i))) { vx[i] = 0; vy[i] = 0; }
         for (const set of this.sets) set.initVelocities(kBT, rng);
-        // subtract the free atoms' COM velocity
-        const idx = this._atoms.indices;
+        const carriers = this.sets.flatMap(s => s.channels()).filter(c => c.v.length === 2);
         let px = 0, py = 0, M = 0;
-        for (const i of idx) { px += mass[i] * vx[i]; py += mass[i] * vy[i]; M += mass[i]; }
+        for (const { slot, v: [cx, cy], mass: m } of carriers) {
+            for (const j of slot) { px += m[j] * cx[j]; py += m[j] * cy[j]; M += m[j]; }
+        }
         if (M > 0) {
             const vcx = px / M, vcy = py / M;
-            for (const i of idx) { vx[i] -= vcx; vy[i] -= vcy; }
+            for (const { slot, v: [cx, cy] } of carriers) for (const j of slot) { cx[j] -= vcx; cy[j] -= vcy; }
         }
+        for (const set of this._userSets) set.afterKick(this);
         this.projectVelocities();
         return this;
     }

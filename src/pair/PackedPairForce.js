@@ -107,7 +107,8 @@ export class PackedPairForce extends Force {
         let n = 0;
         for (let i = 0; i < count; i++) {
             if (ljType[i] < 0 && charge[i] === 0 && !alwaysCharged[i]) continue;
-            const c = Math.min(nx - 1, Math.max(0, (x[i] / cw) | 0)) * ny + Math.min(ny - 1, Math.max(0, (y[i] / ch) | 0));
+            const xi = px ? x[i] - W * Math.floor(x[i] / W) : x[i];
+            const c = Math.min(nx - 1, Math.max(0, (xi / cw) | 0)) * ny + Math.min(ny - 1, Math.max(0, (y[i] / ch) | 0));
             cellOf[i] = c;
             cstart[c + 1]++;
             n++;

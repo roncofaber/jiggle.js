@@ -2,9 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     Simulation, ParticleStore, CellGrid, LJForce, LangevinThermostat, BerendsenThermostat,
-    NoseHooverChainThermostat, CSVRThermostat, RegionalCSVRThermostat, AndersenThermostat, PeriodicBoundary, SlabBoundary, AbsorbingBoundary, MouseForce, MorseForce, KB, FORCE_CONV,
+    NoseHooverChainThermostat, CSVRThermostat, RegionalCSVRThermostat, AndersenThermostat, PeriodicBoundary, SlabBoundary, AbsorbingBoundary, ReflectiveBoundary, MouseForce, MorseForce, KB, FORCE_CONV,
     createSystem, createRng, KinematicSite, VelocityVerletIntegrator,
 } from '../src/index.js';
+import { xoshiro128ss } from '../src/utils/random.js';
 
 const originalRandom = Math.random;
 let randomState = 0;
@@ -407,6 +408,27 @@ test('temperature leaves out the conserved momentum only in a fully periodic box
     assert.equal(KB, 0.0019872067);
 });
 
+test('a CSVR thermostat over every free atom keeps their conserved momentum out of the temperature', () => {
+    const sim = new Simulation({ count: 0, width: 50, height: 50, boundary: new PeriodicBoundary() });
+    for (let i = 0; i < 4; i++) sim.store.add({ x: 10 * i + 5, y: 5, mass: 2 });
+    sim.addThermostat(new CSVRThermostat({ temperature: 300 }));
+    assert.equal(sim.degreesOfFreedom(), 6);
+});
+
+test('drift removal takes its degrees of freedom out of the temperature and keeps rotation in a periodic box', () => {
+    const make = boundary => {
+        const sim = new Simulation({ count: 0, width: 50, height: 50, boundary });
+        for (let i = 0; i < 4; i++) sim.store.add({ x: 20 + 10 * (i % 2), y: 20 + 10 * (i >> 1), mass: 2, vx: i >> 1 ? 0.01 : -0.01, vy: i % 2 ? 0.01 : -0.01 });
+        sim.zeroCOMVelocity = true;
+        return sim;
+    };
+    assert.equal(make(new ReflectiveBoundary()).degreesOfFreedom(), 5);
+    const periodic = make(new PeriodicBoundary());
+    assert.equal(periodic.degreesOfFreedom(), 6);
+    periodic.removeDrift();
+    assert.deepEqual([...periodic.store.vx.subarray(0, 4)], [-0.01, -0.01, 0.01, 0.01]);
+});
+
 test('the first step kicks with the forces at the starting positions', () => {
     const sim = new Simulation({ count: 0, width: 100, height: 100, dt: 2 });
     sim.addParticle({ x: 50, y: 50, mass: 40, species: 'Ar' }).addParticle({ x: 53.2, y: 50, mass: 40, species: 'Ar' });
@@ -472,6 +494,7 @@ test('Langevin keeps an ideal gas at temperature', () => {
 
 test('heat tallies the energy the thermostat exchanged', () => {
     const sim = argonFluid({ fixes: [{ style: 'langevin', temperature: 300, damp: 100 }] });
+    sim.initVelocities(50);
     const c0 = sim.energy().conserved;
     let kin = 0;
     for (let k = 0; k < 2000; k++) { sim.step(); kin += sim.energy().kinetic; }
@@ -650,4 +673,9 @@ test('relax runs damped steps and restores everything, even when a step throws',
     sim.hooks.postForce.push(() => { if (++calls === 10) throw new Error('boom'); });
     assert.throws(() => sim.relax({ steps: 50 }), /boom/);
     assert.deepEqual(state(), before);
+});
+
+test('the generator is xoshiro128**, of period 2^128 - 1', () => {
+    const next = xoshiro128ss(1, 2, 3, 4);
+    assert.deepEqual(Array.from({ length: 6 }, next), [11520, 0, 5927040, 70819200, 2031721883, 1637235492]);
 });

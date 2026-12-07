@@ -10,8 +10,9 @@ export class CellGrid {
         this._cellH = 0;
     }
 
-    // store: ParticleStore
-    build(store, cutoff, width, height) {
+    // store: ParticleStore. A boundary periodic in x or y folds that coordinate into the box, so an atom outside it
+    // (a rigid-body member, which does not wrap on its own) lands in its image's cell.
+    build(store, cutoff, width, height, boundary = null) {
         const nx = Math.max(1, Math.floor(width  / cutoff));
         const ny = Math.max(1, Math.floor(height / cutoff));
         this._nx    = nx;
@@ -27,10 +28,12 @@ export class CellGrid {
             for (let i = 0; i < total; i++) this._cells[i].length = 0;
         }
 
-        const { x, y, count } = store;
+        const { x, y, count } = store, foldX = !!boundary?.periodicX, foldY = !!boundary?.periodicY;
         for (let k = 0; k < count; k++) {
-            const ci = Math.max(0, Math.min(nx - 1, (x[k] / this._cellW) | 0));
-            const cj = Math.max(0, Math.min(ny - 1, (y[k] / this._cellH) | 0));
+            const xk = foldX ? x[k] - width * Math.floor(x[k] / width) : x[k];
+            const yk = foldY ? y[k] - height * Math.floor(y[k] / height) : y[k];
+            const ci = Math.max(0, Math.min(nx - 1, (xk / this._cellW) | 0));
+            const cj = Math.max(0, Math.min(ny - 1, (yk / this._cellH) | 0));
             this._cells[cj * nx + ci].push(k);
         }
     }

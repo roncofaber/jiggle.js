@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { besselK0, besselK1 } from '../src/utils/bessel.js';
-import { Simulation, ScreenedCoulomb2DForce } from '../src/index.js';
+import { Simulation, ScreenedCoulomb2DForce, CoulombPairForce, DSFKernel, createElectrodeSlab } from '../src/index.js';
 
 test('besselK0/K1 match reference values', () => {
     const values = [
@@ -102,7 +102,7 @@ test('charge change applies on the next apply()', () => {
 });
 
 test('fewer than 3 y-cells: same forces as all-pairs', () => {
-    const sim = new Simulation({ count: 0, width: 100, height: 30 });
+    const sim = new Simulation({ count: 0, width: 100, height: 60 });
     sim.store.add({ x: 25, y: 3, charge: 1 });
     sim.store.add({ x: 37, y: 27, charge: -0.5 });
     sim.store.add({ x: 64, y: 16, charge: 0.75 });
@@ -125,4 +125,13 @@ test('fewer than 3 y-cells: same forces as all-pairs', () => {
         assert.ok(Math.abs(sim.store.fx[i] - expected[2 * i]) < 1e-5);
         assert.ok(Math.abs(sim.store.fy[i] - expected[2 * i + 1]) < 1e-5);
     }
+});
+
+test('a cutoff above half a periodic box length is refused, since the pairs would miss their second image', () => {
+    const sim = new Simulation({ count: 0, width: 100, height: 36 });
+    sim.store.add({ x: 30, y: 5, charge: 1 });
+    sim.store.add({ x: 32, y: 30, charge: -1 });
+    assert.throws(() => new ScreenedCoulomb2DForce({ coupling: 2, lambda: 6 }).apply(sim.store, sim), /half/);
+    assert.throws(() => new CoulombPairForce({ kernel: new DSFKernel({ cutoff: 20 }) }).apply(sim.store, sim), /half/);
+    assert.throws(() => createElectrodeSlab({ width: 90, height: 36, chargeMode: 'potential' }), /half/);
 });

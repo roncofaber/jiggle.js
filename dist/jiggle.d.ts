@@ -288,6 +288,8 @@ export abstract class Thermostat {
     enabled: boolean;
     tallies: boolean;
     conservesMomentum: boolean;
+    /** Scales each channel by its own factor, so it conserves the total momentum only when one channel carries translations. */
+    perChannel?: boolean;
     abstract apply(channels: Channel[], dt: number, sim: Simulation): void;
     run(sim: Simulation): void;
     /** Energy stored in the thermostat's own variables, kcal/mol. */

@@ -54,7 +54,8 @@ registerPairStyle('lj/cut/coul/dsf', {
     },
 });
 
-// Shifted-force LJ (the exact derivative of U(r) - U(rc) + fc (r^2 - rc^2) / 2, as LAMMPS lj/smooth/linear) and Coulomb
+// Shifted-force LJ (the exact derivative of U(r) - U(rc) + fc (r^2 - rc^2) / 2, with fc the force over r at rc; LAMMPS
+// lj/smooth/linear shifts the force itself, so the two differ by a few percent inside the cutoff) and Coulomb
 // on one PackedPairForce, which needs a box periodic in y and leaves out pairs within a rigid molecule; species with no
 // epsilon and sigma carry no LJ site. Pairs between two frozen atoms are skipped.
 function packedPair(style, params, { sim, species, pairs, neighbor, checkCutoff, frozen, charged, molecules, weights, bonded }, makeKernel) {
@@ -115,6 +116,7 @@ registerFixStyle('electrode/conp', {
     },
     make({ left, right, planeLeft, planeRight, ...rest }, { sim, rng, coulomb, kspace, field }) {
         if (!coulomb) throw new RangeError("createSystem fix 'electrode/conp': needs a pair style with Coulomb");
+        if (kspace && !field) throw new RangeError("createSystem fix 'electrode/conp': with kspace it needs the efield fix, which sets the potential drop across the periodic x boundary; without it the electrodes also face each other across that boundary");
         const indices = name => {
             const g = sim.groups.get(name);
             if (!g) throw new RangeError(`createSystem fix 'electrode/conp': unknown group '${name}'`);

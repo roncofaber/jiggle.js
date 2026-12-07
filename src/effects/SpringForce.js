@@ -1,7 +1,8 @@
 import { Force } from '../force/Force.js';
 
 // Harmonic spring between explicitly bonded particle index pairs.
-// bonds: [[i, j, restLength?], ...]  - restLength defaults to current distance at construction
+// bonds: [[i, j, restLength?], ...]  - an omitted restLength is the current distance when calibrate() runs, and until then
+// the bond exerts no force
 // Includes optional velocity damping along the bond axis to prevent oscillation.
 export class SpringForce extends Force {
     constructor({ bonds = [], stiffness = 0.1, damping = 0.02 } = {}) {

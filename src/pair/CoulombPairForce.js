@@ -1,3 +1,4 @@
+import { checkCutoff } from '../boundary/wrap.js';
 import { SpecialPairs } from '../core/SpecialPairs.js';
 import { Force } from '../force/Force.js';
 
@@ -32,6 +33,7 @@ export class CoulombPairForce extends Force {
     _pairs(store, sim, visit) {
         const { x, y, charge, count } = store, { rc2 } = this.kernel, bc = sim.boundary;
         const rc = this.kernel.rc, W = sim.width, H = sim.height;
+        checkCutoff(sim, rc, 'CoulombPairForce');
         const nx = Math.max(1, Math.floor(W / rc)), ny = Math.max(1, Math.floor(H / rc));
         const exclude = this.exclude, corrected = !!this.kernel.exclusionFOverR, special = this._special, wc = this._coul, wl = this._lj;
         const check = (i, j) => {

@@ -33,27 +33,28 @@ test('GroupRecenter holds the COM within 1e-6 Å over 10^4 steps', () => {
     }
 });
 
-test('GroupRecenter is not fooled by the periodic y boundary', () => {
-    const H = 20;
-    const sim = new Simulation({ count: 0, width: 40, height: H, dt: 1 });
+test('GroupRecenter is not fooled by the periodic boundaries', () => {
+    const W = 40, H = 20;
+    const sim = new Simulation({ count: 0, width: W, height: H, dt: 1 });
     const indices = [];
-    for (const [x, y] of [[10, H - 1], [12, H - 0.25], [14, 0.25], [16, 1]]) {
+    for (const [x, y] of [[W - 1, H - 1], [W - 0.25, H - 0.25], [0.25, 0.25], [1, 1]]) {
         indices.push(sim.store.add({ x, y }));
     }
+    sim.store.vx[indices[1]] = 0.01;
+    sim.store.vx[indices[0]] = -0.01;
     const recenter = new GroupRecenter({ indices });
     sim.addConstraint(recenter);
     sim.hooks.endOfStep.push(s => { for (const i of indices) s.store.vy[i] += 0.02; });
 
-    const previousY = Array.from({ length: sim.store.count }, (_, i) => sim.store.y[i]);
+    const previous = Array.from({ length: sim.store.count }, (_, i) => [sim.store.x[i], sim.store.y[i]]);
     for (let step = 0; step < 2000; step++) {
         sim.step();
         const offset = recenter.offset(sim.store, sim);
         assert.ok(offset < 1e-6, `COM offset ${offset} Å at step ${step}`);
         for (const i of indices) {
-            const dy = sim.store.y[i] - previousY[i];
-            const jump = sim.boundary.minImage(0, dy, sim)[1];
-            assert.ok(Math.abs(jump) <= 1, `atom ${i} jumped ${jump} Å at step ${step}`);
-            previousY[i] = sim.store.y[i];
+            const jump = Math.hypot(...sim.boundary.minImage(sim.store.x[i] - previous[i][0], sim.store.y[i] - previous[i][1], sim));
+            assert.ok(jump <= 1, `atom ${i} jumped ${jump} Å at step ${step}`);
+            previous[i] = [sim.store.x[i], sim.store.y[i]];
         }
     }
 });

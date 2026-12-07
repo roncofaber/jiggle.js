@@ -203,6 +203,7 @@ test('rigid molecules come from templates and skip their own pairs', () => {
     assert.equal(one.energy().potential, 0);
     const two = createSystem(input([{ template: 'water', x: 10, y: 10 }, { template: 'water', x: 14, y: 10, theta: 1 }], { velocity: { temperature: 300 } }));
     assert.notEqual(two.energy().potential, 0);
+    assert.ok(Math.abs(two.temperature() - 300) < 1e-9, `temperature ${two.temperature()} K`);
     const [set] = two.sets.filter(s => s.constructor.name === 'RigidBodySet');
     assert.equal(set.count, 2);
     assert.ok(Math.abs(set.template.reduce((m, t) => m + t.mass * t.dy, 0)) < 1e-12, 'offsets measured from the centre of mass');
@@ -368,4 +369,10 @@ test('lj/sf/coul/dsf refuses atoms added or removed after the build', () => {
     sim.addParticle({ x: 5, y: 5, species: 'A', mass: 1 });
     assert.throws(() => sim.step(), /added after/);
     assert.throws(() => make().removeParticle(0), /lj\/sf/);
+});
+
+test('electrode/conp with kspace needs the efield fix, or the electrodes would also face each other across x', () => {
+    const periodic = fixes => ({ ...CELL(fixes), boundary: 'p p', pair: { style: 'lj/sf/coul/long', cutoff: 6 }, kspace: { style: 'ewald' } });
+    assert.throws(() => createSystem(periodic([CONP])), /efield/);
+    assert.ok(createSystem(periodic([CONP, { style: 'efield', field: 0.05 }])));
 });

@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Changed
+- Breaking: `ScreenedCoulomb2DForce`, `CoulombPairForce` and `ConstantPotential` throw when a periodic box length is under twice the cutoff, where they missed a pair's second image; the electrode slab needs `height >= 8 * lambda` (48 Å by default).
+- Breaking: `createSystem` refuses `electrode/conp` with `kspace` but no `efield` fix.
+- Breaking: the random generator is xoshiro128** (period 2^128 - 1) with paired Box-Muller Gaussians, so every seeded trajectory differs from 0.24.0.
+- `zeroCOMVelocity` keeps the rotation in a box with a periodic direction, and `degreesOfFreedom()` leaves out the momentum it removes.
+
+### Fixed
+- The default CSVR thermostat (`partition: 'channel'`) leaves the conserved momentum out of the temperature and its target, which ran N/(N-1) warm.
+- Rigid bodies: `initVelocities` and `createSystem`'s `velocity` remove the total momentum of free atoms and bodies and rescale the bodies too, and `degreesOfFreedom()` counts the bodies' conserved momentum in a periodic box.
+- A rigid member past a periodic x edge is placed in its image's cell, so pairs near the cutoff across that edge are no longer missed.
+- `GroupRecenter` unwraps x as well as y in a periodic box.
+- Docs: `lj/sf` is not LAMMPS `lj/smooth/linear`; Coulomb is the 3D 1/r law between in-plane charges; the constant-potential `selfRadius` diagonal with `'ewald'` and `'pppm'`, and the DSF capacitance caveat.
+
 ## [0.24.0] - 2026-12-07
 
 ### Changed

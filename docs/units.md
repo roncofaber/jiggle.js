@@ -23,6 +23,8 @@ The engine works in LAMMPS "real" units only: distance Å, time fs, energy kcal/
 | `KCAL_PER_VOLT` | `23.0605` | kcal/(mol e) per volt, the unit of `potential` in the constant-potential scenes, and kcal/mol per eV |
 | `COULOMB_K` | `332.0637` | Coulomb constant, kcal Å/(mol e²) |
 
+Coulomb is the 3D law, U = `COULOMB_K` qi qj / r, between charges confined to the plane, and the Ewald and PPPM sums are the quasi-2D sums of that potential. `ScreenedCoulomb2DForce` is the exception: a genuinely 2D screened interaction, U = C qi qj K0(r/λ).
+
 ## Units in the scenes
 
 - The water slab and the electrode slab work in real units: Å, fs, amu, kcal/mol, e.
