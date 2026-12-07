@@ -313,10 +313,10 @@ export function createWaterSlab({
     // Pair energy, the electrode self and potentiostat terms, and the cursor's interaction with every site.
     const potentialEnergy = () => {
         const e = pairs.potentialEnergy(store, sim);
-        let u = e.coulomb + e.lj + (cpm ? cpm.energy(store) : 0) + site.potentialEnergy(store, sim);
+        let u = e.coulomb + e.lj + (cpm ? cpm.potentialEnergy(store) : 0) + site.potentialEnergy(store, sim);
         if (kspace) {
             const k = kspace.potentialEnergy(store, sim);
-            u += k.reciprocal + k.self + k.background + field.energy(store, sim);
+            u += k.reciprocal + k.self + k.background + field.potentialEnergy(store, sim);
         }
         return u;
     };

@@ -23,7 +23,7 @@ export class FiniteFieldForce extends Force {
         if (p && p.q) p.fx = (p.fx ?? 0) + p.q * E;
     }
 
-    energy(store, sim) {
+    potentialEnergy(store, sim) {
         const { x, imageX, charge, count } = store, W = sim.width;
         let m = 0;
         for (let i = 0; i < count; i++) if (charge[i] !== 0) m += charge[i] * (x[i] + imageX[i] * W);

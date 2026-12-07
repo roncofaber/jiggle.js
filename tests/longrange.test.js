@@ -229,14 +229,14 @@ test('FiniteFieldForce force is minus the energy gradient', () => {
     const h = 1e-4;
     for (let i = 0; i < store.count; i++) {
         const x0 = store.x[i];
-        store.x[i] = x0 + h; const ep = field.energy(store, sim);
-        store.x[i] = x0 - h; const em = field.energy(store, sim);
+        store.x[i] = x0 + h; const ep = field.potentialEnergy(store, sim);
+        store.x[i] = x0 - h; const em = field.potentialEnergy(store, sim);
         store.x[i] = x0;
         assert.ok(Math.abs(-(ep - em) / (2 * h) - store.fx[i]) < 1e-9 && store.fy[i] === 0, `particle ${i}`);
     }
-    const e0 = field.energy(store, sim);
+    const e0 = field.potentialEnergy(store, sim);
     probe.x += h;
-    assert.ok(Math.abs(-(field.energy(store, sim) - e0) / h - probe.fx) < 1e-9, 'probe');
+    assert.ok(Math.abs(-(field.potentialEnergy(store, sim) - e0) / h - probe.fx) < 1e-9, 'probe');
 });
 
 // One gold slab of 2 x 3 layers continuing through the x boundary of a periodic box, no electrolyte.
@@ -322,4 +322,14 @@ test('PackedPairForce energy keeps matching its force inside the close-contact c
     store.x[1] = 11.4;
     const f = kspaceForces(packed, store, sim);
     assert.ok(rel(-dE, f.fx[1]) < 1e-4, `-dE/dx ${-dE} vs force ${f.fx[1]}`);
+});
+
+test('sim.energy includes the finite field', async () => {
+    const { Simulation, PeriodicBoundary } = await import('../src/index.js');
+    const sim = new Simulation({ width: 30, height: 30, boundary: new PeriodicBoundary() });
+    sim.addParticle({ x: 5, y: 5, mass: 10, charge: 0.6 });
+    sim.addParticle({ x: 20, y: 9, mass: 10, charge: -0.6 });
+    sim.store.imageX[1] = 1;
+    sim.addForce(new FiniteFieldForce({ field: 0.1 }));
+    assert.ok(Math.abs(sim.energy().potential - -0.1 * (0.6 * 5 - 0.6 * (20 + 30))) < 1e-12);
 });

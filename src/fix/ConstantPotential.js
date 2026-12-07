@@ -122,7 +122,7 @@ export class ConstantPotential extends Force {
 
     // Electrostatic energy of the electrode charges beyond the pair terms: self energy, and the work of the potentiostat
     // (-sum q V) at constant potential. Pair energy plus this is conserved when the charges are solved every step.
-    energy(store) {
+    potentialEnergy(store) {
         const { charge } = store;
         // The solver's energy already holds each charge's interaction with its own images, (1/2) madelung q^2.
         const diag = this.kspace ? this._diagLR - this.kspace.madelung : this.diag, volt = this.mode === 'potential' && !this.field;

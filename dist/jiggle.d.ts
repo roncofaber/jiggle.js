@@ -1092,7 +1092,8 @@ export class FiniteFieldForce extends Force {
     field: number;
     probe: { x: number; y: number; q: number; fx?: number; fy?: number } | null;
     apply(store: ParticleStore, sim: Simulation): void;
-    energy(store: ParticleStore, sim: Simulation): number;
+    /** -field * sum q x (x unwrapped), kcal/mol; sim.energy() includes it. */
+    potentialEnergy(store: ParticleStore, sim: Simulation): number;
 }
 
 export interface PackedPairForceOptions {
@@ -1319,8 +1320,8 @@ export class ConstantPotential {
     field: FiniteFieldForce | null;
     /** Switches to mode 'charge' with left charge Q; throws under a finite field. */
     setCharge(Q: number): void;
-    /** Self energy of the electrode charges, less sum q V in mode 'potential' without a field, kcal/mol. */
-    energy(store: ParticleStore): number;
+    /** Self energy of the electrode charges, less sum q V in mode 'potential' without a field, kcal/mol; sim.energy() includes it. */
+    potentialEnergy(store: ParticleStore): number;
     /** Marks the charges stale; they are re-solved at the next apply. */
     invalidate(): void;
     update(store: ParticleStore, sim: Simulation): void;
@@ -1381,6 +1382,8 @@ export class GravityForce {
     gy: number;
     constructor(options?: { gx?: number; gy?: number });
     apply(store: ParticleStore, sim?: Simulation, context?: object): void;
+    /** -sum m (gx x + gy y), kcal/mol. */
+    potentialEnergy(store: ParticleStore): number;
 }
 
 export class AttractorForce {

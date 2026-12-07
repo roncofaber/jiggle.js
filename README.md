@@ -693,7 +693,7 @@ canvas.addEventListener('mousemove', e => mouse.setPosition(px, py));   // sim u
 
 ##### Others
 
-`GravityForce({ gx, gy })`, `FiniteFieldForce` (a uniform field along x, as LAMMPS `fix efield`, which the long-range water slab uses for the potential difference; it takes each charge's x unwrapped through the image flags, `x + imageX * width`), and `ConstantPotential` and `KinematicSite`, described below.
+`GravityForce({ gx, gy })`, `FiniteFieldForce` (a uniform field along x, as LAMMPS `fix efield`, which the long-range water slab uses for the potential difference; it takes each charge's x unwrapped through the image flags, `x + imageX * width`), and `ConstantPotential` and `KinematicSite`, described below. Each defines `potentialEnergy`, so `sim.energy()` includes it.
 
 ##### ConstantPotential
 

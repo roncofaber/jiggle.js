@@ -19,4 +19,12 @@ export class GravityForce extends Force {
             fy[i] += gy * mass[i] / FORCE_CONV;
         }
     }
+
+    // -sum m (gx x + gy y), in kcal/mol: the work its force does is the energy it loses.
+    potentialEnergy(store) {
+        const { x, y, mass, count } = store, { gx, gy } = this;
+        let u = 0;
+        for (let i = 0; i < count; i++) u -= mass[i] * (gx * x[i] + gy * y[i]);
+        return u / FORCE_CONV;
+    }
 }

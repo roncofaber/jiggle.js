@@ -617,3 +617,14 @@ test('a kinematic site is not integrated or counted in the temperature', () => {
     assert.equal(sim.degreesOfFreedom(), 2 * 100);
     assert.deepEqual([sim.store.x[index], sim.store.y[index]], [30, 30]);
 });
+
+test('gravity energy is the negative work of its force', async () => {
+    const { GravityForce } = await import('../src/index.js');
+    const sim = new Simulation({ width: 100, height: 600, dt: 1, integrator: new VelocityVerletIntegrator() });
+    sim.addParticle({ x: 50, y: 500, vx: 0.01, mass: 12 });
+    sim.addForce(new GravityForce({ gy: -1e-4 }));
+    const e0 = sim.energy().total;
+    for (let k = 0; k < 1000; k++) sim.step();
+    assert.ok(sim.store.y[0] < 460, 'the atom fell');
+    assert.ok(Math.abs(sim.energy().total - e0) < 1e-9 * Math.abs(sim.energy().kinetic), `drift ${sim.energy().total - e0}`);
+});
