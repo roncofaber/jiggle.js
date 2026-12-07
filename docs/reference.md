@@ -1,0 +1,365 @@
+# Reference
+
+[README](../README.md) · [Scenes](scenes.md) · [Building a system](building-a-system.md) · [Lattice Monte Carlo](lattice.md) · Reference · [Units](units.md)
+
+The classes behind `createSystem` and the scenes, for building a simulation by hand or extending one. Everything is exported from the package root.
+
+- [Simulation and ParticleStore](#simulation-and-particlestore)
+- [Forces](#forces): [pair](#pair-srcpair), [bond and angle](#bond-and-angle-srcbond-srcangle), [kspace](#kspace-srckspace), [fix](#fix-srcfix), [compute](#compute-srccompute), [effects](#effects-srceffects), [boundary](#boundary-srcboundary)
+- [Dynamics](#dynamics): [integrators](#integrators), [integrable sets](#integrable-sets), [thermostats](#thermostats), [constraints](#constraints), [energy ledger](#energy-ledger)
+- [Renderers](#renderers)
+- [Analysis](#analysis)
+
+## Simulation and ParticleStore
+
+```js
+const sim  = new Simulation({ count: 75, width: 800, height: 600 }); // count defaults to 0
+const mix  = Simulation.fromMixture([{ species: 'A', count: 40, radiusMin: 1, radiusMax: 4 }], { width: 800, height: 600, dt: 1 });
+const ring = Simulation.fromRing(24, { radius: 200, particleRadius: 2 });
+const grid = Simulation.fromGrid(6, 4, { spacing: 30, particleRadius: 2 });
+```
+
+Unknown options throw a `RangeError` naming the accepted ones, in the constructor, `fromMixture` (options and groups), `LJForce` and `MorseForce`.
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `count` | `0` | Particles placed at random |
+| `width`, `height` | `800`, `600` | Box size in Å |
+| `boundary` | `PeriodicBoundary` | See [Boundaries](#boundary-srcboundary) |
+| `dt` | `1` | Timestep in fs |
+| `maxSpeed` | `50` | Per-step speed guard in Å/fs |
+| `rng` | `createRng()` | Random source; pass `createRng(seed)` for a reproducible run |
+| `integrator` | `BAOABIntegrator` | The step scheme; see [Integrators](#integrators) |
+
+A `fromMixture` group takes `species`, `count`, `radius` (or `radiusMin` and `radiusMax`, or `radiusSampler`) and `mass`.
+
+| Member | Description |
+|--------|-------------|
+| `sim.step()` | Advance one fixed-`dt` tick through `sim.integrator`; see [Dynamics](#dynamics) |
+| `sim.relax({ steps = 500, temperature, gamma = 0.1, every = 1, dt = 0.5, maxSpeed = 0.02, maxOmega = 0.1 })` | Damped steps that remove overlaps: a strong Langevin thermostat under BAOAB replaces the thermostats and integrator, with a shorter step and tighter speed and spin caps, all restored afterwards (also when a step throws) with the clock unchanged; starts a new energy epoch. `temperature` defaults to the first enabled thermostat's |
+| `sim.resize(width, height)` | Rescale the box and particle positions |
+| `sim.addForce(force)` / `removeForce(force)` | Chainable |
+| `sim.addConstraint(constraint)` / `sim.removeConstraint(constraint)` | Chainable; a `Constraint` instance, applied inside the step |
+| `sim.addThermostat(t)` / `sim.removeThermostat(t)` | Chainable; removing one keeps the heat it exchanged in the ledger |
+| `sim.addGroup(name, indices)` | Chainable; a named `Group` that thermostats select with `group` |
+| `sim.addRigidBodies(set)` / `sim.addSet(set)` / `sim.removeSet(set)` | Chainable; integrable sets besides the default `AtomSet` |
+| `sim.setFixed(indices, on = true)` | Fix or free atoms; the default atom set is rebuilt |
+| `sim.hooks` | `{ postForce: [], endOfStep: [] }`, functions called with `sim` |
+| `sim.addParticle(desc)` / `removeParticle(index)` | O(1) removal |
+| `sim.temperature()` | Instantaneous temperature, `2 KE / (dof kB)`, in the units style (K for real) |
+| `sim.degreesOfFreedom(group?)` | Two per free atom and three per planar rigid body, less those the constraints remove, less two when the box is periodic in x and y, nothing is fixed and every thermostat conserves momentum |
+| `sim.initVelocities(temperature)` | Chainable Maxwell-Boltzmann velocity initialization in K |
+| `sim.kineticEnergy()` | Total kinetic energy in amu Å²/fs², the integrator's internal units |
+| `sim.energy()` | `{ kinetic, potential, total, heat, work, conserved, epoch }` in the units style (kcal/mol for real): the potential sums `potentialEnergy(store, sim)` of every enabled force that has one; see [the ledger](#energy-ledger) |
+| `sim.timeFs` | Simulated time in fs, advanced by every step |
+| `sim.particleCount` | Live particle count |
+| `sim.store` | Structure-of-arrays backing store; `store.addProperty(name, { type, value })` adds a per-atom array at `store.properties[name]` |
+| `sim.zeroCOMVelocity` | Subtract COM drift each step (off by default; meaningless with periodic boundaries) |
+| `sim.dt`, `sim.maxSpeed`, `sim.width`, `sim.height`, `sim.boundary` | The constructor options, as properties |
+| `sim.units` | The units style's converter (`style`, `toInternal(dim, v)`, `toUser(dim, v)`, `label(dim)`); the store and `dt` stay in real units |
+| `sim.rng` | Random source of `initVelocities` and the `from*` initialisers |
+
+`createRng(seed)` returns a seeded generator (mulberry32) with `random()` in [0, 1) and `gaussian()`; `Simulation`, the thermostats and the scenes take one as `rng` (scenes: `seed`), so a run that is given a seed never calls `Math.random`.
+
+### Charge and fixed particles
+
+Particle descriptors and the `ParticleStore.add` method accept `charge` in elementary charge units (e, default `0`) and `fixed` (boolean, default `false`). Fixed particles do not move and are excluded from temperature and kinetic energy. Charges and fixed flags can be changed directly in the store and take effect on the next step.
+
+```js
+const i = sim.store.add({ x: 20, y: 30, charge: -1, fixed: true });
+sim.store.fixed[i] = 0;
+```
+
+### Particle store fields
+
+`sim.store` exposes typed arrays plus `count`. Positions are in Å, velocities in Å/fs.
+
+| Field | Description |
+|-------|-------------|
+| `x`, `y` | Position (Å) |
+| `vx`, `vy` | Velocity (Å/fs) |
+| `fx`, `fy` | Accumulated force (zeroed each step) |
+| `radius` | Radius in Å |
+| `mass` | Mass in amu |
+| `charge` | Charge in e |
+| `fixed` | `1` for a fixed particle, otherwise `0` |
+| `species` | String label (default `'default'`) |
+| `imageX`, `imageY` | Image flags: the box lengths each atom has wrapped through, as in LAMMPS |
+| `body` | The rigid body an atom belongs to, `-1` for none |
+| `kinematic` | `1` for an atom moved by code (`KinematicSite`), never integrated |
+| `properties` | Per-atom arrays added with `addProperty` |
+
+### SimulationClock
+
+Decouples simulation speed from the display refresh rate: the simulation advances `stepsPerSecond × dt` per real second on a 60, 120, or 144 Hz screen.
+
+```js
+const clock = new SimulationClock({ stepsPerSecond: 60, maxStepsPerFrame: 5 });
+
+function loop(now) {
+    const steps = clock.tick(now);       // call once per animation frame
+    for (let i = 0; i < steps; i++) sim.step();
+    requestAnimationFrame(loop);
+}
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `stepsPerSecond` | `60` | Simulation steps per real second |
+| `maxStepsPerFrame` | `5` | Catch-up cap after a stall or hidden tab |
+| `maxFrameSeconds` | `0.25` | Clamp for a single frame's elapsed time |
+
+## Forces
+
+The sources follow LAMMPS's categories: `src/pair`, `src/bond`, `src/angle`, `src/kspace`, `src/fix`, `src/compute` and `src/boundary`, with the non-physical demo forces in `src/effects`. Everything is exported from the package root, which is the only entry an install exposes; the folders matter when working in a checkout (see [Source layout](../CONTRIBUTING.md#source-layout)).
+
+### pair (`src/pair`)
+
+Pair interactions, with the kernels `DSFKernel` and `EwaldKernel`, the real-space parts of the Coulomb solvers (see [Long-range electrostatics](scenes.md#long-range-electrostatics)).
+
+#### LJForce
+
+Lennard-Jones 12-6 with shifted potential (V → 0 at cutoff). Multiple species with Lorentz-Berthelot mixing; cell-list neighbour search.
+
+```js
+new LJForce({
+    species: {
+        A: { epsilon: 0.15, sigma: 12 },
+        B: { epsilon: 0.10, sigma:  8 },
+    },
+    cutoffMult: 2.5,
+    overrides: { 'A-B': { epsilon: 0.05, sigma: 10 } },
+})
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `species` | `{}` | Per-species `{ epsilon, sigma }` with `epsilon >= 0` and `sigma > 0` |
+| `cutoffMult` | `2.5` | Cutoff as a multiple of σ |
+| `cutoff` | `null` | One cutoff in Å for every pair; overrides `cutoffMult` |
+| `minDistMult` | `0.5` | Closest distance, as a multiple of σ, the force is clamped at |
+| `overrides` | `{}` | Manual cross-pair params, keyed `'A-B'` in either order; a key naming an unknown species, or a pair given twice, throws |
+| `skin` | `0` | Verlet list skin in Å; `0` rebuilds the cell list every step, `> 0` reuses a pair list until a particle moves more than `skin / 2` |
+
+Mixing: `σ_AB = (σ_A + σ_B) / 2`, `ε_AB = √(ε_A × ε_B)`.
+
+#### ScreenedCoulomb2DForce
+
+Two-dimensional screened Coulomb interactions between particles with nonzero `charge`: `U = coupling * qi * qj * K0(r / lambda)`. Charges are in e, energies in kcal/mol, and distances in Å. The force uses a shifted-force cutoff at `rcMult * lambda`, where both force and energy go smoothly to zero. Runtime charge changes are used on the next `apply()`.
+
+```js
+const coulomb = new ScreenedCoulomb2DForce({ coupling: 2.0, lambda: 6.0 });
+sim.addForce(coulomb);
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `coupling` | required | Coulomb coupling in kcal/mol |
+| `lambda` | required | Screening length in Å |
+| `rcMult` | `4` | Shifted-force cutoff at `rcMult * lambda` |
+| `rMin` | `1.5` | Minimum distance used by the force table (Å) |
+| `tableSize` | `4096` | Number of intervals in the force table |
+
+#### MorseForce
+
+Morse pair potential, same species/mixing API: `{ De, re, a }` per species, `overrides` for cross terms, `cutoffMult` (default `4`, as a multiple of `re`) or `cutoff` (Å), `minDistMult` (default `0.3`, of `re`) and `skin`.
+
+#### PairForce and the other species pair styles
+
+`LJForce` and `MorseForce` are built on `PairForce`, which holds the per-pair table (species coefficients, a mixing rule, `overrides`), the cell list or Verlet list (`skin`) and the special-pair weights (`setSpecial(special, { lj })`); every one of them shifts its energy to zero at the cutoff. The same base carries `BuckinghamForce({ species: { X: { A, rho, C } }, cutoff, overrides })` (no mixing rule: unlike pairs go in `overrides`), `YukawaForce({ species: { X: { A } }, kappa, cutoff })` and `SoftForce({ species: { X: { A } }, cutoff })`, the forces of the `buck`, `yukawa` and `soft` styles; `wca` is an `LJForce` with `cutoffMult: 2 ** (1 / 6)`.
+
+#### Others
+
+`CoulombPairForce({ kernel })` (real-space Coulomb pairs for any `Simulation`, with a `DSFKernel` or `EwaldKernel`), `PackedPairForce` (the water slab's cell-sorted Verlet-list Coulomb and shifted-force Lennard-Jones evaluation, behind the `lj/sf/coul/dsf` style; `clamp` sets the distance below which the LJ force is held, default r² = 3 Å²).
+
+### bond and angle (`src/bond`, `src/angle`)
+
+`HarmonicBondForce({ bonds: [{ i, j, K, r0 }] })`, `FENEBondForce({ bonds: [{ i, j, K, R0, epsilon, sigma }] })` and `HarmonicAngleForce({ angles: [{ i, j, k, K, theta0 }] })` (theta0 in radians here, j the vertex), the forces of the built-in bond and angle styles; `SpecialPairs(count, bonds)` (in `src/core`) lists the 1-2, 1-3 and 1-4 pairs of a bond graph for `setSpecial`.
+
+### kspace (`src/kspace`)
+
+`EwaldForce` and `PPPMForce`, the reciprocal-space solvers of the water slab's `'ewald'` and `'pppm'` modes; see [Long-range electrostatics](scenes.md#long-range-electrostatics).
+
+### fix (`src/fix`)
+
+Fixes act on the particles every step: external and cursor forces, the kinematic site and the constant-potential solve. Thermostats and constraints are under [Dynamics](#dynamics).
+
+#### MouseForce / MouseLJForce
+
+Cursor interaction; both support periodic minimum-image distances. MouseForce repels particles from the cursor and can additionally **stir** them: an optional drag relaxes nearby particle velocities toward the cursor's velocity (exact exponential relaxation, stable at any strength - a stationary cursor damps local motion the way a finger in water does).
+
+```js
+const mouse = new MouseForce({ dist: 27, strength: 3.0, drag: 2, dragMax: 1 });
+canvas.addEventListener('mousemove', e => mouse.setPosition(px, py));   // sim units
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `dist` | `120` | Interaction radius (Å) |
+| `strength` | `0.06` | Repulsion strength at the cursor |
+| `drag` | `0` | Stirring relaxation rate (1/fs); `0` disables it |
+| `dragMax` | `0.1` | Cap on the cursor speed used for the drag (Å/fs) |
+| `dragThreshold` | `0.05` | The drag acts only above this cursor speed (Å/fs) |
+
+`MouseLJForce({ epsilon, sigma, cutoffMult })` gives the cursor a Lennard-Jones core instead.
+
+#### Others
+
+`GravityForce({ gx, gy })`, `FiniteFieldForce` (a uniform field along x, as LAMMPS `fix efield`, which the long-range water slab uses for the potential difference; it takes each charge's x unwrapped through the image flags, `x + imageX * width`), and `ConstantPotential` and `KinematicSite`, described below. Each defines `potentialEnergy`, so `sim.energy()` includes it.
+
+#### ConstantPotential
+
+`ConstantPotential` is the constant-potential electrode solve; see [Constant-potential electrodes](scenes.md#constant-potential-electrodes-dsf-and-screened-coulomb).
+
+#### KinematicSite
+
+An atom moved along a prescribed path, as LAMMPS `fix move`: it is not integrated or thermostatted, it interacts with every other atom through shifted-force Lennard-Jones (`sigma`, `epsilon`, mixed with `types[ljType[j]]` by `mix`) and, with `kernel` and `charge`, Coulomb, and the work its motion does on the system goes into `sim.ledger.work`. `setTarget({ x, y }, steps = 1)` activates it at the point and afterwards moves it there linearly over `steps` steps; `setTarget(null)` removes it. Its charge grows over `growSteps` steps after activation. `extraForce` (such as a k-space solver's push on it, `{ fx, fy }`) is taken off the force it reports and cleared at each evaluation.
+
+```js
+const site = new KinematicSite({ index: i, cutoff: 8, sigma: 3, epsilon: 0.2, types, ljType, kernel, charge: 1, growSteps: 20 });
+sim.addForce(site);
+site.setTarget({ x: 10, y: 5 }, 4);
+```
+
+### compute (`src/compute`)
+
+Measurements: `RollingProfile`, `RadialDistribution`, `MeanSquaredDisplacement`, `wham`, `harmonicRestraint` and the potential helpers `yAveragedKernel` and `potentialProfile`; see [Analysis](#analysis).
+
+### effects (`src/effects`)
+
+Demo forces with no physical model behind them, for playful scenes: `RepulsionForce({ dist, strength, minDistFrac })`, `SpringForce({ bonds: [[i, j, restLength?]], stiffness, damping })` (damped springs; a missing rest length is taken from the current positions by `calibrate(store)`), `AttractorForce`, `VortexForce`, `BoundaryForce` and `FlockForce`.
+
+### boundary (`src/boundary`)
+
+Pass a boundary to the constructor or the `from*` initialisers. Default is `PeriodicBoundary`.
+
+| Class | Behavior |
+|-------|----------|
+| `PeriodicBoundary` | Wrap-around with minimum image convention in forces |
+| `ReflectiveBoundary` | Elastic bounce off walls |
+| `AbsorbingBoundary` | Particles that leave the box are removed |
+
+Each boundary declares `periodicX` and `periodicY`; forces and `degreesOfFreedom()` read those rather than the class.
+
+#### SlabBoundary
+
+`SlabBoundary` reflects particles at the x walls and wraps them periodically in y. Pair interactions use the minimum-image convention only along y. Its public `resets` counter records each recovery of a non-finite x or y coordinate.
+
+```js
+const sim = new Simulation({ width: 160, height: 100, boundary: new SlabBoundary() });
+```
+
+## Dynamics
+
+The sources are in `src/integrate`, `src/thermostat` and `src/constrain`.
+
+A step is a composition, in the way of GROMACS and OpenMM: an `Integrator` that fixes the scheme, the `IntegrableSet`s it moves, the thermostats in its velocity slot, the constraints, and the forces. Each is a class with one job, so a thermostat works on atoms and rigid bodies alike, and constraints work under any thermostat.
+
+```js
+const sim = new Simulation({ width: 60, height: 60, rng: createRng(1) });
+sim.addGroup('solvent', solventIndices)
+   .addThermostat(new CSVRThermostat({ temperature: 300, tau: 100, group: 'solvent' }))
+   .addConstraint(new RattleConstraint({ pairs: [[0, 1, 1.0]] }));
+```
+
+### Integrators
+
+`BAOABIntegrator` (the default) is Leimkuhler and Matthews' scheme with their constrained variant: half kick, half drift, thermostats, half drift, forces, half kick. Holonomic constraints project positions after each drift and velocities after each kick and thermostat (SHAKE and RATTLE). After the drifts the sets wrap through the boundary (image flags count the box lengths crossed, as in LAMMPS), non-holonomic constraints act, rigid sets place their members and kinematic sites move; then the forces, in the order added, the `postForce` hooks, and the sets gathering forces onto their bodies. `VelocityVerletIntegrator` is the same without the thermostat slot (NVE). `new Simulation({ integrator })` or `createSystem({ integrator: 'baoab' | 'verlet' })` chooses one.
+
+### Integrable sets
+
+| Class | Moves | Channels |
+|-------|-------|----------|
+| `AtomSet` | Every atom that is not fixed, kinematic or owned by another set; built and rebuilt by `sim` | `atoms` |
+| `RigidBodySet({ template, mass?, inertia?, maxOmega? })` | Planar rigid bodies of central-particle form (as HOOMD): each body is a centre of mass, an angle and their velocities, its members stored as fixed atoms placed every step; `template` lists `{ species, mass, charge, radius, dx, dy }` with offsets about the centre of mass | `translation`, `rotation` |
+
+`set.add(store, { x, y, theta }, members?)` adds a body, creating its member atoms or adopting `members`. A thermostat acts on channels, so it sees the translation and rotation of bodies and the velocities of atoms as separate degrees of freedom; CSVR rescales each channel separately by default (`partition: 'all'` rescales them together).
+
+### Thermostats
+
+Every thermostat takes `temperature` (K), `group` (a name given to `sim.addGroup`; default every atom), `every` (act every n-th step, with the time step scaled to match) and `rng`, and tallies the energy it exchanged as heat.
+
+| Class | Method | Own options |
+|-------|--------|-------------|
+| `LangevinThermostat` | Exact Ornstein-Uhlenbeck per degree of freedom | `gamma` (1/fs) |
+| `CSVRThermostat` | Stochastic velocity rescaling (Bussi, Donadio and Parrinello 2007) | `tau` (fs), `partition` |
+| `RegionalCSVRThermostat` | CSVR per slab along an axis, slabs with fewer than `minDof` degrees of freedom merged with a neighbour | `tau`, `region` (Å), `axis`, `minDof` |
+| `NoseHooverChainThermostat` | Nosé-Hoover chain (Martyna, Tuckerman and Klein 1996), Suzuki-Yoshida sub-steps; its energy is `reservoir()` | `tau`, `chain`, `nRespa` |
+| `BerendsenThermostat` | Weak coupling (no canonical ensemble) | `tau` |
+| `AndersenThermostat` | Maxwell-Boltzmann redraws at a collision rate | `nu` (1/fs) |
+
+A subclass of `Thermostat` implements `apply(channels, dt, sim)`.
+
+### Constraints
+
+`RattleConstraint({ pairs: [[i, j, d], ...], tolerance = 1e-10, maxIter = 500 })` holds fixed distances (SHAKE on positions, RATTLE on velocities) and removes one degree of freedom per pair. `GroupRecenter({ indices })` is non-holonomic: after the drifts it moves a group back so its mass-weighted centre stays where it was at its first step, and removes the group's centre-of-mass velocity (two degrees of freedom); `offset(store, sim)` returns the current displacement in Å. A subclass of `Constraint` sets `holonomic` and implements `positions(sim, reference, h)` and `velocities(sim)`, or `adjust(sim)`, and `dof(group)`.
+
+### Energy ledger
+
+`sim.ledger` keeps what makes `conserved = kinetic + potential - heat - work + reservoir` constant up to integration error: `heat` from the thermostats (`heat(sim.thermostats)`, including removed ones), `work` from kinematic sites, `reservoir(sim.thermostats)` (a Nosé-Hoover chain's energy) and `epoch`, which `bump()` advances at discrete external changes across which `conserved` jumps.
+
+## Renderers
+
+### CanvasRenderer
+
+```js
+const renderer = new CanvasRenderer(canvas, options);
+renderer.render(sim.store, mousePixels, sim);   // mousePixels: { x, y } in canvas pixels
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `dotColor` | `'rgba(0,180,150,'` | Default particle fill (rgba prefix) |
+| `lineColor` | `'rgba(0,160,140,'` | Inter-particle link color |
+| `mouseColor` | `'rgba(168,96,14,'` | Mouse node and link color |
+| `linkDist` | `10` | Max distance for particle links (Å) |
+| `mouseLinkDist` | `15` | Max distance for mouse links (Å) |
+| `scale` | `1` | Canvas pixels per Å |
+| `dpr` | `1` | Device pixel ratio: set `canvas.width = cssWidth × dpr` for sharp HiDPI rendering |
+| `colorMap` | `{}` | Per-species color: `{ A: 'rgba(0,212,176,' }` |
+| `boxColor` | `null` | Simulation box outline stroke |
+| `viewX`, `viewY` | `0` | Viewport offset in Å (pan) |
+| `linksEnabled`, `mouseLinksEnabled` | `true` | Toggle link drawing |
+| `drawParticle` | `null` | `(ctx, p) => void` |
+| `drawLink` | `null` | `(ctx, pi, pj, alpha) => void` - PBC-aware stubs |
+| `drawMouseLink` / `drawMouseNode` | `null` | Custom cursor drawing |
+
+`alpha` is normalized `[0, 1]` (1 at contact, 0 at cutoff). With `dpr > 1`, set the canvas backing store to `cssWidth × dpr` - the renderer applies the transform internally, so all callbacks keep working in CSS pixels.
+
+`createWaterSlabRenderer(ctx, scene, { scale, dpr, theme, sizes, profiles })` draws a water slab scene; the scene supplies `scene.indices` (store indices per species) and `scene.relativeProfiles()` (bulk-normalised profiles), and the renderer otherwise reads only `scene.store`, `scene.forceField` (sprite radii), `scene.cursor` and `scene.sim.height`. See [Mount a scene](scenes.md#mount-a-scene) for the themes.
+
+## Analysis
+
+### RollingProfile
+
+`RollingProfile` accumulates per-group position histograms and returns exact means over the most recent samples. `sample(store, indices)` bins the current particles (only the given store slots, if `indices` is passed), `push(hists)` adds precomputed histograms, `mean(group)` returns a `Float64Array` of counts (or summed weights) per bin and sample, and `density(group, span)` divides it by the bin area `bin * span`, with `span` the box length across the binned axis. `setWindow(window)` changes the window length and resets the buffer.
+
+```js
+const ions = new RollingProfile({
+    width: sim.width, bin: 1, window: 900,
+    groups: ['Na', 'Cl'], axis: 'x',
+    classify: (s, i) => s.species[i] === 'Na' || s.species[i] === 'Cl' ? s.species[i] : null,
+});
+ions.sample(sim.store);
+const sodium = ions.mean('Na');
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `width` | required | Profile domain length in Å |
+| `bin` | required | Bin width in Å |
+| `window` | required | Number of samples in the rolling window |
+| `groups` | required | Group names to accumulate |
+| `axis` | `'x'` | Position coordinate, `'x'` or `'y'` |
+| `classify` | required | `(store, i) => group`, or `null` to skip a particle |
+| `weight` | `null` | `(store, i) => value` to bin instead of 1, such as the charge |
+
+### Other analysis
+
+| Export | Description |
+|--------|-------------|
+| `new RadialDistribution({ rMax, bin, height, region: [x0, x1] })` | g(r) in a slab: x bounded, y periodic. `sample(store, a, b, exclude?)` counts partners of the index list `b` around origins in `a` that lie at least `rMax` inside the region, normalised per frame by the density of `b` in the region; `exclude(i, j)` skips pairs (the same molecule, say). `r` and `g` are the bin centres and values |
+| `new MeanSquaredDisplacement({ maxLag, width?, height? })` | `sample(store, indices)` unwraps positions against the given periods (omit a bounded axis) and uses every sample as an origin; `msd[lag]` in Å² per lag in samples. Sample before any particle has moved half a period |
+| `wham(windows, { min, max, bin, kT })` | Weighted histogram analysis of umbrella windows `{ samples, center, k }` with biases `0.5 k (x - center)^2`; returns `{ x, F, f, iterations }`, F the free energy per bin (minimum 0, `NaN` where unsampled) and f the window offsets, in the units of `kT` |
+| `harmonicRestraint({ index, center, k, axis = 'x' })` | A `setBias` function for one particle's coordinate; `center` and `k` can change between steps (to steer it) and `energy(store)` returns the spring energy |
+| `yAveragedKernel(kernel, { bin, height })`, `potentialProfile(charge, table)` | The y-averaged potential of a charge profile, in the kernel's units: `table[m]` is the potential of a unit charge spread over one bin, averaged over y and over a bin `m` bins away |

@@ -6,8 +6,10 @@
 - Breaking: `FiniteFieldForce.energy` and `ConstantPotential.energy` are renamed `potentialEnergy`, so `sim.energy()` includes them.
 - Breaking: the water slab is built by `createSystem` from `waterSlabInput(options)`; each water's sites are stored together (O, H, H), so its trajectories match the old scene statistically, not bit for bit, and its `thermostat` member is `null` when `'langevin'` has `gamma` and `ionGamma` 0.
 - `createSystem` thermostat fixes accept `temperature: 0`.
+- The reference moved from the README to `docs/` (scenes, building a system, lattice Monte Carlo, reference, units).
 
 ### Added
+- `LICENSE` (MIT) and `CONTRIBUTING.md`.
 - `waterSlabInput(options)`, the water slab as a `createSystem` input.
 - `sim.relax({ steps, temperature, gamma, every, dt, maxSpeed, maxOmega })`, damped steps that restore everything afterwards; both slab scenes use it.
 - `createSystem` fix styles `freeze`, `efield` and `electrode/conp`, and the constraint style `recenter`.
