@@ -45,10 +45,15 @@ test('incremental special levels match a from-scratch build after random edits',
     assert.equal(top.special(), null);
     const bonds = [], rigid = [];
     const pick = () => Math.floor(rng.random() * n);
+    // A bond path through a rigid body counts both ways: 2-1 bonded, 1 in a body with 0, 0-3 bonded.
+    const through = new SpecialPairs(4, [[0, 1], [1, 2], [0, 3]], [[0, 1]]);
+    assert.deepEqual([through.level(0, 2), through.level(2, 0), through.level(2, 3), through.level(0, 1)], [2, 2, 3, 4]);
     const check = () => {
         const ref = new SpecialPairs(n, bonds, rigid), got = top.special();
-        for (let i = 0; i < n; i++) for (let j = 0; j < n; j++)
+        for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) {
             if ((got?.level(i, j) ?? 0) !== ref.level(i, j)) assert.fail(`level(${i}, ${j}) is ${got?.level(i, j)}, expected ${ref.level(i, j)}`);
+            if (ref.level(i, j) !== ref.level(j, i)) assert.fail(`level(${i}, ${j}) is ${ref.level(i, j)} but level(${j}, ${i}) is ${ref.level(j, i)}`);
+        }
     };
     for (let step = 0; step < 300; step++) {
         if (step === 150) for (const g of [[0, 1, 2], [20, 21, 22]]) { rigid.push(g); top._setRigid(g, g); }

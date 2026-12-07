@@ -1,5 +1,5 @@
 import { TermTable }    from './TermTable.js';
-import { SpecialPairs } from './SpecialPairs.js';
+import { SpecialPairs, specialRow } from './SpecialPairs.js';
 import { rejectUnknown } from '../utils/validate.js';
 
 const SPECIES_UNITS = { mass: 'mass', q: 'charge' };
@@ -239,17 +239,8 @@ export class Topology {
         this.specialVersion++;
     }
 
-    // As the SpecialPairs constructor: rigid partners first at level 4, then bond levels 1-3 that do not pass through them.
     _row(a) {
-        const row = new Map([[a, 0]]);
-        for (const b of this._rigid[a] ?? []) if (b !== a) row.set(b, 4);
-        let front = [a];
-        for (let level = 1; level <= 3 && front.length; level++) {
-            const next = [];
-            for (const b of front) for (const c of this.partners(b)) if (!row.has(c)) { row.set(c, level); next.push(c); }
-            front = next;
-        }
-        row.delete(a);
+        const row = specialRow(a, b => this.partners(b), this._rigid[a]);
         return row.size ? row : undefined;
     }
 }
