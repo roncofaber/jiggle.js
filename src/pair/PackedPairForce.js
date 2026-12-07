@@ -98,6 +98,13 @@ export class PackedPairForce extends Force {
 
     invalidate() { this.stale = true; }
 
+    // The LJ tables of a force made for a larger species table (topology.defineSpecies). The clamp stays this force's:
+    // its default comes from the smallest sigma, and an unused species must not change the system.
+    adoptTypes(from) {
+        for (const key of ['_typeOf', 'nt', 'a12', 'a6', 'fc']) this[key] = from[key];
+        this.stale = true;
+    }
+
     _grow(...names) {
         for (const name of names) {
             const old = this[name], next = new old.constructor(old.length * 2);

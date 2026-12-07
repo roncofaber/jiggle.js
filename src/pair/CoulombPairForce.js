@@ -43,6 +43,9 @@ export class CoulombPairForce extends Force {
         return special;
     }
 
+    // Charges are read per atom, so a species defined later changes nothing here.
+    adoptTypes() {}
+
     assertRemovable() { if (this._special) SpecialPairs.refuseRemoval(this); }
 
     _pairs(store, sim, visit) {

@@ -145,13 +145,17 @@ export class ConstantPotential extends Force {
 
     invalidate() { this._stale = true; }
 
+    // Re-solves the charges now, for the current positions, charges and topology. Mode 'thermo' keeps its dynamical
+    // state: the sites share the present electrode charge Q, without a thermostat step or using up the elapsed time.
+    resolve(store, sim) { this.update(store, sim, true); }
+
     apply(store, sim) {
         this._factorAge++;
         this._steps++;
         if (this._stale || ++this._since >= this.every) this.update(store, sim);
     }
 
-    update(store, sim) {
+    update(store, sim, hold = false) {
         const bc = sim.boundary, lr = !!this.kspace;
         if (!lr && (bc?.periodicX ?? bc?.isPeriodic)) {
             throw new Error('ConstantPotential needs a boundary that is not periodic in x');
@@ -183,7 +187,7 @@ export class ConstantPotential extends Force {
             cr[c] = this.yR[a];
         }
         const elapsed = this._steps * sim.dt;
-        this._steps = 0;
+        if (!hold) this._steps = 0;
         this._since = 0;
         if (direct) {
             this._cholSolve(_b, cs);
@@ -198,7 +202,7 @@ export class ConstantPotential extends Force {
             }
             this.iterations += is + il + ir;
         }
-        if (this.field) { this._solveField(store, sim, m, q0, elapsed); return; }
+        if (this.field) { this._solveField(store, sim, m, q0, elapsed, hold); return; }
         let sL = 0, sR = 0, LL = 0, LR = 0, RL = 0, RR = 0;
         for (let c = 0; c < m; c++) {
             if (actA[c] < nLeft) { sL += cs[c]; LL += cl[c]; LR += cr[c]; } else { sR += cs[c]; RL += cl[c]; RR += cr[c]; }
@@ -218,6 +222,8 @@ export class ConstantPotential extends Force {
             psiR = vR - mu;
         } else if (this.mode === 'charge') {
             atCharge(this.targetCharge);
+        } else if (hold) {
+            atCharge(q0);
         } else {
             atCharge(q0);
             const C0 = this.vacuumCapacitance, c = Math.exp(-elapsed / this.thermoTau);
@@ -403,7 +409,7 @@ export class ConstantPotential extends Force {
 
     // One conductor under a field E: q = s + psi u + E w with u = A^-1 1 and w = A^-1 x (unwrapped); neutrality fixes psi,
     // so the left charge is Q0 + K E. The modes pick E: from the potential, from the charge, or by the thermo-potentiostat.
-    _solveField(store, sim, m, q0, elapsed) {
+    _solveField(store, sim, m, q0, elapsed, hold) {
         const { nLeft, _cx: cs, _cl: cl, _cr: cr, _cw: cw, _b: b, _xt: xt, _actA: actA } = this, Wd = sim.width;
         for (let c = 0; c < m; c++) b[c] = xt[actA[c]];
         this._cholSolve(b, cw);
@@ -419,6 +425,7 @@ export class ConstantPotential extends Force {
         this.vacuumCapacitance = C0;
         let E;
         if (this.mode === 'potential') E = this.potential / Wd;
+        else if (hold) E = (q0 - Q0) / K;
         else {
             const c = Math.exp(-elapsed / this.thermoTau), kT = KB * this.temperature, dPsi = Wd * (q0 - Q0) / K;
             const Q = q0 - C0 * (dPsi - this.potential) * (1 - c) + Math.sqrt(Math.max(0, kT * C0 * (1 - c * c))) * this.rng.gaussian();

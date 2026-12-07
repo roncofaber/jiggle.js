@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ParticleStore, TermTable, Simulation, SpecialPairs, createRng, createSystem } from '../src/index.js';
-import { bondStyle, pairStyle } from '../src/input/registry.js';
+import { ParticleStore, TermTable, Simulation, SpecialPairs, createRng, createSystem, registerPairStyle } from '../src/index.js';
+import { bondStyle, angleStyle, pairStyle } from '../src/input/registry.js';
 import { createUnits } from '../src/utils/units.js';
 
 test('atom ids survive swap-removal', () => {
@@ -91,7 +91,9 @@ test('a transaction rolls back exactly, also after a command threw', () => {
         epoch: sim.ledger.epoch,
     });
     const before = snap(), versions = { version: top.version, species: top.speciesVersion };
-    top.begin().commit();
+    const empty = top.begin();
+    assert.throws(() => empty.commit({ energy: true }), /^RangeError: topology\.commit: takes no arguments; .*begin\(\{ energy: true \}\)/);
+    empty.commit();
     assert.deepEqual(snap(), before);
     assert.equal(top.version, versions.version);
     const tx = top.begin();
@@ -105,7 +107,7 @@ test('a transaction rolls back exactly, also after a command threw', () => {
     tx.rollback();
     assert.deepEqual(snap(), before);
     assert.equal(top.version, versions.version + 1);
-    assert.equal(top.speciesVersion, versions.species + 1);
+    assert.ok(top.speciesVersion > versions.species);
     assert.throws(() => tx.commit(), RangeError);
     top.removeBond(0, 1);
     assert.equal(top.version, versions.version + 2);
@@ -117,6 +119,10 @@ test('bond types and species convert coefficients from the units style', () => {
     top.defineStyle('bond', bondStyle('harmonic'));
     top.defineBondType('X', { K: 1, r0: 1 });
     assert.deepEqual([...top.coefficients('bond')[0]], [u.toInternal('energy/length^2', 1), u.toInternal('length', 1)]);
+    assert.throws(() => top.defineBondType('bad', { K: 1, r0: -1 }), /^RangeError: topology\.defineBondType 'bad': r0 must be finite and non-negative/);
+    top.defineStyle('angle', angleStyle('harmonic'));
+    assert.throws(() => top.defineAngleType('bad', { K: 1, theta0: 500 }), /^RangeError: topology\.defineAngleType 'bad': theta0 must be between 0 and 180 degrees/);
+    assert.equal(top.coefficients('angle').length, 0);
     assert.throws(() => top.defineSpecies('C', { mass: 12, epsilon: 1, sigma: 3 }), /unknown option 'epsilon'/);
     top.defineSpecies('C', { mass: 12 });
     assert.throws(() => top.defineStyle('pair', pairStyle('lj/cut')), /before any species/);
@@ -218,4 +224,167 @@ test('a bond or angle inside one rigid body is refused', () => {
     set.remove(0);
     assert.throws(() => top.adopt(set, [o, h1, h2]), /atom 3 still has the same-body pairs/);
     assert.equal(set.count, 0);
+});
+
+test('conserved energy is flat across a committed bond break in NVE', () => {
+    const atoms = Array.from({ length: 8 }, (_, n) => ({ species: 'A', x: 10 + 1.5 * n, y: 20 + 0.4 * (n % 2) }));
+    const bonds = atoms.slice(1).map((_, n) => ['AA', n, n + 1]);
+    const run = edit => {
+        const sim = createSystem({
+            box: { width: 40, height: 40 }, boundary: 'p p', seed: 3, integrator: 'verlet', timestep: 0.5, velocity: { temperature: 300 },
+            forceField: { A: { mass: 12, epsilon: 0.1, sigma: 1 }, bonds: { AA: { K: 100, r0: 1.5 } } },
+            atoms, pair: { style: 'lj/cut', cutoff: 8 }, special: { lj: [0, 1, 1], coul: [0, 1, 1] }, bond: { style: 'harmonic' }, bonds,
+        });
+        const e0 = sim.energy().conserved;
+        let drift = 0;
+        for (let k = 0; k < 400; k++) {
+            if (k === 200 && edit) {
+                const tx = sim.topology.begin({ energy: true });
+                tx.removeBond(3, 4);
+                assert.ok(Math.abs(tx.commit().dU) > 1e-3);
+                assert.equal(sim.ledger.epoch, 0);
+            }
+            sim.step();
+            drift = Math.max(drift, Math.abs(sim.energy().conserved - e0));
+        }
+        return drift;
+    };
+    const plain = run(false), edited = run(true);
+    assert.ok(edited < 2 * plain, `drift ${edited} with the edit, ${plain} without`);
+});
+
+test('a species defined at runtime pairs as in a fresh build, and one the pair style cannot take is refused', () => {
+    const ff = { A: { mass: 12, q: 0.5, epsilon: 0.1, sigma: 3 }, B: { mass: 12, q: -0.5, epsilon: 0.1, sigma: 3 } }, C = { mass: 12, q: -0.5, epsilon: 0.3, sigma: 3.3 };
+    const atoms = [{ species: 'A', x: 10, y: 10 }, { species: 'B', x: 13.5, y: 10 }, { species: 'A', x: 10, y: 14 }];
+    for (const style of ['lj/cut/coul/dsf', 'lj/sf/coul/dsf']) {
+        const base = { box: { width: 30, height: 30 }, pair: { style, cutoff: 8 } };
+        const sim = createSystem({ ...base, forceField: ff, atoms });
+        sim.topology.defineSpecies('C', C);
+        sim.topology.setSpecies(1, 'C');
+        const ref = createSystem({ ...base, forceField: { ...ff, C }, atoms: atoms.map((a, n) => (n === 1 ? { ...a, species: 'C' } : a)) });
+        const got = sim.energy().potential, want = ref.energy().potential;
+        assert.ok(Math.abs(got - want) <= 1e-12 * Math.abs(want), `${style}: ${got} vs ${want}`);
+    }
+    const sim = createSystem({ box: { width: 30, height: 30 }, pair: { style: 'lj/cut/coul/dsf', cutoff: 8 }, forceField: ff, atoms });
+    assert.throws(() => sim.topology.defineSpecies('D', { mass: 12 }), /^RangeError: topology\.defineSpecies 'D': pair style 'lj\/cut\/coul\/dsf' cannot take it: .*sigma/);
+    assert.equal(sim.topology.species('D'), undefined);
+    // An unused species leaves the system bit for bit as it was: the default clamp (half the smallest sigma) and the
+    // cell radius (the largest wca cutoff) are the build's.
+    const unchanged = (input, values) => {
+        const s = createSystem(input), state = () => { s.computeForces(); return [s.energy().potential, ...s.store.fx.subarray(0, s.store.count), ...s.store.fy.subarray(0, s.store.count)]; };
+        const before = state();
+        s.topology.defineSpecies('X', { mass: 1, ...values });
+        assert.deepEqual(state(), before, input.pair.style);
+    };
+    unchanged({ box: { width: 30, height: 30 }, pair: { style: 'lj/sf/coul/dsf', cutoff: 8 }, forceField: { O: { mass: 16, epsilon: 0.1, sigma: 3 } }, atoms: [{ species: 'O', x: 10, y: 10 }, { species: 'O', x: 11.3, y: 10 }] }, { epsilon: 0.1, sigma: 1 });
+    unchanged({ units: 'lj', box: { width: 20, height: 20 }, seed: 4, pair: { style: 'wca' }, forceField: { M: { mass: 1, epsilon: 1, sigma: 1 } }, atoms: { M: 300 } }, { epsilon: 1, sigma: 3 });
+});
+
+test('commands act at once: the energy inside a transaction and the species version follow them', () => {
+    const sim = createSystem({
+        box: { width: 30, height: 30 }, pair: { style: 'lj/sf/coul/dsf', cutoff: 8 },
+        forceField: { A: { mass: 12, q: 0.5, epsilon: 0.1, sigma: 3 }, B: { mass: 12, q: -0.5, epsilon: 0.1, sigma: 3 }, N: { mass: 12 } },
+        atoms: [{ species: 'A', x: 10, y: 10 }, { species: 'B', x: 13.5, y: 10 }, { species: 'N', x: 10, y: 14 }],
+    });
+    const top = sim.topology, version = top.speciesVersion;
+    sim.computeForces();
+    const tx = top.begin();
+    tx.setCharge(2, 0.7);
+    const inside = sim.energy().potential;
+    tx.commit();
+    assert.equal(inside, sim.energy().potential);
+    assert.ok(top.speciesVersion > version, 'a committed charge change advances speciesVersion');
+});
+
+test('a pair style whose forces cannot weight bonded pairs refuses a bond added at runtime', () => {
+    class Plain { apply() {} }
+    registerPairStyle('test/plain', { keys: {}, make: () => new Plain() }, { replace: true });
+    const sim = createSystem({
+        box: { width: 30, height: 30 }, forceField: { A: { mass: 12 }, bonds: { b: { K: 1, r0: 1 } } },
+        atoms: [{ species: 'A', x: 10, y: 10 }, { species: 'A', x: 11, y: 10 }], pair: { style: 'test/plain' }, bond: { style: 'harmonic' }, bonds: [],
+    });
+    assert.throws(() => sim.topology.addBond('b', 0, 1), /^RangeError: topology\.addBond: pair style 'test\/plain' made a Plain without setSpecial, so it cannot weight bonded pairs/);
+    assert.equal(sim.topology.has('bond', 0, 1), false);
+});
+
+// Two gold electrodes (left x = 2, 5; right x = 35, 38) at a potential difference of 2 V, and four ions between them.
+const CELL = (extra = {}) => {
+    const atoms = [], left = [], right = [];
+    for (const [x, side] of [[2, left], [5, left], [35, right], [38, right]]) {
+        for (let r = 0; r < 8; r++) { side.push(atoms.length); atoms.push({ species: 'Au', x, y: 3 * r + (x === 5 || x === 35 ? 1.5 : 0) }); }
+    }
+    atoms.push({ species: 'Na', x: 8, y: 13.5 }, { species: 'Cl', x: 25, y: 6 }, { species: 'Na', x: 20, y: 18 }, { species: 'Cl', x: 14, y: 2 });
+    return createSystem({
+        box: { width: 40, height: 24 }, boundary: 'f p', seed: 1, ...extra,
+        forceField: { Au: { mass: 197, epsilon: 0.5, sigma: 2.6 }, Na: { mass: 23, q: 1, epsilon: 0.1, sigma: 2.4 }, Cl: { mass: 35.5, q: -1, epsilon: 0.1, sigma: 4 }, ...extra.forceField },
+        atoms, groups: { left, right }, pair: { style: 'lj/sf/coul/dsf', cutoff: 6 },
+        fixes: [{ style: 'electrode/conp', left: 'left', right: 'right', potential: 2, planeLeft: 0, planeRight: 0 }],
+    });
+};
+
+test('dU at constant potential uses re-solved electrode charges, and rollback restores them', () => {
+    const sim = CELL(), ref = CELL(), gold = () => [...sim.store.charge.subarray(0, 32)];
+    sim.computeForces();
+    const solved = gold();
+    const tx = sim.topology.begin({ energy: true });
+    tx.setCharge(32, 0.5);
+    const { dU } = tx.commit();
+    assert.ok(gold().some((q, a) => Math.abs(q - solved[a]) > 1e-4), 'the commit re-solves the electrode charges');
+    const cpm = ref.forces[0];
+    cpm.resolve(ref.store, ref);
+    const before = ref.energy().potential;
+    ref.topology.setCharge(32, 0.5);
+    cpm.resolve(ref.store, ref);
+    const expected = ref.energy().potential - before;
+    assert.ok(Math.abs(dU - expected) <= 1e-9 * Math.abs(expected), `dU ${dU}, expected ${expected}`);
+
+    sim.store.x[33] -= 16;
+    const stale = gold(), next = sim.topology.begin({ energy: true });
+    assert.notDeepEqual(gold(), stale, 'begin re-solves the electrode charges');
+    next.setCharge(33, -0.5);
+    next.rollback();
+    assert.deepEqual(gold(), stale);
+});
+
+test('dU() reads the change with the transaction open; a rollback after it restores the state bit for bit', () => {
+    const cell = () => CELL({ forceField: { bonds: { C: { K: 10, r0: 12 } } }, bond: { style: 'harmonic' }, bonds: [], constraints: [{ style: 'shake', bonds: ['C'] }], velocity: { temperature: 300, seed: 2 } });
+    const propose = sim => {
+        const tx = sim.topology.begin({ energy: true });
+        tx.setCharge(32, 0.5);
+        tx.addBond('C', 33, 34);
+        return { tx, dU: tx.dU() };
+    };
+    const sim = cell(), store = sim.store, n = store.count;
+    sim.computeForces();
+    const state = () => ['x', 'y', 'vx', 'vy', 'charge'].map(k => [...store[k].subarray(0, n)]);
+    const before = state(), energy = sim.energy().potential;
+    const rejected = propose(sim);
+    assert.notDeepEqual(state(), before);
+    rejected.tx.rollback();
+    assert.deepEqual(state(), before);
+    assert.equal(sim.energy().potential, energy);
+
+    const other = cell();
+    other.computeForces();
+    const accepted = propose(other);
+    assert.equal(accepted.dU, rejected.dU);
+    const { dU } = accepted.tx.commit();
+    assert.ok(Math.abs(dU - accepted.dU) <= 1e-12 * Math.abs(dU), `commit dU ${dU}, dU() ${accepted.dU}`);
+    assert.throws(() => other.topology.begin().dU(), /^RangeError: topology\.dU: needs a transaction begun with \{ energy: true \}/);
+});
+
+test('a constrained bond added in an energy commit acts at once and keeps conserved flat', () => {
+    const sim = createSystem({
+        box: { width: 40, height: 40 }, boundary: 'p p', integrator: 'verlet', timestep: 0.5,
+        forceField: { A: { mass: 12, epsilon: 0.01, sigma: 1 }, bonds: { C: { K: 100, r0: 1.5 } } },
+        atoms: [{ species: 'A', x: 10, y: 20, vx: -0.01, vy: 0.002 }, { species: 'A', x: 11.6, y: 20.1, vx: 0.01 }, { species: 'A', x: 25, y: 20 }, { species: 'A', x: 26.5, y: 20 }],
+        pair: { style: 'lj/cut', cutoff: 8 }, bond: { style: 'harmonic' }, bonds: [['C', 2, 3]], constraints: [{ style: 'shake', bonds: ['C'] }],
+    });
+    for (let k = 0; k < 5; k++) sim.step();
+    const before = sim.energy().conserved;
+    sim.topology.edit(tx => tx.addBond('C', 0, 1), { energy: true });
+    for (let k = 0; k < 5; k++) sim.step();
+    const { x, y } = sim.store;
+    assert.ok(Math.abs(Math.hypot(x[1] - x[0], y[1] - y[0]) - 1.5) < 1e-8);
+    assert.ok(Math.abs(sim.energy().conserved - before) < 1e-4, `conserved ${sim.energy().conserved}, before ${before}`);
 });

@@ -130,7 +130,7 @@ requestAnimationFrame(function frame(now) {
 |-------|------|--------------|------------------------------------|--------|
 | `lj/cut` | `cutoff` | `epsilon`, `sigma` | `4 epsilon [(sigma/r)^12 - (sigma/r)^6]` | Lorentz-Berthelot |
 | `lj/cut/coul/dsf` | `cutoff`, `coulCutoff`, `alpha` | `epsilon`, `sigma` | as `lj/cut`, plus damped shifted force Coulomb | Lorentz-Berthelot |
-| `lj/sf/coul/dsf` | `cutoff`, `coulCutoff`, `alpha`, `shellEvery`, `clamp` | `epsilon`, `sigma` (a species with neither has no LJ site) | LJ with its force over r shifted to zero at the cutoff, so force and energy vanish there (not LAMMPS `lj/smooth/linear`, which shifts the force itself: energies differ by a few percent inside the cutoff), plus damped shifted force Coulomb, on one `PackedPairForce` (the water slab's); needs a boundary periodic in y and no bonded special weights; pairs within a rigid molecule are left out, pairs between two frozen atoms skipped; below `clamp` (default half the smallest sigma) the LJ force is held; atoms cannot be added or removed after the build | Lorentz-Berthelot |
+| `lj/sf/coul/dsf` | `cutoff`, `coulCutoff`, `alpha`, `shellEvery`, `clamp` | `epsilon`, `sigma` (a species with neither has no LJ site) | LJ with its force over r shifted to zero at the cutoff, so force and energy vanish there (not LAMMPS `lj/smooth/linear`, which shifts the force itself: energies differ by a few percent inside the cutoff), plus damped shifted force Coulomb, on one `PackedPairForce` (the water slab's); needs a boundary periodic in y and special weights of 0 or 1 (a fraction throws, bonds or not); pairs within a rigid body (LJ and Coulomb) and bonded pairs whose weights are 0 are left out, pairs between two frozen atoms skipped; below `clamp` (default half the smallest sigma) the LJ force is held; follows [topology edits](#changing-the-topology) and atoms added or removed after the build | Lorentz-Berthelot |
 | `lj/sf/coul/long` | `cutoff`, `coulCutoff`, `shellEvery`, `clamp` | `epsilon`, `sigma` | as `lj/sf/coul/dsf` with the real-space part of an Ewald sum (`EwaldKernel`); needs `kspace` | Lorentz-Berthelot |
 | `buck` | `cutoff` | `A`, `rho`, `C` | `A exp(-r/rho) - C/r^6` | none: give every unlike pair in `pairs` |
 | `yukawa` | `kappa`, `cutoff` | `A` (energy x length) | `A exp(-kappa r)/r` | geometric |
@@ -182,7 +182,7 @@ Every pair style is shifted so the energy is zero at the cutoff (LAMMPS `pair_mo
 
 ## Bonds and angles
 
-Bonded terms follow a LAMMPS data file: a style per kind, coefficients per type in `forceField.bonds` and `forceField.angles`, and lists of `[type, atoms...]` with indices into an explicit `atoms` array. Pairs one, two and three bonds apart (1-2, 1-3, 1-4) are weighted by `special: { lj, coul }`, as `special_bonds`; the default `[0, 0, 0]` leaves them out of the pair forces. As in LAMMPS, the Lennard-Jones-like terms are multiplied by their weight, while a Coulomb weight `w` gives the damped term less `(1 - w)` times the bare Coulomb `qq/r`, and a pair is left out entirely only when both of its weights are 0. Bonded forces use the minimum image, and removing a particle from such a simulation throws, since the terms refer to atoms by index.
+Bonded terms follow a LAMMPS data file: a style per kind, coefficients per type in `forceField.bonds` and `forceField.angles`, and lists of `[type, atoms...]` with indices into an explicit `atoms` array. Pairs one, two and three bonds apart (1-2, 1-3, 1-4) are weighted by `special: { lj, coul }`, as `special_bonds`; the default `[0, 0, 0]` leaves them out of the pair forces. As in LAMMPS, the Lennard-Jones-like terms are multiplied by their weight, while a Coulomb weight `w` gives the damped term less `(1 - w)` times the bare Coulomb `qq/r`, and a pair is left out entirely only when both of its weights are 0. Bonded forces use the minimum image. Removing a bonded atom removes its terms and renumbers the atom that takes its slot, and a bond or angle given twice (in either order) is refused. Bonds and angles can change during a run: see [Changing the topology](#changing-the-topology).
 
 | Kind | Style | Coefficients | Energy |
 |------|-------|--------------|--------|
@@ -215,16 +215,118 @@ const sim = createSystem({
 });
 ```
 
+## Changing the topology
+
+`sim.topology` (a `Topology`, always present and empty for a system without bonds) owns the bond and angle tables, their types, the species, the special-pair levels and the rigid membership. The bonded forces, the pair forces, SHAKE and the thermostats' degrees of freedom read it, so an edit reaches them at the next step with nothing to rebuild. `createSystem` fills it from its input.
+
+Commands, with atoms as store indices at the time of the call and values in the units style:
+
+| Command | Effect |
+|---------|--------|
+| `addBond(type, i, j)`, `addAngle(type, i, j, k)` | Add a term of a defined type; `j` is the angle's vertex |
+| `removeBond(i, j)`, `removeAngle(i, j, k)` | Remove the term (every bond between `i` and `j`); throws if there is none |
+| `defineBondType(name, coeffs)`, `defineAngleType(name, coeffs)` | A new type, with the coefficients of the style, checked as in `forceField` |
+| `defineSpecies(name, { mass, q, ...pairCoefficients })` | A species `setSpecies` can name; in a `createSystem` system it pairs as if it had been in `forceField` (see below) |
+| `setSpecies(i, name, { keepCharge = false })` | The atom takes the species' mass and charge (its charge stays with `keepCharge`) |
+| `setCharge(i, q)` | An atom's charge |
+| `dissolve(set, b)` | Body `b` of a `RigidBodySet` becomes free atoms with the velocities they had in the body |
+| `adopt(set, members, pose?)` | Free atoms, in template order, become a new body of `set`; without `pose` the one fitted to their positions and velocities (`set.fit(sim, members)`) |
+
+Queries: `partners(i)` (bonded atoms), `bondCount(i)`, `has('bond' | 'angle', ...atoms)`, `terms(kind, i)` (`[{ type, atoms }]`), `indexOf(id)` (the index of the atom with that `store.id`, or -1; ids are assigned when an atom is added and follow it through removals), `special()` (the compiled `SpecialPairs`, `null` with no bonds and no bodies), `coefficients(kind)` (the type rows, in internal units) and `weights` (`{ lj, coul }`, the `special` input, each three weights). `version`, `specialVersion` and `speciesVersion` count the changes; a force that caches should watch them. Every command marks what it changes at once, so `sim.energy()` inside a transaction is that of the edited state: `specialVersion` advances when special levels change, `speciesVersion` on `defineSpecies`, `setSpecies` and `setCharge`, and `version` once per committed or rolled-back transaction. A committed edit also advances `sim.topologyVersion`.
+
+A command outside a transaction is a transaction of one. `begin()` groups commands, which apply in order and validate one at a time (so `removeBond` then `addBond` on one pair works and the reverse throws), and a throwing command leaves the transaction as it was:
+
+- `tx.commit()` closes the transaction and returns `undefined`.
+- `tx.rollback()` undoes every command in reverse and restores the store fields they changed (species, mass, charge, positions and velocities of body members, membership), so the topology and the store are as before `begin()`. Neighbour lists rebuild, as after a commit, so with `shellEvery > 1` the trajectory afterwards is equivalent but not identical to one that never began.
+- `topology.edit(fn, options)` runs `fn(tx)`, commits, and returns what `commit` returns; it rolls back and rethrows if `fn` throws.
+- `begin({ energy: true })` (and `edit(fn, { energy: true })`) takes the potential energy before the first command. `tx.dU()` returns the change of the potential energy so far, in the units style, and leaves the transaction open; `commit()` returns `{ dU }` as well. With a `ConstantPotential`, its charges are solved before and at each of these, and `dU` is the change of the energy it conserves, so a Metropolis test at constant potential is right. Constraints the edit added (a new bond of a shaken type) act at once, in `dU()` and in `commit()`; a commit that cannot satisfy them rolls back and throws. `rollback()` after `dU()` restores the atoms the constraints moved and the electrode charges, so the state is bit for bit the one before `begin()`. `commit` and `rollback` take no arguments; `dU()` without `{ energy: true }` throws.
+- The energy that an edit adds goes to `sim.ledger.topology`, which `conserved` subtracts, so `conserved` stays flat across a commit with `energy`. Without it the commit starts a new `epoch`, as other discrete changes do. A ledger term is also taken for the kinetic energy that a mass change moves.
+
+Adding or removing atoms inside a transaction throws. `sim.removeParticle(i)` is a transaction of its own and cannot be rolled back: it removes the atom's bonds and angles, moves the last atom into slot `i` and renumbers that atom's terms, special rows and id. A member of a rigid body cannot be removed; dissolve the body first.
+
+Moving a proton from one flexible water to another, and reading the energy it costs. The two waters are atoms 0 to 2 and 3 to 5 (oxygen first), with the oxygens 2.5 Å apart and the proton 1 on the axis between them, 1.1 Å from oxygen 0 and 1.4 Å from oxygen 3, as in a Zundel-like O-H...O. The edit moves it from oxygen 0 to oxygen 3, so the first water becomes hydroxide and the second hydronium, with their charges set to match. The edit drops the donor's H-O-H angle and adds the acceptor's two, and moves no atom:
+
+```js
+import { createSystem } from 'jiggle.js';
+
+const sim = createSystem({
+    box: { width: 30, height: 30 },
+    timestep: 0.5,
+    forceField: {
+        O: { mass: 15.999, q: -0.834, epsilon: 0.152, sigma: 3.151 },
+        H: { mass: 1.008, q: 0.417, epsilon: 0, sigma: 1 },
+        bonds: { OH: { K: 450, r0: 0.9572 } },
+        angles: { HOH: { K: 55, theta0: 104.52 } },
+    },
+    atoms: [
+        { species: 'O', x: 10, y: 10 },                      // 0, donor oxygen
+        { species: 'H', x: 11.1, y: 10 },                    // 1, the proton
+        { species: 'H', x: 9.76, y: 10.93 },                 // 2
+        { species: 'O', x: 12.5, y: 10 },                    // 3, acceptor oxygen
+        { species: 'H', x: 12.98, y: 9.17 },                 // 4
+        { species: 'H', x: 12.98, y: 10.83 },                // 5
+    ],
+    pair: { style: 'lj/cut/coul/dsf', cutoff: 10, coulCutoff: 10, alpha: 0.25 },
+    bond: { style: 'harmonic' }, bonds: [['OH', 0, 1], ['OH', 0, 2], ['OH', 3, 4], ['OH', 3, 5]],
+    angle: { style: 'harmonic' }, angles: [['HOH', 1, 0, 2], ['HOH', 4, 3, 5]],
+    velocity: { temperature: 300, seed: 1 },
+});
+
+const { dU } = sim.topology.edit(tx => {
+    tx.removeBond(0, 1);
+    tx.removeAngle(1, 0, 2);
+    tx.addBond('OH', 3, 1);
+    tx.addAngle('HOH', 1, 3, 4);
+    tx.addAngle('HOH', 1, 3, 5);
+    tx.setCharge(0, -1.417);        // hydroxide: -1.417 + 0.417 = -1
+    tx.setCharge(3, -0.251);        // hydronium: -0.251 + 3 * 0.417 = +1
+}, { energy: true });
+console.log(`dU = ${dU.toFixed(1)} kcal/mol`);
+```
+
+`dU` depends on the geometry the transfer happens from (moved to a proton far from oxygen 3 it would be mostly bond strain), and a reaction rule would accept or reject the move on it.
+
+A Monte Carlo reaction step makes the move, reads `dU` with the transaction open, and keeps or undoes it on a Metropolis test. Moving the proton back:
+
+```js
+// continues
+const kT = 0.0019872067 * 300;                      // kcal/mol at 300 K
+const tx = sim.topology.begin({ energy: true });
+tx.removeAngle(1, 3, 4);
+tx.removeAngle(1, 3, 5);
+tx.removeBond(3, 1);
+tx.addBond('OH', 0, 1);
+tx.addAngle('HOH', 1, 0, 2);
+tx.setCharge(0, -0.834);
+tx.setCharge(3, -0.834);
+if (sim.rng.random() < Math.exp(-tx.dU() / kT)) tx.commit();
+else tx.rollback();                                 // the state before begin(), bit for bit
+```
+
+### Species defined during a run
+
+In a system built by `createSystem`, `defineSpecies` makes the pair style's forces again for the whole species table, the new species included, and the forces take the new type tables. The new species is checked as `forceField` is (`lj/cut` and `lj/cut/coul/dsf` need its `epsilon` and `sigma`, `lj/sf/coul/dsf` takes it without them as a site with no Lennard-Jones, a charge needs a style with Coulomb) and mixed with the others by the style's rule, so the system is the one a fresh build with the species in `forceField` gives; a species the style cannot take throws, and the table is left as it was. Cross terms for a new species cannot be given, so a style without a mixing rule (`buck`) refuses one. A species defined during a run keeps the build's default `clamp` of `lj/sf/coul/*` (half the smallest sigma at build), so a species that is defined but unused changes nothing; a fresh build with a smaller-sigma species would pick a smaller default, so pass `clamp` explicitly to match one exactly. In a hand-built system `defineSpecies` sets mass and charge, and hand-built pair forces keep their own tables.
+
+### Rigid bodies
+
+`dissolve` and `adopt` need the `RigidBodySet` to be registered with the simulation (`sim.addRigidBodies(set)`); `createSystem` registers only the sets that have bodies, so a template with no molecules cannot adopt until you add a set yourself. Because a body carries exactly its members' momentum and energy only when its mass and inertia are the template's sums, the commands refuse:
+
+- a set built with `mass` or `inertia` overrides that differ from the template's sums;
+- members whose masses differ from the template's, and `setSpecies` on a member that would change its mass (dissolve the body first);
+- `adopt` of a fixed atom, an atom already in a body or another set, an atom of the wrong species, or atoms bonded to each other (remove those bonds first), and `addBond` or `addAngle` among the members of one body.
+
+Members of a body are level 4 in the special levels: left out of the pair forces, Lennard-Jones and Coulomb, as the intramolecular pairs of a rigid molecule. `RigidBodySet.remove(b)` swap-removes a body and frees its members, and `RigidBodySet.fit(sim, atoms)` returns the pose that best fits free atoms to the template; use `topology.dissolve` rather than calling `remove` yourself, because `remove` leaves the level 4 rows behind.
+
 ## Adding styles
 
 Pair, fix, bond and angle styles are looked up by name in registries, and the built-ins are registered the same way, so a style of your own is used exactly like them.
 
-- `registerPairStyle(name, { keys, species, coulomb, longRange, make })` declares the pair command's keys and the per-species coefficients with their dimensions (`'length'`, `'energy'`, ... as in `createUnits`, or `null`), and whether the style handles charges (`coulomb`) or is the real-space part of a `kspace` sum (`longRange`). `createSystem` rejects keys and coefficients the style does not declare, converts them from the input's units style, and calls `make(params, { sim, species, pairs, neighbor, checkCutoff, frozen, charged, molecules, weights, bonded, coupling })` with everything in internal real units (`params` is the pair input without `style`, `pairs` the cross terms keyed `'A-B'`, `coupling` the Coulomb constant over `dielectric` for its kernel, `checkCutoff(name, rc)` throws when `rc` plus the skin reaches half a periodic length). `make` validates the values and returns a force or an array of forces.
+- `registerPairStyle(name, { keys, species, coulomb, longRange, make })` declares the pair command's keys and the per-species coefficients with their dimensions (`'length'`, `'energy'`, ... as in `createUnits`, or `null`), and whether the style handles charges (`coulomb`) or is the real-space part of a `kspace` sum (`longRange`). `createSystem` rejects keys and coefficients the style does not declare, converts them from the input's units style, and calls `make(params, { sim, species, pairs, neighbor, checkCutoff, frozen, charged, molecules, weights, bonded, coupling })` with everything in internal real units (`params` is the pair input without `style`, `pairs` the cross terms keyed `'A-B'`, `coupling` the Coulomb constant over `dielectric` for its kernel, `checkCutoff(name, rc)` throws when `rc` plus the skin reaches half a periodic length). `make` validates the values and returns a force or an array of forces. `topology.defineSpecies` calls `make` again with the whole species table and hands each new force to the one made at build through `adoptTypes(newForce)` (a `PairForce`, `PackedPairForce` and `CoulombPairForce` have it); a style whose forces lack it refuses species defined during a run.
 - `registerFixStyle(name, { keys, topology, make })` works the same way, with `make(params, { sim, rng, style, frozen })` returning a force, a thermostat, or `null` when the fix only changes the system; `topology: true` applies it before the pair style (as `freeze`), and `frozen` marks the atoms `freeze` fixed.
-- `registerBondStyle(name, { keys, coeffs, make })` and `registerAngleStyle` declare the per-type coefficients and get `make(params, { sim, types, bonds })` (or `angles`), each entry `{ type, i, j[, k], ...coefficients }`.
+- `registerBondStyle(name, { keys, coeffs, check, make })` and `registerAngleStyle` declare the per-type coefficients and get `make(params, { sim, types, bonds, topology, skipTypes })` (or `angles`, with no `skipTypes`), each entry `{ type, i, j[, k], ...coefficients }`. Every coefficient must be a finite number; `check(coeffs, where)` throws on a type whose coefficients (internal units) are out of range, for `forceField` types and `defineBondType` or `defineAngleType` alike. `topology` is `sim.topology`: a force that reads `topology.tables.bond` (or `angle`) and `topology.coefficients(kind)` on every call follows edits, while one built from `bonds` keeps its list and refuses to remove a particle. `skipTypes` is the set of bond types a SHAKE constraint holds, which the bond force leaves out.
 - Dimensions may be expressions such as `'energy/length^2'`.
 - Registering a name twice throws unless the third argument is `{ replace: true }`.
-- A pair force that should honour `special` defines `setSpecial(special, { lj, coul })`; `createSystem` throws if bonds make it needed and the force lacks it.
+- A pair force that should honour `special` defines `setSpecial(special, { lj, coul })`; `createSystem` throws if bonds make it needed and the force lacks it, and so do `addBond` (unless every weight is 1) and `adopt` during a run. `setSpecial(sim.topology)` makes it follow the topology's edits instead of a fixed snapshot.
 
 A force is any object with `apply(store, sim)`, which adds forces in kcal/(mol Å) to `store.fx` and `store.fy`, and optionally `potentialEnergy(store, sim)` in kcal/mol for `sim.energy()`. A species pair style is easiest as a `PairForce`, which brings mixing, explicit pairs, the cell and Verlet lists and special weights; the style supplies its per-pair entry, `force(entry, r2)` (the force over r) and `energy(entry, r2)`. The LAMMPS `gauss` pair style:
 

@@ -22,6 +22,7 @@ export class PairForce extends Force {
         this._si = Object.fromEntries(names.map((s, i) => [s, i]));
         this._n  = n;
         this._fp = new Array(n * n).fill(null);
+        this._rcOf = new Float64Array(n);
         let maxRc = 0;
         for (let i = 0; i < n; i++) {
             for (let j = i; j < n; j++) {
@@ -29,6 +30,8 @@ export class PairForce extends Force {
                 const raw = key in overrides ? overrides[key] : mix(species[names[i]], species[names[j]], names[i], names[j]);
                 const rc  = cutoff(raw);
                 if (rc > maxRc) maxRc = rc;
+                if (rc > this._rcOf[i]) this._rcOf[i] = rc;
+                if (rc > this._rcOf[j]) this._rcOf[j] = rc;
                 const e = entry(raw, rc, `'${names[i]}-${names[j]}'`);
                 e.rc2 = rc * rc;
                 this._fp[i * n + j] = e;
@@ -37,6 +40,8 @@ export class PairForce extends Force {
         }
 
         this._maxRc   = maxRc;
+        this._built   = n;
+        this._radius  = maxRc;
         this._indexed = indexed;
         this._typeOf  = null;
         this._grid    = new CellGrid();
@@ -55,10 +60,11 @@ export class PairForce extends Force {
         this._lastW   = 0;
         this._lastH   = 0;
         this._lastSkin = 0;
+        this._lastRadius = 0;
     }
 
     // The largest pair cutoff.
-    get maxCutoff() { return this._maxRc; }
+    get maxCutoff() { return this._rcOf.reduce((a, b) => Math.max(a, b), this._maxRc); }
 
     // special: a SpecialPairs (or anything with level(i, j) giving 0 for ordinary pairs, 1 to 3 for 1-2, 1-3 and 1-4
     // pairs and 4 for pairs in one rigid molecule, which are left out); lj: the factors of the three bonded levels.
@@ -82,6 +88,14 @@ export class PairForce extends Force {
         return special;
     }
 
+    // The type tables of a force of the same class made for a larger species table (topology.defineSpecies).
+    // The cell radius stays the build's largest cutoff while no atom has a species defined later, so an unused species
+    // changes neither the cells nor the summation order; _types widens it for the species present.
+    adoptTypes(from) {
+        this._si = from._si; this._n = from._n; this._fp = from._fp; this._rcOf = from._rcOf;
+        this._stale = true;
+    }
+
     assertRemovable() { if (this._special) SpecialPairs.refuseRemoval(this); }
 
     // Swap-remove reorders indices, so a stored pair list would point at the wrong particles.
@@ -89,7 +103,7 @@ export class PairForce extends Force {
 
     _needsRebuild(store, sim, periodic) {
         const { count } = store;
-        if (this._stale || count !== this._lastN || sim.width !== this._lastW || sim.height !== this._lastH || this.skin !== this._lastSkin) return true;
+        if (this._stale || count !== this._lastN || sim.width !== this._lastW || sim.height !== this._lastH || this.skin !== this._lastSkin || this._radius !== this._lastRadius) return true;
         const { x, y } = store;
         const ref = this._ref;
         const lim = 0.25 * this.skin * this.skin;
@@ -106,7 +120,7 @@ export class PairForce extends Force {
     _buildPairs(store, sim, periodic) {
         const { x, y, count } = store;
         const bc   = sim.boundary;
-        const rl   = this._maxRc + this.skin;
+        const rl   = this._radius + this.skin;
         const rl2  = rl * rl;
         if (!this._ref || this._ref.length < 2 * count) this._ref = new Float64Array(2 * count);
         for (let k = 0; k < count; k++) { this._ref[2 * k] = x[k]; this._ref[2 * k + 1] = y[k]; }
@@ -133,6 +147,7 @@ export class PairForce extends Force {
         this._lastW = sim.width;
         this._lastH = sim.height;
         this._lastSkin = this.skin;
+        this._lastRadius = this._radius;
         this.rebuilds++;
     }
 
@@ -141,17 +156,23 @@ export class PairForce extends Force {
         if (!this._typeOf || this._typeOf.length < count) this._typeOf = new Int32Array(count);
         const typeOf = this._typeOf;
         for (let k = 0; k < count; k++) typeOf[k] = si[species[k]] ?? -1;
+        if (this._n > this._built) {
+            const built = this._built, rcOf = this._rcOf;
+            let r = this._maxRc;
+            for (let k = 0; k < count; k++) { const t = typeOf[k]; if (t >= built && rcOf[t] > r) r = rcOf[t]; }
+            this._radius = r;
+        }
         return typeOf;
     }
 
     potentialEnergy(store, sim) {
-        const { _fp: fp, _n: n, _maxRc: maxRc, _weights: w, _indexed: indexed } = this, special = this._specialNow();
+        const { _fp: fp, _n: n, _weights: w, _indexed: indexed } = this, special = this._specialNow();
         const { x, y, count } = store;
         const bc       = sim?.boundary;
         const periodic = bc?.isPeriodic ?? false;
         const typeOf   = this._types(store);
         let   pe       = 0;
-        this._grid.build(store, maxRc, sim.width, sim.height, bc);
+        this._grid.build(store, this._radius, sim.width, sim.height, bc);
         this._grid.forEachPair(count, (i, j) => {
             const ti = typeOf[i]; if (ti < 0) return;
             const tj = typeOf[j]; if (tj < 0) return;
@@ -172,7 +193,7 @@ export class PairForce extends Force {
     }
 
     apply(store, sim) {
-        const { _fp: fp, _n: n, _maxRc: maxRc, _weights: w, _indexed: indexed } = this, special = this._specialNow();
+        const { _fp: fp, _n: n, _weights: w, _indexed: indexed } = this, special = this._specialNow();
         const { x, y, fx, fy, count } = store;
         const bc       = sim?.boundary;
         const periodic = bc?.isPeriodic ?? false;
@@ -209,7 +230,7 @@ export class PairForce extends Force {
             return;
         }
 
-        this._grid.build(store, maxRc, sim.width, sim.height, bc);
+        this._grid.build(store, this._radius, sim.width, sim.height, bc);
         this._grid.forEachPair(count, pair, periodic);
     }
 }

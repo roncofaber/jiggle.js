@@ -4,6 +4,40 @@
 
 ### Added
 - `createSystem` `dielectric`, as LAMMPS `dielectric`: a relative permittivity dividing every Coulomb interaction, for implicit solvent.
+- `sim.topology` (`Topology`), which owns the bond and angle tables (`TermTable`), their types, the species, the special levels and the rigid membership; the bonded forces, the pair forces and SHAKE read it.
+- Topology commands `addBond`, `removeBond`, `addAngle`, `removeAngle`, `defineBondType`, `defineAngleType`, `defineSpecies`, `setSpecies` and `setCharge`, and queries `partners`, `bondCount`, `has`, `terms`, `indexOf` and `special()`.
+- `topology.begin()`, `commit()`, `rollback()` and `edit(fn, options)`: transactions that undo exactly; with `{ energy: true }`, `tx.dU()` gives the energy change with the transaction still open and the commit returns `{ dU }`, re-solving a `ConstantPotential` first.
+- `sim.ledger.topology`, which `conserved` subtracts, so `conserved` stays flat across a committed edit with `energy`; an edit without it starts a new epoch.
+- `topology.dissolve(set, b)` and `adopt(set, members, pose?)`, with `RigidBodySet.remove(b)` and `RigidBodySet.fit(sim, atoms)`.
+- `store.id`, a stable atom id carried through removals, and `topology.indexOf(id)`.
+- `ConstantPotential.resolve(store, sim)` and `Constraint.project(sim)`, used by an energy commit.
+- Bond and angle style `make` gets `topology` (and, for bonds, `skipTypes`); `PairForce` and `CoulombPairForce` follow a topology through `setSpecial(sim.topology)`.
+- `PackedPairForce` (the `lj/sf/coul/*` styles) follows topology, species and atom count changes.
+- A species defined with `topology.defineSpecies` in a `createSystem` system pairs as if it had been in `forceField`: the pair style makes its forces again and they take the new type tables (`adoptTypes`); a species the style cannot take throws.
+- Bond and angle style `check(coeffs, where)`, run on `forceField` types and on `defineBondType` and `defineAngleType`.
+
+### Changed
+- Breaking: `createSystem` refuses a bond or angle given twice, in either order.
+- Breaking: the bonded forces no longer have `.i`, `.j`, `.K`, `.r0`, `.bonds` or `.angles`; they read the topology.
+- Breaking: `RattleConstraint.pairs` is a getter.
+- Breaking: custom bond and angle styles need every coefficient to be a finite number.
+- Breaking: the `PackedPairForce` constructor takes `topology` and `ljTypes` by species name, and `molId`, `ljType` and `excludesMolecules` are gone.
+- Breaking: special level 4 (the same rigid body) excludes Lennard-Jones as well as Coulomb in `PackedPairForce`.
+- Breaking: special weights other than 0 and 1 are refused for `lj/sf/coul/*` even without bonds.
+- Breaking: removing a bonded atom no longer throws; its terms go with it and the atom that takes its slot is renumbered through the topology.
+
+### Fixed
+- Special levels follow the shortest bond path through every atom, rigid-body members included, and are symmetric, as LAMMPS `special_bonds`; level 4 overrides them only between members of one body. Before, another member of a body cut the path, so levels differed by direction when bonds joined members of a body.
+
+### Upgrade notes
+- Remove repeated bonds and angles (the same atoms, in either order) from `createSystem` input.
+- Read bonded terms from `sim.topology` (`tables`, `terms(kind, i)`, `coefficients(kind)`) instead of a bonded force's `.i`, `.j`, `.K`, `.r0`, `.bonds` or `.angles`.
+- Make a new `RattleConstraint({ pairs })` instead of assigning `pairs`.
+- Give every coefficient of a custom bond or angle style as a finite number.
+- Pass `PackedPairForce` the simulation's `topology` and `ljTypes` keyed by species name, drop `molId` and `ljType`, and stop reading `excludesMolecules`.
+- Re-baseline reference energies of `lj/sf/coul/*` systems with rigid templates of two or more Lennard-Jones sites.
+- Use `lj/cut/coul/dsf` for special weights other than 0 and 1.
+- Drop code that worked around `removeParticle` refusing a bonded atom.
 
 ## [0.27.0] - 2026-12-07
 

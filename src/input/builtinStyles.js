@@ -19,6 +19,7 @@ import { EwaldKernel }       from '../pair/EwaldKernel.js';
 import { FiniteFieldForce }  from '../fix/FiniteFieldForce.js';
 import { ConstantPotential } from '../fix/ConstantPotential.js';
 import { registerPairStyle, registerFixStyle, registerBondStyle, registerAngleStyle, positive, nonNegative } from './registry.js';
+import { positive as checkPositive, nonNegative as checkNonNegative } from '../utils/validate.js';
 
 function checkLJ(species, pairs) {
     for (const [name, sp] of Object.entries(species)) {
@@ -213,31 +214,24 @@ registerFixStyle('temp/csvr', thermostat({ temperature: 'temperature', damp: 'ti
 registerFixStyle('temp/csvr/regional', thermostat({ temperature: 'temperature', damp: 'time', region: 'length' }, (f, { scope }) => new RegionalCSVRThermostat({ temperature: f.temperature, tau: f.damp, region: f.region, ...scope })));
 registerFixStyle('andersen', thermostat({ temperature: 'temperature', nu: 'frequency' }, (f, { scope }) => new AndersenThermostat({ temperature: f.temperature, nu: f.nu, ...scope })));
 
-const eachType = (types, kind, check) => { for (const [name, c] of Object.entries(types)) check(`forceField.${kind} '${name}'`, c); };
-
+// check(coeffs, where) gets one type's coefficients in internal units, from createSystem and topology.defineBondType alike.
 registerBondStyle('harmonic', {
     coeffs: { K: 'energy/length^2', r0: 'length' },
-    make(params, { types, topology, skipTypes }) {
-        eachType(types, 'bonds', (where, c) => { nonNegative(`${where} K`, c.K); nonNegative(`${where} r0`, c.r0); });
-        return new HarmonicBondForce({ topology, skipTypes });
-    },
+    check: (c, where) => { checkNonNegative(`${where} K`, c.K); checkNonNegative(`${where} r0`, c.r0); },
+    make: (params, { topology, skipTypes }) => new HarmonicBondForce({ topology, skipTypes }),
 });
 
 registerBondStyle('fene', {
     coeffs: { K: 'energy/length^2', R0: 'length', epsilon: 'energy', sigma: 'length' },
-    make(params, { types, topology, skipTypes }) {
-        eachType(types, 'bonds', (where, c) => { nonNegative(`${where} K`, c.K); positive(`${where} R0`, c.R0); nonNegative(`${where} epsilon`, c.epsilon); positive(`${where} sigma`, c.sigma); });
-        return new FENEBondForce({ topology, skipTypes });
-    },
+    check: (c, where) => { checkNonNegative(`${where} K`, c.K); checkPositive(`${where} R0`, c.R0); checkNonNegative(`${where} epsilon`, c.epsilon); checkPositive(`${where} sigma`, c.sigma); },
+    make: (params, { topology, skipTypes }) => new FENEBondForce({ topology, skipTypes }),
 });
 
 registerAngleStyle('harmonic', {
     coeffs: { K: 'energy', theta0: null },
-    make(params, { types, topology }) {
-        eachType(types, 'angles', (where, c) => {
-            nonNegative(`${where} K`, c.K);
-            if (!Number.isFinite(c.theta0) || c.theta0 < 0 || c.theta0 > 180) throw new RangeError(`createSystem: ${where} theta0 must be between 0 and 180 degrees`);
-        });
-        return new HarmonicAngleForce({ topology });
+    check: (c, where) => {
+        checkNonNegative(`${where} K`, c.K);
+        if (!Number.isFinite(c.theta0) || c.theta0 < 0 || c.theta0 > 180) throw new RangeError(`${where} theta0 must be between 0 and 180 degrees`);
     },
+    make: (params, { topology }) => new HarmonicAngleForce({ topology }),
 });

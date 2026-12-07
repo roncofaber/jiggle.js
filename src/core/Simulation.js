@@ -324,10 +324,20 @@ export class Simulation {
     }
 
     // Kinetic, potential and total energy in the units style (kcal/mol for real), and the ledger: heat the thermostats
-    // exchanged, work done by sites moved by code, and conserved = kinetic + potential - heat - work + reservoir, which
-    // stays constant up to integration error while epoch stays the same. The potential sums every enabled force.
+    // exchanged, work done by sites moved by code, and conserved = kinetic + potential - heat - work + reservoir -
+    // topology, which stays constant up to integration error while epoch stays the same.
     energy() {
-        const kinetic = this.kineticEnergy() / FORCE_CONV;
+        const kinetic = this.kineticEnergy() / FORCE_CONV, potential = this._potentialEnergy(), ledger = this.ledger;
+        const e = v => this.units.toUser('energy', v);
+        const heat = ledger.heat(this.thermostats), work = ledger.work, reservoir = ledger.reservoir(this.thermostats);
+        return {
+            kinetic: e(kinetic), potential: e(potential), total: e(kinetic + potential),
+            heat: e(heat), work: e(work), conserved: e(kinetic + potential - heat - work + reservoir - ledger.topology), epoch: ledger.epoch,
+        };
+    }
+
+    // The sum over every enabled force, in kcal/mol.
+    _potentialEnergy() {
         let potential = 0;
         for (const force of this.forces) {
             if (force.enabled === false || typeof force.potentialEnergy !== 'function') continue;
@@ -335,12 +345,7 @@ export class Simulation {
             if (typeof u === 'number') potential += u;
             else for (const v of Object.values(u)) if (typeof v === 'number') potential += v;
         }
-        const e = v => this.units.toUser('energy', v);
-        const heat = this.ledger.heat(this.thermostats), work = this.ledger.work, reservoir = this.ledger.reservoir(this.thermostats);
-        return {
-            kinetic: e(kinetic), potential: e(potential), total: e(kinetic + potential),
-            heat: e(heat), work: e(work), conserved: e(kinetic + potential - heat - work + reservoir), epoch: this.ledger.epoch,
-        };
+        return potential;
     }
 
     // Two per free particle, less the two of the total momentum, which is conserved only in a fully periodic

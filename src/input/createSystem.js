@@ -131,13 +131,15 @@ function addPair(sim, pair, spec, species, pairs, neighbor, weighted, build) {
         const L = sim.units, len = v => `${L.toUser('length', v)} ${L.label('length')}`;
         throw new RangeError(`createSystem: ${name} plus neighbor skin (${len(reach)}) must be less than half the periodic box length (${len(half)})`);
     };
-    const forces = [spec.make(params, { ...build, sim, species, pairs, neighbor, checkCutoff })].flat().filter(Boolean);
+    const context = { ...build, sim, pairs, neighbor, checkCutoff }, make = sp => [spec.make(params, { ...context, species: sp })].flat().filter(Boolean);
+    const forces = make(species);
     for (const force of forces) {
         if (typeof force.setSpecial === 'function') force.setSpecial(sim.topology);
         else if (weighted) throw new RangeError(`createSystem: pair style '${style}' made a force without setSpecial, so it cannot weight bonded pairs`);
     }
     for (const force of forces) sim.addForce(force);
     build.coulomb = forces.map(f => f.kernel ?? f.k).find(Boolean) ?? null;
+    return { style, spec, forces, remake: make };
 }
 
 function setTemperature(sim, { temperature, seed }) {
@@ -270,8 +272,9 @@ export function createSystem(input = {}) {
     Object.assign(build, { molecules, weights, bonded: !!terms.bond?.entries.length });
     sim.topology.weights = { lj: [...weights.lj], coul: [...weights.coul] };
     const weighted = (build.bonded || molecules.length > 0) && (molecules.length > 0 || [...weights.lj, ...weights.coul].some(w => w !== 1));
-    addPair(sim, pair, pairSpec, species, pairs, neighbor, weighted, build);
+    const pairForces = addPair(sim, pair, pairSpec, species, pairs, neighbor, weighted, build);
     defineSpecies(sim.topology, pairSpec, input.forceField);
+    if (pairForces) sim.topology._followPair(pairForces);
     const { shaken, others } = readConstraints(constraints, terms.bond, sim);
     if (kspace) {
         const { style, accuracy = 1e-5, order, mesh } = kspace;

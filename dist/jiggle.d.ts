@@ -44,6 +44,8 @@ export class ParticleStore {
     mass: Float64Array;
     charge: Float64Array;
     fixed: Uint8Array;
+    /** Stable atom id, assigned when the atom is added and carried through swap-removal; topology.indexOf(id) gives the index. */
+    id: Int32Array;
     /** Box lengths crossed in x and y since the atom was added, as LAMMPS image flags; x + imageX * width is unwrapped. */
     imageX: Int32Array;
     imageY: Int32Array;
@@ -118,6 +120,10 @@ export class Simulation {
     sets: IntegrableSet[];
     hooks: { postForce: ((sim: Simulation) => void)[]; endOfStep: ((sim: Simulation) => void)[] };
     ledger: EnergyLedger;
+    /** Bonds, angles, species, special levels and rigid membership; edited by commands and transactions. */
+    readonly topology: Topology;
+    /** Advances when the atom sets are rebuilt (atoms added, removed or fixed, a committed topology edit); thermostats and renderers watch it. */
+    topologyVersion: number;
     integrator: Integrator;
     /** Simulated time in fs. */
     timeFs: number;
@@ -158,6 +164,7 @@ export class Simulation {
     markTopologyStale(): this;
     computeForces(context?: object): void;
     addParticle(descriptor: ParticleDescriptor): this;
+    /** Removes the atom's bonds and angles and renumbers the atom that takes its slot; throws for a rigid-body member (dissolve the body first) or while a topology transaction is open. */
     removeParticle(index: number): this;
     rng: Rng;
     /** Two per free atom and three per planar body, less constraint dof, less two for momentum when the box is periodic, nothing is fixed and every thermostat conserves momentum. */
@@ -168,7 +175,7 @@ export class Simulation {
     temperature(): number;
     /** In amu Å²/fs², the integrator's internal units; use energy() for kcal/mol. */
     kineticEnergy(): number;
-    /** In the units style (kcal/mol for real); conserved = kinetic + potential - heat - work + the thermostats' reservoirs, constant within an epoch. */
+    /** In the units style (kcal/mol for real); conserved = kinetic + potential - heat - work + the thermostats' reservoirs - ledger.topology, constant within an epoch. */
     energy(): { kinetic: number; potential: number; total: number; heat: number; work: number; conserved: number; epoch: number };
     initVelocities(temperature: number, rng?: Rng): this;
     readonly particleCount: number;
@@ -196,6 +203,8 @@ export class Group {
 /** Heat from thermostats, work from kinematic sites, and the epoch of discrete external changes. */
 export class EnergyLedger {
     work: number;
+    /** Energy that topology edits committed with { energy: true } added, kcal/mol; conserved subtracts it. */
+    topology: number;
     epoch: number;
     bump(): void;
     /** Keeps a removed thermostat's heat. */
@@ -267,6 +276,10 @@ export class RigidBodySet extends IntegrableSet {
     imageX: Int32Array; imageY: Int32Array;
     /** Adds a body, creating its member atoms or adopting members; returns its index. */
     add(store: ParticleStore, pose: { x: number; y: number; theta?: number; vx?: number; vy?: number; omega?: number }, members?: ArrayLike<number>): number;
+    /** Swap-removes body b (the last body takes index b) and frees its members. Leaves the topology's same-body rows behind: use sim.topology.dissolve. Returns what is needed to undo it. */
+    remove(b: number): object;
+    /** The pose, in internal units, that best fits free atoms (in template order) to the template: their centre of mass and its velocity, the least-squares angle and omega from their angular momentum. */
+    fit(sim: Simulation, atoms: ArrayLike<number>): { x: number; y: number; theta: number; vx: number; vy: number; omega: number };
 }
 
 export interface ThermostatOptions {
@@ -329,6 +342,8 @@ export abstract class Constraint {
     holonomic: boolean;
     positions(sim: Simulation, reference: { x: Float64Array; y: Float64Array } | null, h: number): void;
     velocities(sim: Simulation): void;
+    /** Puts positions and then velocities on the constraint at once, as at setup (a no-op by default); a topology commit with energy calls it. */
+    project(sim: Simulation): void;
     adjust(sim: Simulation): void;
     /** Degrees of freedom it removes from a group (all atoms when null). */
     dof(group: Group | null): number;
@@ -338,6 +353,10 @@ export abstract class Constraint {
 /** Fixed distances [i, j, d]: SHAKE on positions, RATTLE on velocities. */
 export class RattleConstraint extends Constraint {
     constructor(options: { pairs: [number, number, number][]; tolerance?: number; maxIter?: number });
+    /** The explicit list, or for a fromTopology constraint the topology's bonds of the held types, each at its type's r0. */
+    readonly pairs: [number, number, number][];
+    /** A view of the bonds of the given types in topology, each held at its r0; a bond added or removed adds or removes a constraint. */
+    static fromTopology(topology: Topology, types: Set<string>, options?: { tolerance?: number; maxIter?: number }): RattleConstraint;
 }
 /** Keeps a group's mass-weighted centre where it was at its first step and removes its centre-of-mass velocity. */
 export class GroupRecenter extends Constraint {
@@ -817,7 +836,7 @@ export interface PairStyle {
     coulomb?: boolean;
     /** The real-space part of a kspace sum: requires kspace, and kspace requires it. */
     longRange?: boolean;
-    /** params: the pair input without style, in internal real units. */
+    /** params: the pair input without style, in internal real units. topology.defineSpecies calls make again with the whole species table and gives each new force to the one it made at build (adoptTypes), so every force it makes needs adoptTypes for species defined at runtime. */
     make(params: { [key: string]: unknown }, context: PairStyleContext): SystemForce | SystemForce[];
 }
 export interface FixStyle {
@@ -837,16 +856,20 @@ export interface AngleEntry { type: string; i: number; j: number; k: number; [co
 export interface BondStyle {
     /** The bond command's keys (style implied) and their dimensions. */
     keys?: { [key: string]: UnitDimension | string | null };
-    /** Per-type coefficients, given in forceField.bonds, and their dimensions. */
+    /** Per-type coefficients, given in forceField.bonds, and their dimensions. Every one must be a finite number. */
     coeffs?: { [coefficient: string]: UnitDimension | string | null };
+    /** Throws on a type's coefficients (internal real units) outside the style's range; run by createSystem and topology.defineBondType. where ends with a colon. */
+    check?(coeffs: { [coefficient: string]: number }, where: string): void;
     /** bonds: every bond with its type's coefficients, in internal real units. */
-    make(params: { [key: string]: unknown }, context: { sim: Simulation; types: SystemTermTypes; bonds: BondEntry[] }): SystemForce;
+    make(params: { [key: string]: unknown }, context: { sim: Simulation; types: SystemTermTypes; bonds: BondEntry[]; topology: Topology; skipTypes: Set<string> }): SystemForce;
 }
 export interface AngleStyle {
     keys?: { [key: string]: UnitDimension | string | null };
-    /** Per-type coefficients, given in forceField.angles. */
+    /** Per-type coefficients, given in forceField.angles. Every one must be a finite number. */
     coeffs?: { [coefficient: string]: UnitDimension | string | null };
-    make(params: { [key: string]: unknown }, context: { sim: Simulation; types: SystemTermTypes; angles: AngleEntry[] }): SystemForce;
+    /** As BondStyle.check, run by createSystem and topology.defineAngleType. */
+    check?(coeffs: { [coefficient: string]: number }, where: string): void;
+    make(params: { [key: string]: unknown }, context: { sim: Simulation; types: SystemTermTypes; angles: AngleEntry[]; topology: Topology }): SystemForce;
 }
 /** Adds a bond style createSystem can use by name; a registered name throws unless replace is true. */
 export function registerBondStyle(name: string, style: BondStyle, options?: { replace?: boolean }): void;
@@ -1118,7 +1141,10 @@ export class PPPMForce {
 export class CoulombPairForce {
     constructor(options: { kernel: DSFKernel | EwaldKernel; exclude?: ((i: number, j: number) => boolean) | null });
     /** As LAMMPS: a special pair gets the kernel term less (1 - coul) times the bare Coulomb, and is left out only when lj (default coul) is 0 too. Removing a particle then throws. */
-    setSpecial(special: SpecialPairs | null, weights: { coul: number[]; lj?: number[] }): this;
+    /** A Topology makes it follow the topology's levels and weights through edits; a SpecialPairs with weights is a fixed snapshot. */
+    setSpecial(special: SpecialPairs | Topology | null, weights?: { coul: number[]; lj?: number[] }): this;
+    /** Does nothing: charges are read per atom. */
+    adoptTypes(from: CoulombPairForce): void;
     apply(store: ParticleStore, sim: Simulation): void;
     potentialEnergy(store: ParticleStore, sim: Simulation): number;
 }
@@ -1141,26 +1167,132 @@ export interface PackedPairForceOptions {
     skin?: number;
     /** Steps between evaluations of the skin-shell Coulomb pairs, as an impulse (default 1, exact). */
     shellEvery?: number;
-    ljType: Int32Array;
-    ljTypes: { epsilon: number; sigma: number }[];
-    /** Explicit Lennard-Jones cross terms between entries of ljTypes (indices in types); other pairs mix by Lorentz-Berthelot. */
-    ljPairs?: { types: [number, number]; epsilon: number; sigma: number }[];
-    molId: Int32Array;
-    alwaysCharged: Uint8Array;
-    anchored: Uint8Array;
+    /** Reads species, charges, special exclusions and the atom count at each list build; pairs within a rigid body (level 4, LJ and Coulomb) and bonded pairs with weight 0 are left out; special weights must be 0 or 1. */
+    topology?: Topology | null;
+    /** Lennard-Jones parameters by species name; a species not listed has no LJ site. */
+    ljTypes?: { [species: string]: { epsilon: number; sigma: number } };
+    /** Explicit Lennard-Jones cross terms between species names of ljTypes; other pairs mix by Lorentz-Berthelot. */
+    ljPairs?: { types: [string, string]; epsilon: number; sigma: number }[];
+    /** Neutral atoms kept in the Coulomb lists because they become charged between builds (electrodes); one flag per atom. */
+    alwaysCharged?: Uint8Array | null;
+    /** Atoms whose pairs with each other have no LJ; one flag per atom (atoms added later are anchored when fixed). */
+    anchored?: Uint8Array | null;
     /** Below this distance (Å) the LJ force is held at its value there; default r² = 3 Å². */
     clamp?: number | null;
 }
 
 export class PackedPairForce {
     constructor(options: PackedPairForceOptions);
-    /** Pairs within one molecule (molId) are left out; createSystem needs no setSpecial for rigid molecules. */
-    readonly excludesMolecules: true;
     rebuilds: number;
     buildMs: number;
     invalidate(): void;
+    /** As PairForce.adoptTypes: the LJ tables of a force made for a larger species table. The clamp stays this force's (the build's default unless clamp was given), so pass clamp to match a fresh build exactly. */
+    adoptTypes(from: PackedPairForce): void;
     apply(store: ParticleStore, sim: Simulation): void;
     potentialEnergy(store: ParticleStore, sim: Simulation): { coulomb: number; lj: number };
+}
+
+/** Bonded terms of one kind as flat typed arrays with per-atom incidence; holds type indices only. */
+export class TermTable {
+    constructor(options: { kind: string; arity: 2 | 3 });
+    readonly kind: string;
+    readonly arity: 2 | 3;
+    count: number;
+    version: number;
+    /** The atoms of term t at atoms[t * arity] .. atoms[t * arity + arity - 1] (the vertex in the middle for an angle); valid below count. */
+    atoms: Int32Array;
+    type: Int32Array;
+    /** Returns the new term's index. */
+    add(type: number, atoms: ArrayLike<number>): number;
+    /** Swap-removes: the last term takes index t. */
+    removeAt(t: number): void;
+    /** The index of the term on these atoms (a bond in either order, an angle with the same vertex), or -1. */
+    find(atoms: ArrayLike<number>): number;
+    termsOf(i: number): number[];
+    /** Atom from becomes to; atom to must have no terms. */
+    renumber(from: number, to: number): void;
+    /** Removes and returns the terms of atom i. */
+    removeAtom(i: number): { type: number; atoms: number[] }[];
+}
+
+export interface TopologyEnergy { dU: number }
+export interface TopologyPose { x: number; y: number; theta?: number; vx?: number; vy?: number; omega?: number }
+
+/** A batch of commands, committed together or rolled back exactly. Every command validates first and throws a RangeError, leaving the transaction as it was. */
+export interface TopologyTransaction {
+    addBond(type: string, i: number, j: number): void;
+    /** Removes every bond between i and j; throws if there is none. */
+    removeBond(i: number, j: number): void;
+    /** j is the vertex. */
+    addAngle(type: string, i: number, j: number, k: number): void;
+    removeAngle(i: number, j: number, k: number): void;
+    /** The atom takes the species' mass and charge (keepCharge keeps its charge); throws on a rigid-body member whose mass would change. */
+    setSpecies(i: number, name: string, options?: { keepCharge?: boolean }): void;
+    /** Charge in the units style. */
+    setCharge(i: number, q: number): void;
+    /** Body b becomes free atoms with the velocities they had in the body. The set must be registered (sim.addRigidBodies) with mass and inertia equal to its template's sums, and the members' masses must equal the template's. */
+    dissolve(set: RigidBodySet, b: number): void;
+    /** Free atoms in template order become a new body at pose (units style), or at set.fit(sim, members). Refuses fixed atoms, atoms already in a body or set, wrong species or mass, atoms bonded to each other, and a set with mass or inertia overrides. */
+    adopt(set: RigidBodySet, members: number[], pose?: TopologyPose): void;
+    /** Closes the transaction; takes no arguments (ask for the energy at begin). */
+    commit(): void;
+    /** Undoes every command in reverse and restores the store fields they changed. */
+    rollback(): void;
+}
+
+/** A transaction begun with { energy: true }. */
+export interface TopologyEnergyTransaction extends TopologyTransaction {
+    /** The change of the potential energy since begin, in the units style, with the transaction left open: the electrode charges are solved for the edited topology and the constraints the edit added are applied, both of which rollback undoes. */
+    dU(): number;
+    /** Returns { dU } and adds the change of the conserved energy to sim.ledger.topology. Rolls back and throws if the constraints the edit added cannot be satisfied. */
+    commit(): TopologyEnergy;
+}
+
+/** sim.topology: bonds, angles, species, special levels and rigid membership of a simulation. A command outside a transaction is a transaction of one. */
+export class Topology {
+    readonly sim: Simulation;
+    tables: { bond: TermTable; angle: TermTable };
+    /** Weights of the 1-2, 1-3 and 1-4 pairs, as LAMMPS special_bonds. */
+    weights: { lj: number[]; coul: number[] };
+    /** Advances once per committed or rolled-back transaction. */
+    version: number;
+    /** Advances when special levels change, at the command. */
+    specialVersion: number;
+    /** Advances on defineSpecies, on setSpecies and setCharge at the command, and on a rollback that undid them. */
+    speciesVersion: number;
+    /** The compiled special levels, or null with no bonds and no rigid bodies. */
+    special(): SpecialPairs | null;
+    /** The current index of the atom with this store.id, or -1. */
+    indexOf(id: number): number;
+    partners(i: number): number[];
+    bondCount(i: number): number;
+    has(kind: 'bond' | 'angle', ...atoms: number[]): boolean;
+    terms(kind: 'bond' | 'angle', i: number): { type: string; atoms: number[] }[];
+    /** Sets the bond, angle or pair style the types and species are checked against. */
+    defineStyle(kind: 'bond' | 'angle' | 'pair', spec: BondStyle | AngleStyle | PairStyle): void;
+    defineBondType(name: string, coeffs: { [coefficient: string]: number }): void;
+    defineAngleType(name: string, coeffs: { [coefficient: string]: number }): void;
+    /** One row of coefficients per type, in internal units. */
+    coefficients(kind: 'bond' | 'angle'): Float64Array[];
+    /** In a createSystem system the pair style makes its forces again for the whole species table, so the new species is checked and mixed as at build; one the style cannot take (lj/cut without sigma, a charge without Coulomb) throws. */
+    defineSpecies(name: string, values: { mass: number; q?: number; [coefficient: string]: number | undefined }): void;
+    species(name: string): Readonly<{ mass: number; q: number; [coefficient: string]: number }> | undefined;
+    /** With { energy: true }, tx.dU() and tx.commit() give the change of the potential energy in the units style, and the commit adds the change of the conserved energy to sim.ledger.topology. */
+    begin(options: { energy: true }): TopologyEnergyTransaction;
+    begin(options?: { energy?: false }): TopologyTransaction;
+    begin(options?: { energy?: boolean }): TopologyTransaction | TopologyEnergyTransaction;
+    /** Runs fn(tx) and commits, returning what commit returns; rolls back and rethrows if fn throws. */
+    edit(fn: (tx: TopologyEnergyTransaction) => void, options: { energy: true }): TopologyEnergy;
+    edit(fn: (tx: TopologyTransaction) => void, options?: { energy?: false }): void;
+    edit(fn: (tx: TopologyTransaction) => void, options?: { energy?: boolean }): TopologyEnergy | void;
+    addBond(type: string, i: number, j: number): void;
+    removeBond(i: number, j: number): void;
+    addAngle(type: string, i: number, j: number, k: number): void;
+    removeAngle(i: number, j: number, k: number): void;
+    setSpecies(i: number, name: string, options?: { keepCharge?: boolean }): void;
+    setCharge(i: number, q: number): void;
+    dissolve(set: RigidBodySet, b: number): void;
+    adopt(set: RigidBodySet, members: number[], pose?: TopologyPose): void;
 }
 
 export interface SimulationClockOptions {
@@ -1220,8 +1352,10 @@ export class PairForce<E = any> {
     rebuilds: number;
     /** The largest pair cutoff in Å. */
     readonly maxCutoff: number;
-    /** Scales special pairs (levels 1 to 3) by weights.lj, three numbers from 0 to 1. Removing a particle then throws. */
-    setSpecial(special: SpecialPairs | null, weights: { lj: number[] }): this;
+    /** Scales special pairs (levels 1 to 3) by weights.lj, three numbers from 0 to 1. A Topology makes it follow the topology's levels and weights through edits; with a fixed SpecialPairs, removing a particle throws. */
+    setSpecial(special: SpecialPairs | Topology | null, weights?: { lj: number[] }): this;
+    /** Takes the type tables of a force the same pair style made for a larger species table (topology.defineSpecies). */
+    adoptTypes(from: this): void;
     apply(store: ParticleStore, sim: Simulation, context?: object): void;
     potentialEnergy(store: ParticleStore, sim: Simulation): number;
 }
@@ -1242,30 +1376,36 @@ export class SoftForce extends PairForce {
 }
 /** The 1-2, 1-3 and 1-4 neighbours along a bond graph: level(i, j) is 1 to 3 for those pairs, 0 otherwise. */
 export class SpecialPairs {
-    constructor(count: number, bonds: [number, number][]);
+    /** rigid: groups of atoms in one rigid body, which are level 4 to each other. Levels 1 to 3 follow the shortest bond path through every atom, members included, and are symmetric; level 4 overrides them only within a body, as LAMMPS. */
+    constructor(count: number, bonds: [number, number][], rigid?: number[][]);
     /** Throws unless w is three numbers from 0 to 1. */
     static checkWeights(where: string, w: number[]): number[];
+    /** 1 to 3 along the bonds, 4 within one rigid body, 0 otherwise. */
     level(i: number, j: number): number;
 }
-/** Base of the bonded forces: onRemove throws, since bonded terms refer to atoms by index. */
+/** Base of the bonded forces. Built from a list it holds a private table and refuses to remove a particle; built on a topology it reads the topology's table and coefficient rows on every call. */
 export class BondedForce {
-    onRemove(): never;
+    /** The topology a force reads, or null for one built from a list. */
+    readonly topology: Topology | null;
+    /** Bond types left out because SHAKE holds them (on a topology only). */
+    readonly skipTypes: Set<string>;
+    assertRemovable(): void;
 }
 /** E = K (r - r0)^2. */
 export class HarmonicBondForce extends BondedForce {
-    constructor(options?: { bonds?: { i: number; j: number; K: number; r0: number }[] });
+    constructor(options?: { bonds?: { i: number; j: number; K: number; r0: number }[]; topology?: Topology; kind?: 'bond'; skipTypes?: Set<string> });
     apply(store: ParticleStore, sim: Simulation): void;
     potentialEnergy(store: ParticleStore, sim: Simulation): number;
 }
 /** LAMMPS FENE: -K R0^2/2 ln(1 - (r/R0)^2) plus WCA below 2^(1/6) sigma. */
 export class FENEBondForce extends BondedForce {
-    constructor(options?: { bonds?: { i: number; j: number; K: number; R0: number; epsilon: number; sigma: number }[] });
+    constructor(options?: { bonds?: { i: number; j: number; K: number; R0: number; epsilon: number; sigma: number }[]; topology?: Topology; kind?: 'bond'; skipTypes?: Set<string> });
     apply(store: ParticleStore, sim: Simulation): void;
     potentialEnergy(store: ParticleStore, sim: Simulation): number;
 }
 /** E = K (theta - theta0)^2 with theta0 in radians and j the vertex. */
 export class HarmonicAngleForce extends BondedForce {
-    constructor(options?: { angles?: { i: number; j: number; k: number; K: number; theta0: number }[] });
+    constructor(options?: { angles?: { i: number; j: number; k: number; K: number; theta0: number }[]; topology?: Topology; kind?: 'angle' });
     apply(store: ParticleStore, sim: Simulation): void;
     potentialEnergy(store: ParticleStore, sim: Simulation): number;
 }
@@ -1365,6 +1505,8 @@ export class ConstantPotential {
     potentialEnergy(store: ParticleStore): number;
     /** Marks the charges stale; they are re-solved at the next apply. */
     invalidate(): void;
+    /** Solves the charges now for the present positions, charges and topology; mode 'thermo' keeps its charge instead of stepping its thermostat. */
+    resolve(store: ParticleStore, sim: Simulation): void;
     update(store: ParticleStore, sim: Simulation): void;
     apply(store: ParticleStore, sim: Simulation): void;
 }

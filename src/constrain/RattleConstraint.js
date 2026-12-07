@@ -84,6 +84,14 @@ export class RattleConstraint extends Constraint {
         throw new Error(`RattleConstraint did not converge in ${this.maxIter} iterations; reduce the time step or loosen the tolerance`);
     }
 
+    // SHAKE along the present bond vectors, then RATTLE. An infinite h makes the position move instantaneous, so it
+    // leaves the velocities to RATTLE.
+    project(sim) {
+        const { x, y, count } = sim.store;
+        this.positions(sim, { x: x.slice(0, count), y: y.slice(0, count) }, Infinity);
+        this.velocities(sim);
+    }
+
     velocities(sim) {
         const { x, y, vx, vy, mass, fixed } = sim.store, bc = sim.boundary, pairs = this.pairs;
         for (let iter = 0; iter < this.maxIter; iter++) {

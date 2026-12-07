@@ -45,7 +45,8 @@ A `fromMixture` group takes `species`, `count`, `radius` (or `radiusMin` and `ra
 | `sim.addRigidBodies(set)` / `sim.addSet(set)` / `sim.removeSet(set)` | Chainable; integrable sets besides the default `AtomSet` |
 | `sim.setFixed(indices, on = true)` | Fix or free atoms; the default atom set is rebuilt |
 | `sim.hooks` | `{ postForce: [], endOfStep: [] }`, functions called with `sim` |
-| `sim.addParticle(desc)` / `removeParticle(index)` | O(1) removal |
+| `sim.addParticle(desc)` / `removeParticle(index)` | O(1) removal; the atom's bonds and angles go with it and the moved atom is renumbered in the topology; a rigid-body member throws (dissolve the body first) |
+| `sim.topology` | The `Topology`: bonds, angles, species, special levels and rigid membership, edited with commands and transactions; see [Changing the topology](building-a-system.md#changing-the-topology) |
 | `sim.temperature()` | Instantaneous temperature, `2 KE / (dof kB)`, in the units style (K for real) |
 | `sim.degreesOfFreedom(group?)` | Two per free atom and three per planar rigid body, less those the constraints remove and those of the total momentum: two when the box is periodic in x and y, every atom is free or in a body and every thermostat conserves momentum, or with `zeroCOMVelocity` two (three in a box with no periodic direction) |
 | `sim.initVelocities(temperature)` | Chainable Maxwell-Boltzmann velocity initialization in K |
@@ -85,6 +86,7 @@ sim.store.fixed[i] = 0;
 | `fixed` | `1` for a fixed particle, otherwise `0` |
 | `species` | String label (default `'default'`) |
 | `imageX`, `imageY` | Image flags: the box lengths each atom has wrapped through, as in LAMMPS |
+| `id` | Stable atom id, assigned when the atom is added and carried through swap-removal; `sim.topology.indexOf(id)` gives the current index |
 | `body` | The rigid body an atom belongs to, `-1` for none |
 | `kinematic` | `1` for an atom moved by code (`KinematicSite`), never integrated |
 | `properties` | Per-atom arrays added with `addProperty` |
@@ -170,11 +172,37 @@ Morse pair potential, same species/mixing API: `{ De, re, a }` per species, `ove
 
 #### Others
 
-`CoulombPairForce({ kernel })` (real-space Coulomb pairs for any `Simulation`, with a `DSFKernel` or `EwaldKernel`), `PackedPairForce` (the water slab's cell-sorted Verlet-list Coulomb and shifted-force Lennard-Jones evaluation, behind the `lj/sf/coul/dsf` style; `clamp` sets the distance below which the LJ force is held, default r² = 3 Å²).
+`CoulombPairForce({ kernel })` (real-space Coulomb pairs for any `Simulation`, with a `DSFKernel` or `EwaldKernel`), `PackedPairForce({ kernel, ljCutoff, skin, shellEvery, topology, ljTypes, ljPairs, alwaysCharged, anchored, clamp })` (the water slab's cell-sorted Verlet-list Coulomb and shifted-force Lennard-Jones evaluation, behind the `lj/sf/coul/dsf` style; `clamp` sets the distance below which the LJ force is held, default r² = 3 Å²). `ljTypes` is `{ speciesName: { epsilon, sigma } }` and `ljPairs` lists `{ types: [nameA, nameB], epsilon, sigma }`; with a `topology` it leaves out pairs within a rigid body (level 4, LJ and Coulomb) and bonded pairs whose weights are 0, requires weights of 0 or 1, and reads species, charges, exclusions and the atom count at each list build, so topology edits, `setSpecies` and added or removed atoms take effect at the next evaluation.
 
 ### bond and angle (`src/bond`, `src/angle`)
 
-`HarmonicBondForce({ bonds: [{ i, j, K, r0 }] })`, `FENEBondForce({ bonds: [{ i, j, K, R0, epsilon, sigma }] })` and `HarmonicAngleForce({ angles: [{ i, j, k, K, theta0 }] })` (theta0 in radians here, j the vertex), the forces of the built-in bond and angle styles; `SpecialPairs(count, bonds)` (in `src/core`) lists the 1-2, 1-3 and 1-4 pairs of a bond graph for `setSpecial`.
+`HarmonicBondForce({ bonds: [{ i, j, K, r0 }] })`, `FENEBondForce({ bonds: [{ i, j, K, R0, epsilon, sigma }] })` and `HarmonicAngleForce({ angles: [{ i, j, k, K, theta0 }] })` (theta0 in radians here, j the vertex), the forces of the built-in bond and angle styles; `SpecialPairs(count, bonds, rigid?)` (in `src/core`) lists the 1-2, 1-3 and 1-4 pairs of a bond graph for `setSpecial`, along the shortest bond path through every atom, and with `rigid` (groups of atom indices) gives the members of one group level 4 to each other.
+
+Built with an explicit list, a bonded force keeps a private table, and its fields (`.i`, `.j`, `.K`, `.r0`, `.bonds`, `.angles`) no longer exist. Built by `createSystem`, or with `{ topology, kind, skipTypes }` in place of a list, it reads `sim.topology`'s table and coefficient rows on every call and so follows edits; `skipTypes` (a `Set` of type names) leaves out the types SHAKE holds. Only a force on a topology survives `sim.removeParticle`.
+
+#### Topology and TermTable
+
+`sim.topology` is a `Topology` (`src/core/Topology.js`), and its bond and angle tables are `TermTable`s (`src/core/TermTable.js`). The commands, transactions and queries are in [Changing the topology](building-a-system.md#changing-the-topology); these are the parts a force or fix of your own reads.
+
+| Member | Meaning |
+|--------|---------|
+| `topology.tables.bond`, `.angle` | `TermTable`s |
+| `topology.coefficients(kind)` | One `Float64Array` row of coefficients per type, in internal units, in the order of the style's `coeffs` |
+| `topology.special()` | The `SpecialPairs` snapshot with `level(i, j)`: 1 to 3 along the bonds (all bond types, shaken ones too, through rigid bodies), 4 within one rigid body, 0 otherwise; `null` with no bonds and no bodies. Recompiled when `specialVersion` or the atom count changes |
+| `topology.weights` | `{ lj, coul }`, three weights each for levels 1 to 3 (the `special` input); level 4 is always left out |
+| `topology.version`, `specialVersion`, `speciesVersion` | Counters to watch in a cache: `version` once per committed or rolled-back transaction, `specialVersion` when special levels change, `speciesVersion` on `defineSpecies`, `setSpecies` and `setCharge`; the last two at the command, inside a transaction too |
+| `topology.indexOf(id)` | The index of the atom with that `store.id`, -1 if it was removed |
+| `topology.defineStyle(kind, spec)` | Sets the bond, angle or pair style the types and species are checked against; createSystem does it, and a hand-built system does it before `defineBondType` or `defineSpecies` |
+| `topology.species(name)` | The frozen record of a species (`mass`, `q`, pair coefficients, internal units) |
+| `tx.dU()` | On a transaction begun with `{ energy: true }`: the change of the potential energy so far (units style), with the electrode charges re-solved and new constraints applied, leaving the transaction open for `commit()` or an exact `rollback()` |
+| `force.adoptTypes(from)` | On `PairForce`, `PackedPairForce` and `CoulombPairForce`: takes the type tables of a force the same pair style made for a larger species table; `defineSpecies` calls it. `PackedPairForce` keeps its own `clamp` (the build's default unless given) |
+| `table.kind`, `arity`, `count`, `version` | Bond tables have arity 2, angle tables arity 3 with the vertex in the middle |
+| `table.atoms`, `table.type` | Flat `Int32Array`s: the atoms of term `t` at `atoms[t * arity ...]` and its type index at `type[t]`; valid below `count` |
+| `table.add(type, atoms)`, `removeAt(t)` | Add a term, or swap-remove one (the last term takes index `t`) |
+| `table.find(atoms)`, `termsOf(i)` | The index of the term on those atoms (a bond in either order, an angle with its vertex in the middle), or -1; the terms an atom is in |
+| `table.renumber(from, to)`, `removeAtom(i)` | What atom removal uses: atom `from` becomes `to`, and the terms of an atom are removed |
+
+A `ConstantPotential` also has `resolve(store, sim)`, which solves the electrode charges for the present positions, charges and topology at once, keeping a `'thermo'` mode's charge instead of stepping its thermostat; a transaction with `{ energy: true }` calls it.
 
 ### kspace (`src/kspace`)
 
@@ -273,7 +301,7 @@ sim.addGroup('solvent', solventIndices)
 | `AtomSet` | Every atom that is not fixed, kinematic or owned by another set; built and rebuilt by `sim` | `atoms` |
 | `RigidBodySet({ template, mass?, inertia?, maxOmega? })` | Planar rigid bodies of central-particle form (as HOOMD): each body is a centre of mass, an angle and their velocities, its members stored as fixed atoms placed every step; `template` lists `{ species, mass, charge, radius, dx, dy }` with offsets about the centre of mass | `translation`, `rotation` |
 
-`set.add(store, { x, y, theta }, members?)` adds a body, creating its member atoms or adopting `members`. A thermostat acts on channels, so it sees the translation and rotation of bodies and the velocities of atoms as separate degrees of freedom; CSVR rescales each channel separately by default (`partition: 'all'` rescales them together).
+`set.add(store, { x, y, theta }, members?)` adds a body, creating its member atoms or adopting `members`. `set.remove(b)` swap-removes body `b` (the last body takes index `b`), frees its members and returns what `topology.dissolve` needs to undo it; it leaves the level 4 rows of the topology behind, so use `sim.topology.dissolve` and `adopt`. `set.fit(sim, atoms)` returns the `{ x, y, theta, vx, vy, omega }` that best fits free atoms (in template order) to the template, in internal units. A thermostat acts on channels, so it sees the translation and rotation of bodies and the velocities of atoms as separate degrees of freedom; CSVR rescales each channel separately by default (`partition: 'all'` rescales them together).
 
 ### Thermostats
 
@@ -292,11 +320,11 @@ A subclass of `Thermostat` implements `apply(channels, dt, sim)`.
 
 ### Constraints
 
-`RattleConstraint({ pairs: [[i, j, d], ...], tolerance = 1e-10, maxIter = 500 })` holds fixed distances (SHAKE on positions, RATTLE on velocities) and removes one degree of freedom per pair. `GroupRecenter({ indices })` is non-holonomic: after the drifts it moves a group back so its mass-weighted centre stays where it was at its first step, and removes the group's centre-of-mass velocity (two degrees of freedom); `offset(store, sim)` returns the current displacement in Å. A subclass of `Constraint` sets `holonomic` and implements `positions(sim, reference, h)` and `velocities(sim)`, or `adjust(sim)`, and `dof(group)`.
+`RattleConstraint({ pairs: [[i, j, d], ...], tolerance = 1e-10, maxIter = 500 })` holds fixed distances (SHAKE on positions, RATTLE on velocities) and removes one degree of freedom per pair. `pairs` is a getter: the explicit list, or for the constraint `createSystem` makes (`RattleConstraint.fromTopology(topology, types)`) the bonds of the shaken types in `sim.topology`, each held at its type's `r0`, so a bond added or removed adds or removes a constraint. `project(sim)` (every `Constraint` has it, a no-op by default) puts positions and then velocities on the constraints at once, as at setup; a topology commit with `energy` calls it. `GroupRecenter({ indices })` is non-holonomic: after the drifts it moves a group back so its mass-weighted centre stays where it was at its first step, and removes the group's centre-of-mass velocity (two degrees of freedom); `offset(store, sim)` returns the current displacement in Å. A subclass of `Constraint` sets `holonomic` and implements `positions(sim, reference, h)` and `velocities(sim)`, or `adjust(sim)`, and `dof(group)`.
 
 ### Energy ledger
 
-`sim.ledger` keeps what makes `conserved = kinetic + potential - heat - work + reservoir` constant up to integration error: `heat` from the thermostats (`heat(sim.thermostats)`, including removed ones), `work` from kinematic sites, `reservoir(sim.thermostats)` (a Nosé-Hoover chain's energy) and `epoch`, which `bump()` advances at discrete external changes across which `conserved` jumps.
+`sim.ledger` keeps what makes `conserved = kinetic + potential - heat - work + reservoir - topology` constant up to integration error: `heat` from the thermostats (`heat(sim.thermostats)`, including removed ones), `work` from kinematic sites, `reservoir(sim.thermostats)` (a Nosé-Hoover chain's energy), `topology` (the energy topology edits committed with `{ energy: true }` added) and `epoch`, which `bump()` advances at discrete external changes (including topology edits committed without `energy`) across which `conserved` jumps.
 
 ## Renderers
 
