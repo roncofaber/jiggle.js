@@ -23,7 +23,7 @@ export class RigidBodySet extends IntegrableSet {
         this.template = template.map(m => ({ ...m }));
         this.bodyMass = mass ?? M;
         this.bodyInertia = inertia ?? I;
-        if (!(this.bodyInertia > 0) && template.length > 1) throw new RangeError('RigidBodySet: inertia must be positive');
+        if (!(this.bodyInertia > 0)) throw new RangeError('RigidBodySet: inertia must be positive; give it for a body whose members sit on its centre');
         this.maxOmega = maxOmega;
         this.dx = Float64Array.from(template, m => m.dx);
         this.dy = Float64Array.from(template, m => m.dy);
@@ -66,6 +66,7 @@ export class RigidBodySet extends IntegrableSet {
         }
         this._channels = null;
         this._store = store;
+        this.version++;
         return b;
     }
 
@@ -109,10 +110,11 @@ export class RigidBodySet extends IntegrableSet {
     }
 
     // Member positions: x = X + c dx - s dy and y = Y + s dx + c dy, left to right; y is wrapped when the boundary is
-    // periodic in y, x never (it stays continuous with the body, whose image flags the members share).
+    // periodic in y, and a member wrapped apart from its body counts that wrap in its imageY; x never wraps (it stays
+    // continuous with the body, whose imageX the members share).
     afterDrift(sim) {
         const { x: bx, y: by, theta, cos, sin, dx, dy, members } = this, t = this.template.length;
-        const { x, y } = sim.store, H = sim.height, wrapY = sim.boundary.periodicY;
+        const { x, y, imageY } = sim.store, H = sim.height, wrapY = sim.boundary.periodicY;
         for (let b = 0; b < this.count; b++) {
             const c = Math.cos(theta[b]), s = Math.sin(theta[b]);
             cos[b] = c; sin[b] = s;
@@ -121,7 +123,9 @@ export class RigidBodySet extends IntegrableSet {
                 const i = members[b * t + p];
                 x[i] = X + c * dx[p] - s * dy[p];
                 const v = Y + s * dx[p] + c * dy[p];
-                y[i] = !wrapY || (v >= 0 && v < H) ? v : wrapCoordinate(v, H);
+                if (!wrapY || (v >= 0 && v < H)) { y[i] = v; imageY[i] = this.imageY[b]; continue; }
+                y[i] = wrapCoordinate(v, H);
+                imageY[i] = this.imageY[b] + Math.round((v - y[i]) / H);
             }
         }
     }

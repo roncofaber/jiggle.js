@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-    Simulation, GroupRecenter, LJForce, LangevinThermostat, SlabBoundary, RattleConstraint, VelocityVerletIntegrator, Force, createRng,
+    Simulation, GroupRecenter, LJForce, LangevinThermostat, RegionalCSVRThermostat, SlabBoundary, RattleConstraint, VelocityVerletIntegrator, Force,
+    SpecialPairs, createRng,
 } from '../src/index.js';
 
 test('GroupRecenter holds the COM within 1e-6 Å over 10^4 steps', () => {
@@ -195,4 +196,22 @@ test('removing a constrained atom throws', () => {
     assert.equal(sim.store.count, 9);
     sim.removeParticle(8);
     assert.equal(rattle.pairs.length, 4);
+});
+
+test('a removal a force refuses leaves the constraints untouched', () => {
+    const sim = new Simulation({ width: 30, height: 30, rng: createRng(1) });
+    for (let i = 0; i < 4; i++) sim.addParticle({ x: 5 + 3 * i, y: 5, mass: 10, species: 'A' });
+    sim.addForce(new LJForce({ species: { A: { epsilon: 0.1, sigma: 2 } } }).setSpecial(new SpecialPairs(4, [[0, 3]]), { lj: [0, 0, 0] }));
+    const rattle = new RattleConstraint({ pairs: [[0, 3, 9]] });
+    sim.addConstraint(rattle);
+    assert.throws(() => sim.removeParticle(1), /special/);
+    assert.deepEqual(rattle.pairs, [[0, 3, 9]]);
+});
+
+test('regional CSVR counts constrained degrees of freedom', () => {
+    const { sim } = dimers({ n: 100, width: 80 });
+    sim.addThermostat(new RegionalCSVRThermostat({ temperature: 300, tau: 50, region: 20 }));
+    let sum = 0;
+    for (let k = 0; k < 4000; k++) { sim.step(); if (k >= 2000) sum += sim.temperature(); }
+    assert.ok(Math.abs(sum / 2000 / 300 - 1) < 0.03, `mean temperature ${sum / 2000} K`);
 });

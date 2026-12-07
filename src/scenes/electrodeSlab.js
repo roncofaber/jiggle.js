@@ -105,6 +105,7 @@ export function createElectrodeSlab(options = {}) {
         setProbe(p) { coulomb.probe = p; },
         relax(steps = 500) {
             const timeFs = sim.timeFs;
+            sim.ledger.bump();
             try {
                 relaxWith([[sim, 'dt', 0.5], [thermostat, 'gamma', 0.2], [sim, 'maxSpeed', 0.05]], steps, () => sim.step());
             } finally {

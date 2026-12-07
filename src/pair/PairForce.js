@@ -66,11 +66,10 @@ export class PairForce extends Force {
         return this;
     }
 
+    assertRemovable() { if (this._special) SpecialPairs.refuseRemoval(this); }
+
     // Swap-remove reorders indices, so a stored pair list would point at the wrong particles.
-    onRemove() {
-        if (this._special) SpecialPairs.refuseRemoval(this);
-        this._stale = true;
-    }
+    onRemove() { this._stale = true; }
 
     _needsRebuild(store, sim, periodic) {
         const { count } = store;

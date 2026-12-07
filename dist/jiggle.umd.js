@@ -358,6 +358,9 @@
     // drift, wrap, afterDrift (write member positions), forces, gatherForces, kick, guard, afterKick (write member
     // velocities). A set owns its atoms: owns(i) is true for each, and nothing else integrates them.
     class IntegrableSet {
+        // Bumped when the set takes or adopts atoms, so the simulation rebuilds the free atoms around it.
+        version = 0;
+
         kick(h, sim) { throw new Error(`${this.constructor.name} must implement kick`); }
 
         drift(h, sim) { throw new Error(`${this.constructor.name} must implement drift`); }
@@ -615,7 +618,7 @@
             this._userSets       = [];
             this._atoms          = null;
             this._topologyStale  = true;
-            this._seen           = { count: -1, vx: null };
+            this._seen           = { count: -1, vx: null, sets: 0 };
             this.store           = new ParticleStore(Math.max(count, 32));
             for (let i = 0; i < count; i++) this.store.add(this._mkDesc());
         }
@@ -724,7 +727,7 @@
         removeParticle(index) {
             const last = this.store.count - 1;
             // Forces first: a bonded force refuses by throwing, before any constraint has renumbered its indices.
-            for (const part of [...this.forces, ...this.constraints, ...this._userSets]) part.assertRemovable?.(index);
+            for (const part of [...this.forces, ...this.constraints, ...this._userSets]) part.assertRemovable?.(index, this);
             for (const c of this.constraints) c.onRemove?.(index, last, this.store);
             for (const f of this.forces) f.onRemove?.(index, last, this.store);
             for (const set of this._userSets) set.onRemove(index, last, this.store);
@@ -766,10 +769,9 @@
         }
 
         addGroup(name, indices) {
-            const group = new Group(name, indices);
-            this.groups.set(name, group);
+            this.groups.set(name, new Group(name, indices));
             this.topologyVersion++;
-            return group;
+            return this;
         }
 
         markTopologyStale() {
@@ -782,7 +784,9 @@
         // boundary removes atoms.
         refresh() {
             const store = this.store;
-            if (!this._topologyStale && this._seen.count === store.count && this._seen.vx === store.vx) return;
+            let sets = 0;
+            for (const s of this._userSets) sets += s.version;
+            if (!this._topologyStale && this._seen.count === store.count && this._seen.vx === store.vx && this._seen.sets === sets) return;
             const owned = new Uint8Array(store.count);
             for (const set of this._userSets) for (let i = 0; i < store.count; i++) if (set.owns(i)) owned[i] = 1;
             const free = [];
@@ -792,7 +796,7 @@
             // Bodies added since the last refresh have their members placed
             for (const set of this._userSets) { set.afterDrift(this); set.afterKick(this); }
             this._topologyStale = false;
-            this._seen = { count: store.count, vx: store.vx };
+            this._seen = { count: store.count, vx: store.vx, sets };
             this.topologyVersion++;
         }
 
@@ -1440,11 +1444,10 @@
             return this;
         }
 
+        assertRemovable() { if (this._special) SpecialPairs.refuseRemoval(this); }
+
         // Swap-remove reorders indices, so a stored pair list would point at the wrong particles.
-        onRemove() {
-            if (this._special) SpecialPairs.refuseRemoval(this);
-            this._stale = true;
-        }
+        onRemove() { this._stale = true; }
 
         _needsRebuild(store, sim, periodic) {
             const { count } = store;
@@ -1834,7 +1837,7 @@
             return this;
         }
 
-        onRemove() { if (this._special) SpecialPairs.refuseRemoval(this); }
+        assertRemovable() { if (this._special) SpecialPairs.refuseRemoval(this); }
 
         _pairs(store, sim, visit) {
             const { x, y, charge, count } = store, { rc2 } = this.kernel, bc = sim.boundary;
@@ -2053,7 +2056,7 @@
 
     // CSVR in slabs of width `region` (Å) along `axis`: each channel's entries are binned by position (a body's centre for
     // its channels), adjacent bins are merged left to right until each holds at least minDof degrees of freedom, and each
-    // merged bin gets its own factor. Heat made in one slab is removed there, not from the whole box, while each slab
+    // merged bin gets its own factor, with the degrees of freedom of its atoms less the holonomic constraints inside it. Heat made in one slab is removed there, not from the whole box, while each slab
     // still samples the canonical distribution. A slab with no entries is skipped.
     class RegionalCSVRThermostat extends Thermostat {
         constructor({ tau = 100, region = 20, axis = 'x', minDof = 10, ...options } = {}) {
@@ -2094,6 +2097,17 @@
                 if (start < nBins && last >= 0) for (let b = start; b < nBins; b++) merged[b] = last;
                 const groupK = new Float64Array(nBins), groupDof = new Int32Array(nBins);
                 for (let b = 0; b < nBins; b++) { groupK[merged[b]] += K[b]; groupDof[merged[b]] += n[b] * nc; }
+                const holonomic = ch.name === 'atoms' ? sim.constraints.filter(c => c.holonomic) : [];
+                if (holonomic.length) {
+                    const binOf = new Map();
+                    for (let e = 0; e < slot.length; e++) binOf.set(ch.atom[e], merged[bin[e]]);
+                    for (let b = 0; b < nBins; b++) {
+                        if (merged[b] !== b || !groupDof[b]) continue;
+                        const inside = { has: i => binOf.get(i) === b };
+                        for (const c of holonomic) groupDof[b] -= c.dof(inside);
+                        groupDof[b] = Math.max(1, groupDof[b]);
+                    }
+                }
                 for (let b = 0; b < nBins; b++) {
                     if (merged[b] === b && groupDof[b] > 0) factor[b] = rescaleFactor(this.rng, groupK[b], groupDof[b], kBT, c);
                 }
@@ -2603,7 +2617,7 @@
             this.template = template.map(m => ({ ...m }));
             this.bodyMass = mass ?? M;
             this.bodyInertia = inertia ?? I;
-            if (!(this.bodyInertia > 0) && template.length > 1) throw new RangeError('RigidBodySet: inertia must be positive');
+            if (!(this.bodyInertia > 0)) throw new RangeError('RigidBodySet: inertia must be positive; give it for a body whose members sit on its centre');
             this.maxOmega = maxOmega;
             this.dx = Float64Array.from(template, m => m.dx);
             this.dy = Float64Array.from(template, m => m.dy);
@@ -2646,6 +2660,7 @@
             }
             this._channels = null;
             this._store = store;
+            this.version++;
             return b;
         }
 
@@ -2689,10 +2704,11 @@
         }
 
         // Member positions: x = X + c dx - s dy and y = Y + s dx + c dy, left to right; y is wrapped when the boundary is
-        // periodic in y, x never (it stays continuous with the body, whose image flags the members share).
+        // periodic in y, and a member wrapped apart from its body counts that wrap in its imageY; x never wraps (it stays
+        // continuous with the body, whose imageX the members share).
         afterDrift(sim) {
             const { x: bx, y: by, theta, cos, sin, dx, dy, members } = this, t = this.template.length;
-            const { x, y } = sim.store, H = sim.height, wrapY = sim.boundary.periodicY;
+            const { x, y, imageY } = sim.store, H = sim.height, wrapY = sim.boundary.periodicY;
             for (let b = 0; b < this.count; b++) {
                 const c = Math.cos(theta[b]), s = Math.sin(theta[b]);
                 cos[b] = c; sin[b] = s;
@@ -2701,7 +2717,9 @@
                     const i = members[b * t + p];
                     x[i] = X + c * dx[p] - s * dy[p];
                     const v = Y + s * dx[p] + c * dy[p];
-                    y[i] = !wrapY || (v >= 0 && v < H) ? v : wrapCoordinate(v, H);
+                    if (!wrapY || (v >= 0 && v < H)) { y[i] = v; imageY[i] = this.imageY[b]; continue; }
+                    y[i] = wrapCoordinate(v, H);
+                    imageY[i] = this.imageY[b] + Math.round((v - y[i]) / H);
                 }
             }
         }
@@ -7103,6 +7121,7 @@
             setProbe(p) { coulomb.probe = p; },
             relax(steps = 500) {
                 const timeFs = sim.timeFs;
+                sim.ledger.bump();
                 try {
                     relaxWith([[sim, 'dt', 0.5], [thermostat, 'gamma', 0.2], [sim, 'maxSpeed', 0.05]], steps, () => sim.step());
                 } finally {

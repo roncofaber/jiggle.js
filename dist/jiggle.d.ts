@@ -137,7 +137,7 @@ export class Simulation {
         boundary?: SimulationOptions['boundary']; dt?: number; maxSpeed?: number;
     }): Simulation;
 
-    step(context?: object): void;
+    step(): void;
     resize(width: number, height: number): void;
     addForce(force: object): this;
     removeForce(force: object): this;
@@ -213,20 +213,27 @@ export class BAOABIntegrator extends Integrator {
 /** BAOAB without the thermostat slot (NVE). */
 export class VelocityVerletIntegrator extends BAOABIntegrator {}
 
-/** A list of velocity components a thermostat acts on, with their inverse inertia and owning atoms. */
+/** One kind of velocity a thermostat acts on: entry k has components v[c][slot[k]], inertia mass[slot[k]], position x[slot[k]], y[slot[k]], and belongs to atom atom[k]. */
 export class Channel {
     name: string;
-    count: number;
-    dof: number;
+    slot: Int32Array;
+    atom: Int32Array;
     v: Float64Array[];
-    inv: Float64Array;
-    index: Int32Array;
+    mass: Float64Array;
+    x: Float64Array;
+    y: Float64Array;
+    readonly count: number;
+    readonly dof: number;
     /** In amu Å²/fs². */
     kinetic(): number;
+    /** The entries whose atom passes keep(atom), over the same arrays. */
+    subset(keep: (atom: number) => boolean): Channel;
 }
 
 /** Something the integrator moves: atoms, rigid bodies. */
 export abstract class IntegrableSet {
+    /** Bumped when the set takes or adopts atoms, so the simulation rebuilds its free atoms. */
+    version: number;
     kick(h: number, sim: Simulation): void;
     drift(h: number, sim: Simulation): void;
     wrap(sim: Simulation): void;
@@ -257,7 +264,7 @@ export class RigidBodySet extends IntegrableSet {
     vx: Float64Array; vy: Float64Array; omega: Float64Array;
     imageX: Int32Array; imageY: Int32Array;
     /** Adds a body, creating its member atoms or adopting members; returns its index. */
-    add(store: ParticleStore, pose: { x: number; y: number; theta?: number }, members?: ArrayLike<number>): number;
+    add(store: ParticleStore, pose: { x: number; y: number; theta?: number; vx?: number; vy?: number; omega?: number }, members?: ArrayLike<number>): number;
 }
 
 export interface ThermostatOptions {

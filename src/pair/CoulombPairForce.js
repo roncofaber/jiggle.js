@@ -27,7 +27,7 @@ export class CoulombPairForce extends Force {
         return this;
     }
 
-    onRemove() { if (this._special) SpecialPairs.refuseRemoval(this); }
+    assertRemovable() { if (this._special) SpecialPairs.refuseRemoval(this); }
 
     _pairs(store, sim, visit) {
         const { x, y, charge, count } = store, { rc2 } = this.kernel, bc = sim.boundary;

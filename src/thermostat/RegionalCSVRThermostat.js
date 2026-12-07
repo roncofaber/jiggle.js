@@ -4,7 +4,7 @@ import { KB, FORCE_CONV } from '../utils/units.js';
 
 // CSVR in slabs of width `region` (Å) along `axis`: each channel's entries are binned by position (a body's centre for
 // its channels), adjacent bins are merged left to right until each holds at least minDof degrees of freedom, and each
-// merged bin gets its own factor. Heat made in one slab is removed there, not from the whole box, while each slab
+// merged bin gets its own factor, with the degrees of freedom of its atoms less the holonomic constraints inside it. Heat made in one slab is removed there, not from the whole box, while each slab
 // still samples the canonical distribution. A slab with no entries is skipped.
 export class RegionalCSVRThermostat extends Thermostat {
     constructor({ tau = 100, region = 20, axis = 'x', minDof = 10, ...options } = {}) {
@@ -45,6 +45,17 @@ export class RegionalCSVRThermostat extends Thermostat {
             if (start < nBins && last >= 0) for (let b = start; b < nBins; b++) merged[b] = last;
             const groupK = new Float64Array(nBins), groupDof = new Int32Array(nBins);
             for (let b = 0; b < nBins; b++) { groupK[merged[b]] += K[b]; groupDof[merged[b]] += n[b] * nc; }
+            const holonomic = ch.name === 'atoms' ? sim.constraints.filter(c => c.holonomic) : [];
+            if (holonomic.length) {
+                const binOf = new Map();
+                for (let e = 0; e < slot.length; e++) binOf.set(ch.atom[e], merged[bin[e]]);
+                for (let b = 0; b < nBins; b++) {
+                    if (merged[b] !== b || !groupDof[b]) continue;
+                    const inside = { has: i => binOf.get(i) === b };
+                    for (const c of holonomic) groupDof[b] -= c.dof(inside);
+                    groupDof[b] = Math.max(1, groupDof[b]);
+                }
+            }
             for (let b = 0; b < nBins; b++) {
                 if (merged[b] === b && groupDof[b] > 0) factor[b] = rescaleFactor(this.rng, groupK[b], groupDof[b], kBT, c);
             }

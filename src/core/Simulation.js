@@ -47,7 +47,7 @@ export class Simulation {
         this._userSets       = [];
         this._atoms          = null;
         this._topologyStale  = true;
-        this._seen           = { count: -1, vx: null };
+        this._seen           = { count: -1, vx: null, sets: 0 };
         this.store           = new ParticleStore(Math.max(count, 32));
         for (let i = 0; i < count; i++) this.store.add(this._mkDesc());
     }
@@ -156,7 +156,7 @@ export class Simulation {
     removeParticle(index) {
         const last = this.store.count - 1;
         // Forces first: a bonded force refuses by throwing, before any constraint has renumbered its indices.
-        for (const part of [...this.forces, ...this.constraints, ...this._userSets]) part.assertRemovable?.(index);
+        for (const part of [...this.forces, ...this.constraints, ...this._userSets]) part.assertRemovable?.(index, this);
         for (const c of this.constraints) c.onRemove?.(index, last, this.store);
         for (const f of this.forces) f.onRemove?.(index, last, this.store);
         for (const set of this._userSets) set.onRemove(index, last, this.store);
@@ -198,10 +198,9 @@ export class Simulation {
     }
 
     addGroup(name, indices) {
-        const group = new Group(name, indices);
-        this.groups.set(name, group);
+        this.groups.set(name, new Group(name, indices));
         this.topologyVersion++;
-        return group;
+        return this;
     }
 
     markTopologyStale() {
@@ -214,7 +213,9 @@ export class Simulation {
     // boundary removes atoms.
     refresh() {
         const store = this.store;
-        if (!this._topologyStale && this._seen.count === store.count && this._seen.vx === store.vx) return;
+        let sets = 0;
+        for (const s of this._userSets) sets += s.version;
+        if (!this._topologyStale && this._seen.count === store.count && this._seen.vx === store.vx && this._seen.sets === sets) return;
         const owned = new Uint8Array(store.count);
         for (const set of this._userSets) for (let i = 0; i < store.count; i++) if (set.owns(i)) owned[i] = 1;
         const free = [];
@@ -224,7 +225,7 @@ export class Simulation {
         // Bodies added since the last refresh have their members placed
         for (const set of this._userSets) { set.afterDrift(this); set.afterKick(this); }
         this._topologyStale = false;
-        this._seen = { count: store.count, vx: store.vx };
+        this._seen = { count: store.count, vx: store.vx, sets };
         this.topologyVersion++;
     }
 

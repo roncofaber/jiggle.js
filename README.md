@@ -526,7 +526,7 @@ A `fromMixture` group takes `species`, `count`, `radius` (or `radiusMin` and `ra
 
 | Member | Description |
 |--------|-------------|
-| `sim.step(context?)` | Advance one fixed-`dt` tick through `sim.integrator`; see [Dynamics](#dynamics-srcintegrate-srcthermostat-srcconstrain) |
+| `sim.step()` | Advance one fixed-`dt` tick through `sim.integrator`; see [Dynamics](#dynamics-srcintegrate-srcthermostat-srcconstrain) |
 | `sim.resize(width, height)` | Rescale the box and particle positions |
 | `sim.addForce(force)` / `removeForce(force)` | Chainable |
 | `sim.addConstraint(constraint)` / `sim.removeConstraint(constraint)` | Chainable; a `Constraint` instance, applied inside the step |

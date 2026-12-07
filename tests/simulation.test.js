@@ -483,8 +483,9 @@ test('heat tallies the energy the thermostat exchanged', () => {
 test('an absorbing boundary removes atoms while a thermostat on a group runs', () => {
     const rng = createRng(4), sim = new Simulation({ width: 100, height: 100, rng, boundary: new AbsorbingBoundary() });
     for (let i = 0; i < 100; i++) sim.addParticle({ x: 10 + 80 * rng.random(), y: 10 + 80 * rng.random(), vx: 0.2, mass: 18 });
-    const group = sim.addGroup('first', Array.from({ length: 50 }, (_, i) => i));
-    sim.addThermostat(new LangevinThermostat({ temperature: 300, gamma: 0.001, group: 'first' }));
+    sim.addGroup('first', Array.from({ length: 50 }, (_, i) => i))
+        .addThermostat(new LangevinThermostat({ temperature: 300, gamma: 0.001, group: 'first' }));
+    const group = sim.groups.get('first');
     for (let k = 0; k < 300; k++) sim.step();
     const { x, y, count } = sim.store;
     assert.ok(count > 0 && count < 100, `${count} atoms left`);

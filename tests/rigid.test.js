@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     Simulation, RigidBodySet, LJForce, LangevinThermostat, CSVRThermostat, NoseHooverChainThermostat, VelocityVerletIntegrator,
-    PeriodicBoundary, SlabBoundary, createRng, KB, FORCE_CONV,
+    PeriodicBoundary, SlabBoundary, ReflectiveBoundary, createRng, KB, FORCE_CONV,
 } from '../src/index.js';
 
 // An equilateral triangle of three equal masses, 1.5 Å from its centre
@@ -85,8 +85,9 @@ test('bodies cross periodic and slab boundaries intact', () => {
             moved += Math.abs(set.imageX[b]) + Math.abs(set.imageY[b]);
             for (let p = 0; p < t; p++) {
                 const i = set.members[b * t + p];
+                const H = sim.height, uy = set.y[b] + H * set.imageY[b] + set.sin[b] * set.dx[p] + set.cos[b] * set.dy[p];
                 assert.equal(sim.store.imageX[i], set.imageX[b]);
-                assert.equal(sim.store.imageY[i], set.imageY[b]);
+                assert.ok(Math.abs(sim.store.y[i] + H * sim.store.imageY[i] - uy) < 1e-9, `body ${b} member ${p} unwraps off its body`);
             }
         }
         assert.ok(moved > 0, `${boundary.constructor.name}: no body crossed`);
@@ -100,4 +101,31 @@ test('removing a member atom throws', () => {
     assert.equal(sim.store.count, 13);
     sim.removeParticle(12);
     assert.equal(sim.store.count, 12);
+});
+
+test('member image flags unwrap to the rigid geometry', () => {
+    const sim = new Simulation({ width: 30, height: 30, boundary: new PeriodicBoundary(), rng: createRng(1) });
+    const set = new RigidBodySet({ template: [{ mass: 10, dx: 0, dy: 1.5 }, { mass: 10, dx: 0, dy: -1.5 }] });
+    set.add(sim.store, { x: 15, y: 29, vy: 0.05 });
+    sim.addRigidBodies(set);
+    const [a, b] = set.members, { y, imageY } = sim.store;
+    for (let k = 0; k < 200; k++) {
+        sim.step();
+        assert.ok(Math.abs(Math.abs(y[a] + 30 * imageY[a] - y[b] - 30 * imageY[b]) - 3) < 1e-9, `step ${k}`);
+    }
+});
+
+test('atoms adopted into a body after the set was added leave the free atoms', () => {
+    const sim = new Simulation({ width: 40, height: 40, boundary: new ReflectiveBoundary(), rng: createRng(4) });
+    const set = new RigidBodySet({ template: [{ mass: 10, dx: 0, dy: 1 }, { mass: 10, dx: 0, dy: -1 }] });
+    sim.addRigidBodies(set);
+    for (let i = 0; i < 4; i++) sim.addParticle({ x: 10 + 5 * i, y: 20, mass: 10 });
+    sim.step();
+    set.add(sim.store, { x: 20, y: 10 }, [0, 1]);
+    assert.equal(sim.degreesOfFreedom(), 2 * 2 + 3);
+});
+
+test('a template without rotational inertia needs an explicit one', () => {
+    assert.throws(() => new RigidBodySet({ template: [{ mass: 10, dx: 0, dy: 0 }] }), /inertia/);
+    assert.equal(new RigidBodySet({ template: [{ mass: 10, dx: 0, dy: 0 }], inertia: 5 }).bodyInertia, 5);
 });

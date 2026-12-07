@@ -391,3 +391,10 @@ test('the scene clock is the simulation clock, and relax leaves it where it was'
     assert.equal(scene.sim.timeFs, 3 * scene.sim.dt);
     assert.equal(scene.timeFs, scene.sim.timeFs);
 });
+
+test('relax starts a new energy epoch', () => {
+    const scene = createElectrodeSlab({ ...BOX });
+    const epoch = scene.sim.energy().epoch;
+    scene.relax(5);
+    assert.ok(scene.sim.energy().epoch > epoch);
+});
