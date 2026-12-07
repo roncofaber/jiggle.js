@@ -37,6 +37,8 @@ export { FENEBondForce }      from './bond/FENEBondForce.js';
 export { HarmonicAngleForce } from './angle/HarmonicAngleForce.js';
 
 // constrain
+export { Constraint }         from './constrain/Constraint.js';
+export { RattleConstraint }   from './constrain/RattleConstraint.js';
 export { GroupRecenter }      from './constrain/GroupRecenter.js';
 
 // fix

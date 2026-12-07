@@ -7,5 +7,8 @@ export class Force {
 
     potentialEnergy(store, sim) { return 0; }
 
+    // Throws if atom index cannot be removed; checked on every part before any is renumbered.
+    assertRemovable(index) {}
+
     onRemove(index, last, store) {}
 }

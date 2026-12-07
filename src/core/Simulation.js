@@ -5,6 +5,7 @@ import { createRng }         from '../utils/random.js';
 import { rejectUnknown }     from '../utils/validate.js';
 import { jitteredGrid }      from '../utils/placement.js';
 import { Group }             from './Group.js';
+import { Constraint }        from '../constrain/Constraint.js';
 import { EnergyLedger }      from './EnergyLedger.js';
 import { AtomSet }           from '../integrate/AtomSet.js';
 import { BAOABIntegrator }   from '../integrate/BAOABIntegrator.js';
@@ -155,9 +156,10 @@ export class Simulation {
     removeParticle(index) {
         const last = this.store.count - 1;
         // Forces first: a bonded force refuses by throwing, before any constraint has renumbered its indices.
+        for (const part of [...this.forces, ...this.constraints, ...this._userSets]) part.assertRemovable?.(index);
+        for (const c of this.constraints) c.onRemove?.(index, last, this.store);
         for (const f of this.forces) f.onRemove?.(index, last, this.store);
         for (const set of this._userSets) set.onRemove(index, last, this.store);
-        for (const c of this.constraints) c.onRemove?.(index, last, this.store);
         for (const g of this.groups.values()) g.onRemove(index, last);
         this.store.remove(index);
         this._forcesStale = true;
@@ -270,6 +272,7 @@ export class Simulation {
     // ── Constraint management ─────────────────────────────────────────
 
     addConstraint(constraint) {
+        if (!(constraint instanceof Constraint)) throw new TypeError('addConstraint: expects a Constraint (RattleConstraint, GroupRecenter or a subclass)');
         this.constraints.push(constraint);
         return this;
     }
@@ -313,18 +316,36 @@ export class Simulation {
 
     // Two per free particle, less the two of the total momentum, which is conserved only in a fully periodic
     // box with nothing pinned (forces that break it, such as a Langevin bath, are not detected).
-    degreesOfFreedom() {
+    // Of the whole system, or of a group (a name or a Group): the channels' degrees of freedom, less those the
+    // constraints remove and, for the whole system, the conserved momentum.
+    degreesOfFreedom(group = null) {
         this.refresh();
+        const g = typeof group === 'string' ? this.groups.get(group) : group;
         let dof = 0;
-        for (const set of this.sets) for (const c of set.channels()) dof += c.dof;
-        return dof - this.momentumDof();
+        for (const set of this.sets) for (const c of set.channels()) dof += g ? c.subset(i => g.has(i)).dof : c.dof;
+        return dof - this.constraintDof(g) - (g ? 0 : this.momentumDof());
     }
 
-    // 2 when every atom is free in a fully periodic box, so the integrator conserves the total momentum, else 0.
+    constraintDof(group = null) {
+        let n = 0;
+        for (const c of this.constraints) n += c.dof?.(group) ?? 0;
+        return n;
+    }
+
+    // 2 when the total momentum is conserved: every atom free in a fully periodic box, no thermostat that kicks
+    // atoms independently or acts on part of them, and nothing recentred.
     momentumDof() {
         this.refresh();
         const n = this._atoms.indices.length, bc = this.boundary;
-        return bc?.periodicX && bc?.periodicY && n === this.store.count && n > 1 ? 2 : 0;
+        const conserved = bc?.periodicX && bc?.periodicY && n === this.store.count && n > 1
+            && this.thermostats.every(t => t.enabled === false || (t.conservesMomentum && t.group === null))
+            && this.constraints.every(c => c.holonomic !== false);
+        return conserved ? 2 : 0;
+    }
+
+    // Removes the velocity components the holonomic constraints forbid; thermostats call it after acting.
+    projectVelocities() {
+        for (const c of this.constraints) if (c.holonomic) c.velocities(this);
     }
 
     // Instantaneous temperature from 2D equipartition, KE = dof kBT / 2, in the units style (K for real).
@@ -351,6 +372,7 @@ export class Simulation {
             const vcx = px / M, vcy = py / M;
             for (const i of idx) { vx[i] -= vcx; vy[i] -= vcy; }
         }
+        this.projectVelocities();
         return this;
     }
 

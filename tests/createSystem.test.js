@@ -172,3 +172,20 @@ test('createSystem: thermostat styles act on a named group every n steps', () =>
     assert.deepEqual([t.constructor.name, t.group, t.every, t.region], ['RegionalCSVRThermostat', 'left', 5, 15]);
     assert.throws(() => createSystem(input({ group: 'right' })), /unknown group 'right'/);
 });
+
+test('shake constrains the named bond types', () => {
+    const input = constraints => ({
+        box: { width: 40, height: 40 }, timestep: 1, seed: 3, velocity: { temperature: 300 },
+        forceField: { O: { mass: 16, epsilon: 0.1, sigma: 3 }, bonds: { OO: { K: 100, r0: 1.5 }, soft: { K: 1, r0: 4 } } },
+        atoms: [{ species: 'O', x: 10, y: 10 }, { species: 'O', x: 11.5, y: 10 }, { species: 'O', x: 25, y: 20 }, { species: 'O', x: 29, y: 20 }],
+        pair: { style: 'lj/cut', cutoff: 8 }, bond: { style: 'harmonic' }, bonds: [['OO', 0, 1], ['soft', 2, 3]], constraints,
+    });
+    const sim = createSystem(input([{ style: 'shake', bonds: ['OO'] }]));
+    assert.equal(sim.forces.find(f => f.constructor.name === 'HarmonicBondForce').i.length, 1);
+    assert.equal(sim.degreesOfFreedom(), 8 - 1 - 2);
+    for (let k = 0; k < 500; k++) sim.step();
+    const { x, y } = sim.store;
+    assert.ok(Math.abs(Math.hypot(x[1] - x[0], y[1] - y[0]) / 1.5 - 1) < 1e-8);
+    assert.throws(() => createSystem(input([{ style: 'shake', bonds: ['OH'] }])), /bond type 'OH'/);
+    assert.throws(() => createSystem(input([{ style: 'rattle', bonds: ['OO'] }])), /shake/);
+});

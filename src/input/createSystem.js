@@ -12,9 +12,10 @@ import './builtinStyles.js';
 import { Thermostat }          from '../thermostat/Thermostat.js';
 import { BAOABIntegrator }     from '../integrate/BAOABIntegrator.js';
 import { VelocityVerletIntegrator } from '../integrate/VelocityVerletIntegrator.js';
+import { RattleConstraint }    from '../constrain/RattleConstraint.js';
 import { TERMS, findTermStyle, readTerms, readSpecial, specialPairs } from './topology.js';
 
-const TOP = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'bond', 'angle', 'bonds', 'angles', 'special', 'neighbor', 'velocity', 'fixes', 'seed', 'properties', 'integrator', 'groups'];
+const TOP = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'bond', 'angle', 'bonds', 'angles', 'special', 'neighbor', 'velocity', 'fixes', 'seed', 'properties', 'integrator', 'groups', 'constraints'];
 const INTEGRATORS = { baoab: BAOABIntegrator, verlet: VelocityVerletIntegrator };
 const BASE_SPECIES = { mass: 'mass', q: 'charge' };
 const ATOM_FIELDS = { x: 'length', y: 'length', vx: 'velocity', vy: 'velocity' };
@@ -177,7 +178,7 @@ export function createSystem(input = {}) {
     const pairSpec = findPairStyle(input.pair);
     const termSpecs = { bond: findTermStyle('bond', input.bond, input.bonds), angle: findTermStyle('angle', input.angle, input.angles) };
     const {
-        units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed, bond, angle, bonds, angles, special, properties, integrator = 'baoab', groups = {},
+        units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed, bond, angle, bonds, angles, special, properties, integrator = 'baoab', groups = {}, constraints = [],
     } = toInternal(input, u, pairSpec, termSpecs);
     if (!box || typeof box !== 'object') throw new RangeError('createSystem: box { width, height } is required');
     rejectUnknown('createSystem box', box, ['width', 'height']);
@@ -201,9 +202,11 @@ export function createSystem(input = {}) {
     };
     const weights = readSpecial(special);
     addPair(sim, pair, pairSpec, species, pairs, neighbor, specialPairs(sim.store.count, terms.bond), weights);
+    const shaken = readShake(constraints, terms.bond);
     for (const [kind, t] of Object.entries(terms)) {
         if (!t) continue;
-        const force = termSpecs[kind].make(t.params, { sim, types: t.types, [TERMS[kind].list]: t.entries });
+        const entries = kind === 'bond' ? t.entries.filter(b => !shaken.types.has(b.type)) : t.entries;
+        const force = termSpecs[kind].make(t.params, { sim, types: t.types, [TERMS[kind].list]: entries });
         if (force) sim.addForce(force);
     }
 
@@ -227,6 +230,29 @@ export function createSystem(input = {}) {
         sim.addForce(part);
     }
 
+    for (const c of shaken.constraints) sim.addConstraint(c);
+
     if (velocity) setTemperature(sim, velocity);
     return sim;
+}
+
+// constraints: [{ style: 'shake', bonds: [type, ...], tolerance?, maxIter? }]: the bonds of those types become fixed
+// distances at their r0, held by SHAKE and RATTLE, and leave the bond force; they still count as bonds for the special
+// pair weights.
+function readShake(constraints, bonds) {
+    if (!Array.isArray(constraints)) throw new RangeError('createSystem: constraints must be an array');
+    const types = new Set(), out = [];
+    for (const c of constraints) {
+        if (!c || c.style !== 'shake') throw new RangeError(`createSystem: unknown constraint style '${c?.style}'; known: shake`);
+        rejectUnknown("createSystem constraint 'shake'", c, ['style', 'bonds', 'tolerance', 'maxIter']);
+        if (!Array.isArray(c.bonds) || !c.bonds.length) throw new RangeError("createSystem constraint 'shake': bonds must list bond types");
+        for (const type of c.bonds) {
+            if (!bonds || !(type in bonds.types)) throw new RangeError(`createSystem constraint 'shake': bond type '${type}' is not in forceField.bonds`);
+            if (!(bonds.types[type].r0 > 0)) throw new RangeError(`createSystem constraint 'shake': bond type '${type}' needs a positive r0`);
+            types.add(type);
+        }
+        const pairs = bonds.entries.filter(b => c.bonds.includes(b.type)).map(b => [b.i, b.j, b.r0]);
+        if (pairs.length) out.push(new RattleConstraint({ pairs, ...(c.tolerance !== undefined && { tolerance: c.tolerance }), ...(c.maxIter !== undefined && { maxIter: c.maxIter }) }));
+    }
+    return { types, constraints: out };
 }

@@ -13,6 +13,7 @@ const YOSHIDA = [W1, 1 - 2 * W1, W1];
 export class NoseHooverChainThermostat extends Thermostat {
     constructor({ tau = 100, chain = 3, nRespa = 4, ...options } = {}) {
         super(options);
+        this.conservesMomentum = true;
         if (!(tau > 0)) throw new RangeError('NoseHooverChainThermostat: tau must be positive');
         if (!Number.isInteger(nRespa) || nRespa <= 0) throw new RangeError('nRespa must be a positive integer');
         if (!Number.isInteger(chain) || chain <= 0) throw new RangeError('chain must be a positive integer');

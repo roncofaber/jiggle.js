@@ -9,6 +9,7 @@ import { KB, FORCE_CONV } from '../utils/units.js';
 export class CSVRThermostat extends Thermostat {
     constructor({ tau = 100, partition = 'channel', ...options } = {}) {
         super(options);
+        this.conservesMomentum = partition === 'all';
         if (!(tau > 0)) throw new RangeError('CSVRThermostat: tau must be positive');
         if (partition !== 'channel' && partition !== 'all') throw new RangeError(`CSVRThermostat: partition must be 'channel' or 'all', got ${partition}`);
         this.tau = tau;

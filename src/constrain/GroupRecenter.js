@@ -1,5 +1,13 @@
-export class GroupRecenter {
+import { Constraint } from './Constraint.js';
+
+// Holds the centre of mass of a group of atoms where it was at its first application, and its momentum at zero: once
+// a step, after the drifts and before the forces, the group is shifted back and its mean velocity removed. Non-holonomic, so it acts
+// once rather than in every drift; it removes the group's two centre-of-mass degrees of freedom.
+export class GroupRecenter extends Constraint {
+    holonomic = false;
+
     constructor({ indices }) {
+        super();
         this.indices = indices;
         this.x0      = null;
         this.y0      = null;
@@ -40,6 +48,14 @@ export class GroupRecenter {
         }
         if (this.M === 0) return [0, 0, 0, 0];
         return [dx / this.M, dy / this.M, px / this.M, py / this.M];
+    }
+
+    dof(group = null) {
+        return !group || this.indices.every(i => group.has(i)) ? 2 : 0;
+    }
+
+    adjust(sim) {
+        this.apply(sim.store, sim);
     }
 
     apply(store, sim) {

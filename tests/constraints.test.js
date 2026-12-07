@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-    Simulation, GroupRecenter, LJForce, LangevinThermostat, SlabBoundary,
+    Simulation, GroupRecenter, LJForce, LangevinThermostat, SlabBoundary, RattleConstraint, VelocityVerletIntegrator, Force, createRng,
 } from '../src/index.js';
 
 test('GroupRecenter holds the COM within 1e-6 Å over 10^4 steps', () => {
@@ -40,12 +40,8 @@ test('GroupRecenter is not fooled by the periodic y boundary', () => {
         indices.push(sim.store.add({ x, y }));
     }
     const recenter = new GroupRecenter({ indices });
-    const drift = {
-        apply(store) {
-            for (const i of indices) store.vy[i] += 0.02;
-        },
-    };
-    sim.addConstraint(recenter).addConstraint(drift);
+    sim.addConstraint(recenter);
+    sim.hooks.endOfStep.push(s => { for (const i of indices) s.store.vy[i] += 0.02; });
 
     const previousY = Array.from({ length: sim.store.count }, (_, i) => sim.store.y[i]);
     for (let step = 0; step < 2000; step++) {
@@ -126,17 +122,77 @@ test('GroupRecenter scales its references on resize', () => {
     assert.ok(Math.abs(sim.store.x[0] - 40) < 1e-4, `x = ${sim.store.x[0]}`);
 });
 
-test('constraints run after the step', () => {
+test('recentering runs before the force evaluation', () => {
     const sim = new Simulation({ count: 1, width: 100, height: 100, dt: 1 });
     sim.store.x[0] = 10;
     sim.store.y[0] = 10;
     sim.store.vx[0] = 2;
     const seen = [];
-    const constraint = { apply(store) { seen.push(store.x[0]); } };
-    assert.equal(sim.addConstraint(constraint), sim);
+    sim.addForce(new class extends Force { apply(store) { seen.push(store.x[0]); store.fx[0] += 1; } }());
+    const recenter = new GroupRecenter({ indices: [0] });
+    assert.equal(sim.addConstraint(recenter), sim);
+    for (let k = 0; k < 3; k++) sim.step();
+    assert.equal(seen.length, 4);
+    assert.ok(seen.slice(2).every(x => x === seen[1]), `forces saw ${seen}`);
+    assert.equal(sim.removeConstraint(recenter), sim);
     sim.step();
-    assert.equal(seen[0], 12);
-    assert.equal(sim.removeConstraint(constraint), sim);
-    sim.step();
-    assert.equal(seen.length, 1);
+    assert.equal(seen.length, 5);
+});
+
+// n dimers of bond length d in a Lennard-Jones fluid, held by a RattleConstraint
+function dimers({ n = 30, d = 3.4, width = 60, integrator, seed = 1 } = {}) {
+    const rng = createRng(seed);
+    const sim = new Simulation({ width, height: width, dt: 1, rng, ...(integrator && { integrator }) });
+    const side = Math.ceil(Math.sqrt(n)), cell = width / side, pairs = [];
+    for (let k = 0; k < n; k++) {
+        const cx = (k % side + 0.5) * cell, cy = (Math.floor(k / side) + 0.5) * cell, a = 2 * Math.PI * rng.random();
+        sim.addParticle({ x: cx - 0.5 * d * Math.cos(a), y: cy - 0.5 * d * Math.sin(a), mass: 16, species: 'A' });
+        sim.addParticle({ x: cx + 0.5 * d * Math.cos(a), y: cy + 0.5 * d * Math.sin(a), mass: 16, species: 'A' });
+        pairs.push([2 * k, 2 * k + 1, d]);
+    }
+    sim.addForce(new LJForce({ species: { A: { epsilon: 0.2, sigma: 3 } } }));
+    const rattle = new RattleConstraint({ pairs });
+    sim.addConstraint(rattle);
+    sim.initVelocities(300);
+    return { sim, rattle, pairs };
+}
+
+test('RATTLE holds bond lengths', () => {
+    const { sim, pairs } = dimers();
+    sim.addThermostat(new LangevinThermostat({ temperature: 300, gamma: 0.01 }));
+    for (let k = 0; k < 2000; k++) sim.step();
+    const { x, y, vx, vy } = sim.store;
+    for (const [i, j, d] of pairs) {
+        const [dx, dy] = sim.boundary.minImage(x[i] - x[j], y[i] - y[j], sim);
+        const r = Math.hypot(dx, dy);
+        assert.ok(Math.abs(r / d - 1) < 1e-8, `bond ${i}-${j} at ${r} Å`);
+        assert.ok(Math.abs((dx * (vx[i] - vx[j]) + dy * (vy[i] - vy[j])) / r) < 1e-8, `bond ${i}-${j} stretching`);
+    }
+});
+
+test('constrained NVE conserves energy', () => {
+    const { sim } = dimers({ integrator: new VelocityVerletIntegrator() });
+    const e0 = sim.energy().total;
+    let kin = 0;
+    for (let k = 0; k < 2000; k++) { sim.step(); kin += sim.energy().kinetic; }
+    assert.ok(Math.abs(sim.energy().total - e0) < 1e-3 * kin / 2000, `drift ${sim.energy().total - e0} kcal/mol`);
+});
+
+test('temperature counts constrained degrees of freedom', () => {
+    const { sim } = dimers({ n: 100, width: 80 });
+    assert.equal(sim.degreesOfFreedom(), 2 * 200 - 100 - 2);
+    sim.addThermostat(new LangevinThermostat({ temperature: 300, gamma: 0.05 }));
+    assert.equal(sim.degreesOfFreedom(), 2 * 200 - 100);
+    let sum = 0;
+    for (let k = 0; k < 4000; k++) { sim.step(); if (k >= 2000) sum += sim.temperature(); }
+    assert.ok(Math.abs(sum / 2000 / 300 - 1) < 0.03, `mean temperature ${sum / 2000} K`);
+});
+
+test('removing a constrained atom throws', () => {
+    const { sim, rattle } = dimers({ n: 4 });
+    sim.addParticle({ x: 1, y: 1, mass: 16, species: 'A' });
+    assert.throws(() => sim.removeParticle(3), /RattleConstraint/);
+    assert.equal(sim.store.count, 9);
+    sim.removeParticle(8);
+    assert.equal(rattle.pairs.length, 4);
 });

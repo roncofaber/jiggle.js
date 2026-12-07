@@ -7,6 +7,7 @@ import { KB, FORCE_CONV } from '../utils/units.js';
 export class BerendsenThermostat extends Thermostat {
     constructor({ tau = 100, ...options } = {}) {
         super(options);
+        this.conservesMomentum = true;
         if (!(tau > 0)) throw new RangeError('BerendsenThermostat: tau must be positive');
         this.tau = tau;
     }
