@@ -351,3 +351,21 @@ test('gold neutral at build feels Coulomb forces once charged', () => {
     assert.ok(Math.abs(rebuilt - neutral) > 1, 'the charged gold atom pulls the ion');
     assert.ok(Math.abs(listed - rebuilt) < 1e-9 * Math.abs(rebuilt), `listed ${listed}, rebuilt ${rebuilt}`);
 });
+
+test('freeze refuses rigid-body members and per-atom charges need a Coulomb style', () => {
+    const base = { box: { width: 40, height: 40 }, forceField: { O: { mass: 16, q: -0.8, epsilon: 0.1, sigma: 3 }, H: { mass: 1, q: 0.4 } }, pair: { style: 'lj/sf/coul/dsf', cutoff: 8 } };
+    const water = { templates: { w: [{ species: 'O', dx: 0, dy: 0 }, { species: 'H', dx: 0.6, dy: 0.8 }, { species: 'H', dx: 0.6, dy: -0.8 }] }, molecules: [{ template: 'w', x: 10, y: 10 }, { template: 'w', x: 14, y: 10 }] };
+    assert.throws(() => createSystem({ ...base, atoms: [], rigid: water, groups: { w: [0, 3] }, fixes: [{ style: 'freeze', group: 'w' }] }), /rigid/);
+    assert.throws(() => createSystem({
+        box: { width: 40, height: 40 }, forceField: { A: { mass: 1, epsilon: 0.1, sigma: 3 } },
+        atoms: [{ species: 'A', x: 10, y: 10, q: 1 }, { species: 'A', x: 20, y: 10, q: -1 }], pair: { style: 'lj/cut', cutoff: 8 },
+    }), /Coulomb/);
+});
+
+test('lj/sf/coul/dsf refuses atoms added or removed after the build', () => {
+    const make = () => createSystem({ box: { width: 40, height: 40 }, forceField: { A: { mass: 1, epsilon: 0.1, sigma: 3 } }, atoms: { A: 4 }, pair: { style: 'lj/sf/coul/dsf', cutoff: 8 } });
+    const sim = make();
+    sim.addParticle({ x: 5, y: 5, species: 'A', mass: 1 });
+    assert.throws(() => sim.step(), /added after/);
+    assert.throws(() => make().removeParticle(0), /lj\/sf/);
+});

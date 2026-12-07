@@ -1061,15 +1061,18 @@ class Simulation {
         this.refresh();
         this.ledger.bump();
         const spun = this.sets.filter(s => 'maxOmega' in s);
-        const saved = { thermostats: this.thermostats, dt: this.dt, maxSpeed: this.maxSpeed, timeFs: this.timeFs, maxOmega: spun.map(s => s.maxOmega) };
+        const saved = { integrator: this.integrator, thermostats: this.thermostats, dt: this.dt, maxSpeed: this.maxSpeed, timeFs: this.timeFs, maxOmega: spun.map(s => s.maxOmega) };
         const strong = new LangevinThermostat({ temperature, gamma, every, rng: this.rng });
         this.thermostats = [strong];
+        // BAOAB for the damping: velocity Verlet (a BAOAB subclass) skips the thermostat step
+        this.integrator = new BAOABIntegrator();
         this.dt = dt;
         this.maxSpeed = maxSpeed;
         for (const s of spun) s.maxOmega = maxOmega;
         try {
             for (let k = 0; k < steps; k++) this.step();
         } finally {
+            this.integrator = saved.integrator;
             this.thermostats = saved.thermostats;
             this.ledger.retire(strong);
             this.dt = saved.dt;
@@ -2466,9 +2469,15 @@ class PackedPairForce extends Force {
         return b;
     }
 
+    // Its type, molecule and charge arrays are sized when it is made.
+    assertRemovable() {
+        throw new RangeError('PackedPairForce (the lj/sf pair styles) cannot remove atoms; build the system without them');
+    }
+
     build(store, sim) {
         const t0 = performance.now();
         const { x, y, charge, count } = store;
+        if (count > this.ljType.length) throw new RangeError('PackedPairForce (the lj/sf pair styles): atoms added after it was made; build the system with them');
         const W = sim.width, H = sim.height, hH = 0.5 * H, hW = 0.5 * W;
         const px = !!sim.boundary?.periodicX, excl = !!this.k.exclusionFOverR;
         const { ljType, molId, alwaysCharged, anchored, nt } = this;
@@ -3770,6 +3779,7 @@ registerFixStyle('freeze', {
     make({ group }, { sim, frozen }) {
         const g = sim.groups.get(group);
         if (!g) throw new RangeError(`createSystem fix 'freeze': unknown group '${group}'`);
+        if (g.indices.some(i => sim.store.body[i] >= 0)) throw new RangeError(`createSystem fix 'freeze': group '${group}' holds rigid-body members, which the body set integrates`);
         sim.setFixed(g.indices, true);
         for (const i of g.indices) frozen[i] = 1;
         return null;
@@ -4769,7 +4779,7 @@ function placeAtoms(sim, atoms, species, box, rng, props) {
 }
 
 function addPair(sim, pair, spec, species, pairs, neighbor, special, weights, rigid, build) {
-    const charged = Object.values(species).some(sp => sp.q);
+    const charged = Object.values(species).some(sp => sp.q) || sim.store.charge.subarray(0, sim.store.count).some(q => q !== 0);
     const coulombStyles = () => pairStyleNames(s => s.coulomb).join(', ');
     if (spec === null) {
         if (charged) throw new RangeError(`createSystem: charged species need a pair style with Coulomb (${coulombStyles()}) (charge without a Coulomb pair style)`);
@@ -5940,11 +5950,12 @@ class GravityForce extends Force {
         }
     }
 
-    // -sum m (gx x + gy y), in kcal/mol: the work its force does is the energy it loses.
-    potentialEnergy(store) {
-        const { x, y, mass, count } = store, { gx, gy } = this;
+    // -sum m (gx x + gy y), in kcal/mol, with x and y unwrapped by the image flags so it is continuous across the
+    // boundary: the work its force does is the energy it loses.
+    potentialEnergy(store, sim) {
+        const { x, y, imageX, imageY, mass, count } = store, { gx, gy } = this, W = sim.width, H = sim.height;
         let u = 0;
-        for (let i = 0; i < count; i++) u -= mass[i] * (gx * x[i] + gy * y[i]);
+        for (let i = 0; i < count; i++) u -= mass[i] * (gx * (x[i] + imageX[i] * W) + gy * (y[i] + imageY[i] * H));
         return u / FORCE_CONV;
     }
 }

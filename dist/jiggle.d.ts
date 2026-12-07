@@ -1409,7 +1409,8 @@ export class GravityForce {
     constructor(options?: { gx?: number; gy?: number });
     apply(store: ParticleStore, sim?: Simulation, context?: object): void;
     /** -sum m (gx x + gy y), kcal/mol. */
-    potentialEnergy(store: ParticleStore): number;
+    /** Unwrapped by the image flags, so continuous across a periodic boundary. */
+    potentialEnergy(store: ParticleStore, sim: Simulation): number;
 }
 
 export class AttractorForce {

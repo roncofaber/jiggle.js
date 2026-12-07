@@ -83,9 +83,15 @@ export class PackedPairForce extends Force {
         return b;
     }
 
+    // Its type, molecule and charge arrays are sized when it is made.
+    assertRemovable() {
+        throw new RangeError('PackedPairForce (the lj/sf pair styles) cannot remove atoms; build the system without them');
+    }
+
     build(store, sim) {
         const t0 = performance.now();
         const { x, y, charge, count } = store;
+        if (count > this.ljType.length) throw new RangeError('PackedPairForce (the lj/sf pair styles): atoms added after it was made; build the system with them');
         const W = sim.width, H = sim.height, hH = 0.5 * H, hW = 0.5 * W;
         const px = !!sim.boundary?.periodicX, excl = !!this.k.exclusionFOverR;
         const { ljType, molId, alwaysCharged, anchored, nt } = this;

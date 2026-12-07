@@ -621,12 +621,21 @@ test('a kinematic site is not integrated or counted in the temperature', () => {
 test('gravity energy is the negative work of its force', async () => {
     const { GravityForce } = await import('../src/index.js');
     const sim = new Simulation({ width: 100, height: 600, dt: 1, integrator: new VelocityVerletIntegrator() });
-    sim.addParticle({ x: 50, y: 500, vx: 0.01, mass: 12 });
+    sim.addParticle({ x: 50, y: 20, vx: 0.01, mass: 12 });
     sim.addForce(new GravityForce({ gy: -1e-4 }));
     const e0 = sim.energy().total;
     for (let k = 0; k < 1000; k++) sim.step();
-    assert.ok(sim.store.y[0] < 460, 'the atom fell');
+    assert.equal(sim.store.imageY[0], -1, 'the atom fell through the periodic boundary');
     assert.ok(Math.abs(sim.energy().total - e0) < 1e-9 * Math.abs(sim.energy().kinetic), `drift ${sim.energy().total - e0}`);
+});
+
+test('relax damps a velocity Verlet system too', () => {
+    const sim = idealGas(4, 50);
+    sim.integrator = new VelocityVerletIntegrator();
+    sim.initVelocities(1000, sim.rng);
+    sim.relax({ steps: 300, temperature: 10 });
+    assert.ok(sim.temperature() < 100, `temperature ${sim.temperature()}`);
+    assert.ok(sim.integrator instanceof VelocityVerletIntegrator);
 });
 
 test('relax runs damped steps and restores everything, even when a step throws', () => {

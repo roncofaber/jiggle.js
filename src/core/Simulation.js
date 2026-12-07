@@ -413,15 +413,18 @@ export class Simulation {
         this.refresh();
         this.ledger.bump();
         const spun = this.sets.filter(s => 'maxOmega' in s);
-        const saved = { thermostats: this.thermostats, dt: this.dt, maxSpeed: this.maxSpeed, timeFs: this.timeFs, maxOmega: spun.map(s => s.maxOmega) };
+        const saved = { integrator: this.integrator, thermostats: this.thermostats, dt: this.dt, maxSpeed: this.maxSpeed, timeFs: this.timeFs, maxOmega: spun.map(s => s.maxOmega) };
         const strong = new LangevinThermostat({ temperature, gamma, every, rng: this.rng });
         this.thermostats = [strong];
+        // BAOAB for the damping: velocity Verlet (a BAOAB subclass) skips the thermostat step
+        this.integrator = new BAOABIntegrator();
         this.dt = dt;
         this.maxSpeed = maxSpeed;
         for (const s of spun) s.maxOmega = maxOmega;
         try {
             for (let k = 0; k < steps; k++) this.step();
         } finally {
+            this.integrator = saved.integrator;
             this.thermostats = saved.thermostats;
             this.ledger.retire(strong);
             this.dt = saved.dt;

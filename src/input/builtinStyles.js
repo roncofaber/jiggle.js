@@ -204,6 +204,7 @@ registerFixStyle('freeze', {
     make({ group }, { sim, frozen }) {
         const g = sim.groups.get(group);
         if (!g) throw new RangeError(`createSystem fix 'freeze': unknown group '${group}'`);
+        if (g.indices.some(i => sim.store.body[i] >= 0)) throw new RangeError(`createSystem fix 'freeze': group '${group}' holds rigid-body members, which the body set integrates`);
         sim.setFixed(g.indices, true);
         for (const i of g.indices) frozen[i] = 1;
         return null;

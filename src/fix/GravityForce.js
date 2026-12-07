@@ -20,11 +20,12 @@ export class GravityForce extends Force {
         }
     }
 
-    // -sum m (gx x + gy y), in kcal/mol: the work its force does is the energy it loses.
-    potentialEnergy(store) {
-        const { x, y, mass, count } = store, { gx, gy } = this;
+    // -sum m (gx x + gy y), in kcal/mol, with x and y unwrapped by the image flags so it is continuous across the
+    // boundary: the work its force does is the energy it loses.
+    potentialEnergy(store, sim) {
+        const { x, y, imageX, imageY, mass, count } = store, { gx, gy } = this, W = sim.width, H = sim.height;
         let u = 0;
-        for (let i = 0; i < count; i++) u -= mass[i] * (gx * x[i] + gy * y[i]);
+        for (let i = 0; i < count; i++) u -= mass[i] * (gx * (x[i] + imageX[i] * W) + gy * (y[i] + imageY[i] * H));
         return u / FORCE_CONV;
     }
 }

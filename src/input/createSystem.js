@@ -113,7 +113,7 @@ function placeAtoms(sim, atoms, species, box, rng, props) {
 }
 
 function addPair(sim, pair, spec, species, pairs, neighbor, special, weights, rigid, build) {
-    const charged = Object.values(species).some(sp => sp.q);
+    const charged = Object.values(species).some(sp => sp.q) || sim.store.charge.subarray(0, sim.store.count).some(q => q !== 0);
     const coulombStyles = () => pairStyleNames(s => s.coulomb).join(', ');
     if (spec === null) {
         if (charged) throw new RangeError(`createSystem: charged species need a pair style with Coulomb (${coulombStyles()}) (charge without a Coulomb pair style)`);
