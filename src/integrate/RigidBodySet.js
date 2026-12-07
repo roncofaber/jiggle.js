@@ -10,10 +10,12 @@ const BODY_FIELDS = ['x', 'y', 'theta', 'vx', 'vy', 'omega', 'fx', 'fy', 'torque
 // centre of mass. Members feel the forces; the set sums them into a force and torque on each body, integrates the
 // body (a free rotor drifts exactly in 2D), and writes the members' positions and velocities back. Every body shares
 // one template; mass and inertia default to the template's sums. Channels: 'translation' (2 per body) and 'rotation'
-// (1 per body), each tagged with the body's first member for groups.
+// (1 per body), each tagged with the body's first member for groups. name (createSystem: the template's) names the set
+// in error messages.
 export class RigidBodySet extends IntegrableSet {
-    constructor({ template, mass = null, inertia = null, maxOmega = Infinity }) {
+    constructor({ template, mass = null, inertia = null, maxOmega = Infinity, name = null }) {
         super();
+        this.name = name;
         if (!Array.isArray(template) || !template.length) throw new RangeError('RigidBodySet: template must list the members');
         for (const m of template) {
             if (!(m.mass > 0) || !Number.isFinite(m.dx) || !Number.isFinite(m.dy)) throw new RangeError('RigidBodySet: each member needs a positive mass and finite dx, dy');

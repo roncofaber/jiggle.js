@@ -84,7 +84,7 @@ function packedPair(style, params, { sim, species, pairs, neighbor, checkCutoff,
     const minSigma = Math.min(...Object.values(ljTypes).map(t => t.sigma));
     if (clamp !== undefined) positive('pair clamp', clamp);
     return new PackedPairForce({
-        kernel: makeKernel(coulCutoff), ljCutoff: cutoff, skin: neighbor.skin ?? 2.0, shellEvery, topology: sim.topology, ljTypes, ljPairs,
+        kernel: makeKernel(coulCutoff), ljCutoff: cutoff, skin: neighbor.skin ?? 2.0, shellEvery, ljTypes, ljPairs,
         alwaysCharged: charged, anchored: frozen, clamp: clamp ?? (Number.isFinite(minSigma) ? minSigma / 2 : null),
     });
 }

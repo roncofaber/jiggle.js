@@ -269,7 +269,9 @@ export interface RigidMember { species?: string; mass: number; charge?: number; 
 
 /** Planar rigid bodies, central-particle form: a centre of mass and angle per body, members stored as fixed atoms placed every step. Offsets are about the centre of mass. */
 export class RigidBodySet extends IntegrableSet {
-    constructor(options: { template: RigidMember[]; mass?: number | null; inertia?: number | null; maxOmega?: number });
+    /** name (createSystem: the template's) names the set in error messages. */
+    constructor(options: { template: RigidMember[]; mass?: number | null; inertia?: number | null; maxOmega?: number; name?: string | null });
+    name: string | null;
     count: number;
     maxOmega: number;
     x: Float64Array; y: Float64Array; theta: Float64Array;
@@ -1198,9 +1200,10 @@ export class PackedPairForce {
 
 /** Bonded terms of one kind as flat typed arrays with per-atom incidence; holds type indices only. */
 export class TermTable {
-    constructor(options: { kind: string; arity: 2 | 3 });
+    /** arity: 2 for bonds, 3 for angles (the vertex in the middle), or more (dihedrals). */
+    constructor(options: { kind: string; arity: number });
     readonly kind: string;
-    readonly arity: 2 | 3;
+    readonly arity: number;
     count: number;
     version: number;
     /** The atoms of term t at atoms[t * arity] .. atoms[t * arity + arity - 1] (the vertex in the middle for an angle); valid below count. */
@@ -1210,7 +1213,9 @@ export class TermTable {
     add(type: number, atoms: ArrayLike<number>): number;
     /** Swap-removes: the last term takes index t. */
     removeAt(t: number): void;
-    /** The index of the term on these atoms (a bond in either order, an angle with the same vertex), or -1. */
+    /** Puts a term at index t and moves the term there to the end: the exact inverse of removeAt(t). Returns t. */
+    insertAt(t: number, type: number, atoms: ArrayLike<number>): number;
+    /** The index of the term on these atoms in order or reversed (a bond either way, an angle with its ends swapped), or -1. */
     find(atoms: ArrayLike<number>): number;
     termsOf(i: number): number[];
     /** Atom from becomes to; atom to must have no terms. */
@@ -1273,6 +1278,18 @@ export class Topology {
     bondCount(i: number): number;
     has(kind: 'bond' | 'angle', ...atoms: number[]): boolean;
     terms(kind: 'bond' | 'angle', i: number): { type: string; atoms: number[] }[];
+    /** The special level of a pair (0 none, 1 to 3 for 1-2 to 1-4, 4 within a rigid body), read without compiling special(). */
+    level(i: number, j: number): number;
+    /** The definition of atom i's species (internal units), or undefined. */
+    speciesOf(i: number): Readonly<{ mass: number; q: number; [coefficient: string]: number }> | undefined;
+    /** The number of atoms in rigid bodies. */
+    readonly rigidAtoms: number;
+    /** Type names in type-index order, as table.type stores them. */
+    typeNames(kind: 'bond' | 'angle'): readonly string[];
+    /** The index of a type, or -1. */
+    typeIndex(kind: 'bond' | 'angle', name: string): number;
+    /** The names of the columns of coefficients(kind), from the kind's style. */
+    coefficientNames(kind: 'bond' | 'angle'): string[];
     /** Sets the bond, angle or pair style the types and species are checked against. */
     defineStyle(kind: 'bond' | 'angle' | 'pair', spec: BondStyle | AngleStyle | PairStyle): void;
     defineBondType(name: string, coeffs: { [coefficient: string]: number }): void;

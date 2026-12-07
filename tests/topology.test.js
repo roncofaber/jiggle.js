@@ -38,6 +38,10 @@ test('TermTable finds, swap-removes and renumbers terms', () => {
     angles.add(1, [0, 1, 2]);
     assert.equal(angles.find([2, 1, 0]), 0);
     assert.equal(angles.find([1, 0, 2]), -1);
+
+    const dihedrals = new TermTable({ kind: 'dihedral', arity: 4 });
+    dihedrals.add(0, [0, 1, 2, 3]);
+    assert.deepEqual([dihedrals.find([3, 2, 1, 0]), dihedrals.find([0, 2, 1, 3])], [0, -1]);
 });
 
 test('incremental special levels match a from-scratch build after random edits', () => {
@@ -52,6 +56,7 @@ test('incremental special levels match a from-scratch build after random edits',
         const ref = new SpecialPairs(n, bonds, rigid), got = top.special();
         for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) {
             if ((got?.level(i, j) ?? 0) !== ref.level(i, j)) assert.fail(`level(${i}, ${j}) is ${got?.level(i, j)}, expected ${ref.level(i, j)}`);
+            if (top.level(i, j) !== ref.level(i, j)) assert.fail(`topology.level(${i}, ${j}) is ${top.level(i, j)}, expected ${ref.level(i, j)}`);
             if (ref.level(i, j) !== ref.level(j, i)) assert.fail(`level(${i}, ${j}) is ${ref.level(i, j)} but level(${j}, ${i}) is ${ref.level(j, i)}`);
         }
     };
@@ -221,7 +226,7 @@ test('a bond or angle inside one rigid body is refused', () => {
         rigid: { templates: { w: [{ species: 'O', dx: 0, dy: 0 }, { species: 'H', dx: 0.8, dy: 0.6 }, { species: 'H', dx: -0.8, dy: 0.6 }] }, molecules: [{ template: 'w', x: 10, y: 10 }] },
     });
     const top = sim.topology, set = sim._userSets[0], [o, h1, h2] = set.members;
-    assert.throws(() => top.addBond('OH', o, h1), /^RangeError: topology\.addBond: atoms 3, 4 are members of rigid body 0/);
+    assert.throws(() => top.addBond('OH', o, h1), /^RangeError: topology\.addBond: atoms 3, 4 are members of rigid body 0 of set 'w', which keeps them rigid/);
     assert.throws(() => top.addAngle('HOH', h1, o, h2), /rigid body 0/);
     top.addAngle('HOH', 1, o, h2);
     top.addBond('OH', 0, 1);

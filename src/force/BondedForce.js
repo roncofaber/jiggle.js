@@ -39,8 +39,8 @@ export class BondedForce extends Force {
     }
 
     _readTopology() {
-        const top = this.topology, kind = this._table.kind, rows = top.coefficients(kind), names = top._types[kind].names;
-        const styleKeys = Object.keys(top._styles[kind]?.coeffs ?? {}), columns = this._keys.map(k => styleKeys.indexOf(k));
+        const top = this.topology, kind = this._table.kind, rows = top.coefficients(kind), names = top.typeNames(kind);
+        const styleKeys = top.coefficientNames(kind), columns = this._keys.map(k => styleKeys.indexOf(k));
         if (columns.includes(-1)) throw new RangeError(`${this.constructor.name}: the topology's ${kind} style has coefficients ${styleKeys.join(', ')}, not ${this._keys.join(', ')}`);
         const n = this._keys.length, c = new Float64Array(rows.length * n), skip = new Uint8Array(rows.length);
         rows.forEach((row, t) => {

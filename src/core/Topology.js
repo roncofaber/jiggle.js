@@ -95,6 +95,24 @@ export class Topology {
         return table.termsOf(i).map(t => ({ type: names[table.type[t]], atoms: Array.from(table.atoms.subarray(t * n, t * n + n)) }));
     }
 
+    // The special level of a pair (0 for none, 1 to 3 for 1-2 to 1-4, 4 within a rigid body), read from the per-atom rows
+    // without compiling a snapshot, so it stays cheap between edits.
+    level(i, j) { return this._rows[i]?.get(j) ?? 0; }
+
+    // The species definition of atom i (mass and charge, and pair coefficients, in internal units), or undefined.
+    speciesOf(i) { return this._species.get(this.sim.store.species[i]); }
+
+    // The number of atoms in rigid bodies, whose same-body pairs (level 4) the pair forces leave out.
+    get rigidAtoms() { return this._rigidAtoms; }
+
+    // Type names of a kind in type-index order, as table.type stores them.
+    typeNames(kind) { return this._types[kind].names; }
+
+    typeIndex(kind, name) { return this._types[kind].index.get(name) ?? -1; }
+
+    // The names of the columns of coefficients(kind), from the kind's style; empty before a style is defined.
+    coefficientNames(kind) { return Object.keys(this._styles[kind]?.coeffs ?? {}); }
+
     // ── Styles, types and species ─────────────────────────────────────
 
     // spec: the registered bond or angle style (its coeffs give each coefficient's dimension, null for none), or for
@@ -380,7 +398,7 @@ class Transaction {
         if (top.tables[kind].find(atoms) >= 0) throw new RangeError(`${where}: ${exists}`);
         const body = this._body(atoms[0]);
         if (body && atoms.every(a => body.set.owns(a) && top.sim.store.body[a] === body.b)) {
-            throw new RangeError(`${where}: atoms ${atoms.join(', ')} are members of rigid body ${body.b}, which keeps them rigid`);
+            throw new RangeError(`${where}: atoms ${atoms.join(', ')} are members of ${this._bodyName(body)}, which keeps them rigid`);
         }
         if (kind === 'bond') top._canWeight(where, false);
         const t = top._addTerm(kind, typeIndex, atoms);
@@ -415,13 +433,16 @@ class Transaction {
     addAngle(type, i, j, k)  { this._add('addAngle', 'angle', type, [i, j, k], `angle ${i}-${j}-${k} already exists`); }
     removeAngle(i, j, k)     { this._remove('removeAngle', 'angle', [i, j, k], `there is no angle ${i}-${j}-${k}`); }
 
-    setSpecies(i, name, { keepCharge = false } = {}) {
+    setSpecies(i, name, options = {}) {
         const where = this._where('setSpecies'), store = this._top.sim.store;
+        if (!options || typeof options !== 'object') throw new RangeError(`${where}: options must be { keepCharge }`);
+        rejectUnknown(where, options, ['keepCharge']);
+        const { keepCharge = false } = options;
         this._atoms(where, [i]);
         const sp = this._top._species.get(name);
         if (!sp) throw new RangeError(`${where}: unknown species '${name}'; defined: ${[...this._top._species.keys()].join(', ') || 'none'}`);
         const body = this._body(i);
-        if (body && sp.mass !== store.mass[i]) throw new RangeError(`${where}: atom ${i} is a member of rigid body ${body.b}, whose mass the new species would change; dissolve the body first`);
+        if (body && sp.mass !== store.mass[i]) throw new RangeError(`${where}: atom ${i} is a member of ${this._bodyName(body)}, whose mass the new species would change; dissolve the body first`);
         const old = { species: store.species[i], mass: store.mass[i], charge: store.charge[i], radius: store.radius[i] };
         store.species[i] = name;
         store.mass[i] = sp.mass;
@@ -451,6 +472,12 @@ class Transaction {
         if (b < 0) return null;
         const set = this._top.sim._userSets.find(s => s instanceof RigidBodySet && s.owns(i));
         return set ? { set, b } : null;
+    }
+
+    // Body b of a set, named by the set's name or its place among the simulation's rigid-body sets.
+    _bodyName({ set, b }) {
+        const sets = this._top.sim._userSets.filter(s => s instanceof RigidBodySet);
+        return `rigid body ${b} of ${set.name ? `set '${set.name}'` : `rigid-body set ${sets.indexOf(set)}`}`;
     }
 
     // A body whose mass and inertia are the template's sums carries exactly its members' momentum, angular momentum and
@@ -508,7 +535,7 @@ class Transaction {
         this._atoms(where, members);
         members.forEach((i, p) => {
             const owner = sim._userSets.find(s => s.owns(i));
-            if (owner) throw new RangeError(`${where}: atom ${i} already belongs to ${store.body[i] >= 0 ? `rigid body ${store.body[i]}` : `a ${owner.constructor.name}`}`);
+            if (owner) throw new RangeError(`${where}: atom ${i} already belongs to ${owner instanceof RigidBodySet ? this._bodyName({ set: owner, b: store.body[i] }) : `a ${owner.constructor.name}`}`);
             const want = template[p].species;
             if (want !== undefined && store.species[i] !== want) throw new RangeError(`${where}: atom ${i} is species '${store.species[i]}', template member ${p} is '${want}'`);
             this._templateMass(where, set, i, p);

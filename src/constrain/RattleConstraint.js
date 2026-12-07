@@ -36,10 +36,11 @@ export class RattleConstraint extends Constraint {
         if (!view) return this._pairs;
         const top = view.topology, table = top.tables.bond, rows = top.coefficients('bond');
         if (view.version !== table.version || view.typesSeen !== rows.length) {
-            const r0 = Object.keys(top._styles.bond?.coeffs ?? {}).indexOf('r0'), names = top._types.bond.names, pairs = [];
+            const columns = top.coefficientNames('bond'), r0 = columns.indexOf('r0'), names = top.typeNames('bond'), pairs = [];
             for (let b = 0; b < table.count; b++) {
                 const t = table.type[b];
                 if (!view.types.has(names[t])) continue;
+                if (r0 < 0) throw new RangeError(`RattleConstraint: bond type '${names[t]}' has ${columns.join(', ')}, without the r0 a bond is held at`);
                 const d = rows[t][r0];
                 if (!(d > 0)) throw new RangeError(`RattleConstraint: bond type '${names[t]}' needs a positive r0 to be constrained`);
                 pairs.push([table.atoms[2 * b], table.atoms[2 * b + 1], d]);

@@ -17,6 +17,9 @@
 - Bond and angle style `check(coeffs, where)`, run on `forceField` types and on `defineBondType` and `defineAngleType`.
 - `topology.setSpecies` sets the atom's drawn radius as `createSystem` does; `setCharge` refuses a nonzero charge under a pair style without Coulomb; terms of a kind whose `createSystem` force keeps its own list (`force.topology` is not the topology) cannot be added or removed during a run.
 - `topology.weights` is checked and frozen when assigned, which advances `specialVersion`.
+- Topology queries `level(i, j)` (without compiling `special()`), `speciesOf(i)`, `rigidAtoms`, `typeNames(kind)`, `typeIndex(kind, name)` and `coefficientNames(kind)`, which the bonded forces, SHAKE and the pair forces now read.
+- `TermTable` takes any arity of at least 2, matching a term in order or reversed.
+- `RigidBodySet({ name })`, set by `createSystem` to the template's name, which errors about a body name with its set.
 
 ### Changed
 - Breaking: `createSystem` refuses a bond or angle given twice, in either order.

@@ -291,8 +291,7 @@ export function createSystem(input = {}) {
         const entries = kind === 'bond' ? t.entries.filter(b => !shaken.types.has(b.type)) : t.entries;
         const force = termSpecs[kind].make(t.params, { sim, types: t.types, [list]: entries, topology: top, ...(kind === 'bond' && { skipTypes: shaken.types }) });
         for (const [name, coeffs] of Object.entries(input.forceField[list] ?? {})) top._defineType(kind, `createSystem forceField.${list}`, name, coeffs);
-        const index = top._types[kind].index;
-        for (const e of t.entries) top._addTerm(kind, index.get(e.type), TERMS[kind].atoms.map(a => e[a]));
+        for (const e of t.entries) top._addTerm(kind, top.typeIndex(kind, e.type), TERMS[kind].atoms.map(a => e[a]));
         if (force && force.topology !== top) top._keepsList(kind, input[kind].style, force);
         if (force) sim.addForce(force);
     }
@@ -336,6 +335,7 @@ function addRigid(sim, rigid, species, maxOmega = Infinity) {
                 return { species: m.species, mass: sp.mass, charge: sp.q ?? 0, radius: speciesRadius(sp), dx: m.dx - cx, dy: m.dy - cy };
             }),
             maxOmega,
+            name,
         });
     }
     const lists = [];
@@ -395,7 +395,9 @@ function readShake(constraints, bonds, topology) {
         if (!Array.isArray(c.bonds) || !c.bonds.length) throw new RangeError("createSystem constraint 'shake': bonds must list bond types");
         for (const type of c.bonds) {
             if (!bonds || !(type in bonds.types)) throw new RangeError(`createSystem constraint 'shake': bond type '${type}' is not in forceField.bonds`);
-            if (!(bonds.types[type].r0 > 0)) throw new RangeError(`createSystem constraint 'shake': bond type '${type}' needs a positive r0`);
+            const c = bonds.types[type];
+            if (!('r0' in c)) throw new RangeError(`createSystem constraint 'shake': bond type '${type}' has ${Object.keys(c).join(', ')}, without the r0 SHAKE holds a bond at; use a bond style with r0, such as harmonic`);
+            if (!(c.r0 > 0)) throw new RangeError(`createSystem constraint 'shake': bond type '${type}' needs a positive r0`);
             types.add(type);
         }
         out.push(RattleConstraint.fromTopology(topology, new Set(c.bonds), { tolerance: c.tolerance, maxIter: c.maxIter }));
