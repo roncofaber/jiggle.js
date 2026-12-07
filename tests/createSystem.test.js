@@ -288,6 +288,13 @@ test('kspace pppm matches ewald on the same input', () => {
     assert.ok(ewald.forces.some(f => f.constructor.name === 'EwaldForce') && pppm.forces.some(f => f.constructor.name === 'PPPMForce'));
 });
 
+test('dielectric divides every Coulomb term, real space and kspace', () => {
+    const ions = { Na: { mass: 23, q: 1, epsilon: 0, sigma: 2.4 }, Cl: { mass: 35.5, q: -1, epsilon: 0, sigma: 4 } };
+    const u = dielectric => createSystem(SALT({ forceField: ions, kspace: { style: 'ewald' }, ...(dielectric && { dielectric }) })).energy().potential;
+    assert.ok(Math.abs(u(4) - u() / 4) < 1e-9 * Math.abs(u()), `${u(4)} against ${u() / 4}`);
+    assert.throws(() => createSystem(SALT({ kspace: { style: 'ewald' }, dielectric: 0 })), /dielectric/);
+});
+
 test('kspace needs a periodic box and a coul/long pair style', () => {
     assert.throws(() => createSystem(SALT({ boundary: 'f p', kspace: { style: 'ewald' } })), /'p p'/);
     assert.throws(() => createSystem(SALT({ kspace: { style: 'ewald' }, pair: { style: 'lj/sf/coul/dsf', cutoff: 8 } })), /coul\/long/);

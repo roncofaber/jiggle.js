@@ -6,7 +6,7 @@ import { jitteredGrid }        from '../utils/placement.js';
 import { resolvePairs }        from '../utils/mixingRules.js';
 import { createRng }           from '../utils/random.js';
 import { rejectUnknown }       from '../utils/validate.js';
-import { createUnits }         from '../utils/units.js';
+import { createUnits, COULOMB_K } from '../utils/units.js';
 import { pairStyle, fixStyle, pairStyleNames, fixStyleNames, positive } from './registry.js';
 import './builtinStyles.js';
 import { Thermostat }          from '../thermostat/Thermostat.js';
@@ -21,7 +21,7 @@ const KSPACE_STYLES = ['ewald', 'pppm'];
 import { RigidBodySet }        from '../integrate/RigidBodySet.js';
 import { TERMS, findTermStyle, readTerms, readSpecial, specialPairs } from './topology.js';
 
-const TOP = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'bond', 'angle', 'bonds', 'angles', 'special', 'neighbor', 'velocity', 'fixes', 'seed', 'properties', 'integrator', 'groups', 'constraints', 'rigid', 'limit', 'kspace'];
+const TOP = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'bond', 'angle', 'bonds', 'angles', 'special', 'neighbor', 'velocity', 'fixes', 'seed', 'properties', 'integrator', 'groups', 'constraints', 'rigid', 'limit', 'kspace', 'dielectric'];
 const INTEGRATORS = { baoab: BAOABIntegrator, verlet: VelocityVerletIntegrator };
 const BASE_SPECIES = { mass: 'mass', q: 'charge' };
 const ATOM_FIELDS = { x: 'length', y: 'length', vx: 'velocity', vy: 'velocity', q: 'charge' };
@@ -201,7 +201,7 @@ export function createSystem(input = {}) {
     const pairSpec = findPairStyle(input.pair);
     const termSpecs = { bond: findTermStyle('bond', input.bond, input.bonds), angle: findTermStyle('angle', input.angle, input.angles) };
     const {
-        units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed, bond, angle, bonds, angles, special, properties, integrator = 'baoab', groups = {}, constraints = [], rigid, limit, kspace,
+        units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed, bond, angle, bonds, angles, special, properties, integrator = 'baoab', groups = {}, constraints = [], rigid, limit, kspace, dielectric = 1,
     } = toInternal(input, u, pairSpec, termSpecs);
     if (!box || typeof box !== 'object') throw new RangeError('createSystem: box { width, height } is required');
     rejectUnknown('createSystem box', box, ['width', 'height']);
@@ -211,6 +211,7 @@ export function createSystem(input = {}) {
     if (velocity !== undefined) rejectUnknown('createSystem velocity', velocity, ['temperature', 'seed']);
     if (!Array.isArray(fixes)) throw new RangeError('createSystem: fixes must be an array');
     if (timestep !== undefined) positive('timestep', timestep);
+    positive('dielectric', dielectric);
     if (limit !== undefined) {
         if (!isObj(limit)) throw new RangeError('createSystem: limit must be { speed, omega }');
         rejectUnknown('createSystem limit', limit, ['speed', 'omega']);
@@ -248,7 +249,7 @@ export function createSystem(input = {}) {
     }
 
     // Fixes that change the topology (freeze) come before the pair style, which reads them; the rest after the forces.
-    const build = { rng, frozen: new Uint8Array(sim.store.count), kspaceInput: kspace ?? null, kspace: null, field: null, coulomb: null };
+    const build = { rng, frozen: new Uint8Array(sim.store.count), kspaceInput: kspace ?? null, kspace: null, field: null, coulomb: null, coupling: COULOMB_K / dielectric };
     const fixSpecs = fixes.map(readFix);
     const makeFix = ({ spec, style, params }) => {
         const part = spec.make(params, Object.assign(build, { sim, style }));

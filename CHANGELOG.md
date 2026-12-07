@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- `createSystem` `dielectric`, as LAMMPS `dielectric`: a relative permittivity dividing every Coulomb interaction, for implicit solvent.
+
 ## [0.27.0] - 2026-12-07
 
 ### Added

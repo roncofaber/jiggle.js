@@ -50,7 +50,7 @@ registerPairStyle('lj/cut/coul/dsf', {
         const cutoff = params.coulCutoff ?? params.cutoff;
         positive('pair coulCutoff', cutoff);
         context.checkCutoff('pair coulCutoff', cutoff);
-        return [lj, new CoulombPairForce({ kernel: new DSFKernel({ cutoff, ...(params.alpha !== undefined && { alpha: params.alpha }) }) })];
+        return [lj, new CoulombPairForce({ kernel: new DSFKernel({ cutoff, coupling: context.coupling, ...(params.alpha !== undefined && { alpha: params.alpha }) }) })];
     },
 });
 
@@ -97,14 +97,14 @@ function packedPair(style, params, { sim, species, pairs, neighbor, checkCutoff,
 registerPairStyle('lj/sf/coul/dsf', {
     keys: { cutoff: 'length', coulCutoff: 'length', alpha: 'inverseLength', shellEvery: null, clamp: 'length' }, species: LJ_SPECIES, coulomb: true,
     make: (params, context) => packedPair('lj/sf/coul/dsf', params, context,
-        rc => new DSFKernel({ cutoff: rc, ...(params.alpha !== undefined && { alpha: params.alpha }) })),
+        rc => new DSFKernel({ cutoff: rc, coupling: context.coupling, ...(params.alpha !== undefined && { alpha: params.alpha }) })),
 });
 
 // As lj/sf/coul/dsf with the real-space part of an Ewald sum; the top-level kspace adds the reciprocal part.
 registerPairStyle('lj/sf/coul/long', {
     keys: { cutoff: 'length', coulCutoff: 'length', shellEvery: null, clamp: 'length' }, species: LJ_SPECIES, coulomb: true, longRange: true,
     make: (params, context) => packedPair('lj/sf/coul/long', params, context,
-        rc => new EwaldKernel({ cutoff: rc, accuracy: context.kspaceInput.accuracy ?? 1e-5 })),
+        rc => new EwaldKernel({ cutoff: rc, coupling: context.coupling, accuracy: context.kspaceInput.accuracy ?? 1e-5 })),
 });
 
 // Constant-potential electrodes on two groups, as LAMMPS fix electrode/conp, solved with the pair style's Coulomb

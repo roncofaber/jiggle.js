@@ -113,6 +113,7 @@ requestAnimationFrame(function frame(now) {
 | `constraints` | SHAKE bonds and recentred groups |
 | `rigid` | rigid molecules |
 | `kspace` | the reciprocal part of a long-range Coulomb sum |
+| `dielectric` | relative permittivity dividing every Coulomb interaction |
 | `limit` | speed and spin caps |
 | `properties` | per-atom values |
 | `bond`, `angle`, `bonds`, `angles`, `special` | bonded terms, see [Bonds and angles](#bonds-and-angles) |
@@ -166,6 +167,7 @@ Other fixes:
 ### Long-range Coulomb and limits
 
 - `kspace`: `{ style: 'ewald' | 'pppm', accuracy = 1e-5, order?, mesh? }`, as LAMMPS `kspace_style`: the reciprocal part of the Coulomb sum (`EwaldForce` or `PPPMForce`) for a `coul/long` pair style, which it requires, in a `'p p'` box.
+- `dielectric`: the relative permittivity, default 1, as LAMMPS `dielectric`: every Coulomb interaction (the pair style's kernel, so also `kspace` and `electrode/conp`) is divided by it; `efield` is not. It stands in for a solvent left out of the model, such as water (about 78) around bare ions; with explicit water keep it at 1, since the water already screens.
 - `limit`: `{ speed, omega }`, safety caps on every atom's and body's speed (`sim.maxSpeed`) and every rigid body's angular speed (`maxOmega`, rad per time unit); a capped step counts in `sim.stats`. Both default to no cap.
 
 ### Velocities, properties and energy
@@ -217,7 +219,7 @@ const sim = createSystem({
 
 Pair, fix, bond and angle styles are looked up by name in registries, and the built-ins are registered the same way, so a style of your own is used exactly like them.
 
-- `registerPairStyle(name, { keys, species, coulomb, longRange, make })` declares the pair command's keys and the per-species coefficients with their dimensions (`'length'`, `'energy'`, ... as in `createUnits`, or `null`), and whether the style handles charges (`coulomb`) or is the real-space part of a `kspace` sum (`longRange`). `createSystem` rejects keys and coefficients the style does not declare, converts them from the input's units style, and calls `make(params, { sim, species, pairs, neighbor, checkCutoff, frozen, charged, molecules, weights, bonded })` with everything in internal real units (`params` is the pair input without `style`, `pairs` the cross terms keyed `'A-B'`, `checkCutoff(name, rc)` throws when `rc` plus the skin reaches half a periodic length). `make` validates the values and returns a force or an array of forces.
+- `registerPairStyle(name, { keys, species, coulomb, longRange, make })` declares the pair command's keys and the per-species coefficients with their dimensions (`'length'`, `'energy'`, ... as in `createUnits`, or `null`), and whether the style handles charges (`coulomb`) or is the real-space part of a `kspace` sum (`longRange`). `createSystem` rejects keys and coefficients the style does not declare, converts them from the input's units style, and calls `make(params, { sim, species, pairs, neighbor, checkCutoff, frozen, charged, molecules, weights, bonded, coupling })` with everything in internal real units (`params` is the pair input without `style`, `pairs` the cross terms keyed `'A-B'`, `coupling` the Coulomb constant over `dielectric` for its kernel, `checkCutoff(name, rc)` throws when `rc` plus the skin reaches half a periodic length). `make` validates the values and returns a force or an array of forces.
 - `registerFixStyle(name, { keys, topology, make })` works the same way, with `make(params, { sim, rng, style, frozen })` returning a force, a thermostat, or `null` when the fix only changes the system; `topology: true` applies it before the pair style (as `freeze`), and `frozen` marks the atoms `freeze` fixed.
 - `registerBondStyle(name, { keys, coeffs, make })` and `registerAngleStyle` declare the per-type coefficients and get `make(params, { sim, types, bonds })` (or `angles`), each entry `{ type, i, j[, k], ...coefficients }`.
 - Dimensions may be expressions such as `'energy/length^2'`.

@@ -771,6 +771,8 @@ export interface SystemInput {
     seed?: number;
     /** The reciprocal Coulomb sum for a coul/long pair style, in a 'p p' box. */
     kspace?: { style: 'ewald' | 'pppm'; accuracy?: number; order?: number; mesh?: number | [number, number] };
+    /** Relative permittivity dividing every Coulomb interaction, as LAMMPS dielectric; default 1. */
+    dielectric?: number;
     /** Safety caps: speed on every atom and body, omega (rad per time unit) on every rigid body. */
     limit?: { speed?: number; omega?: number };
 }
@@ -803,6 +805,8 @@ export interface PairStyleContext {
     /** The special weights, and whether the input has bonds. */
     weights: { lj: number[]; coul: number[] };
     bonded: boolean;
+    /** The Coulomb constant over the input's dielectric, for the style's Coulomb kernel. */
+    coupling: number;
 }
 export interface PairStyle {
     /** The pair command's keys (style implied) and their dimensions. */
