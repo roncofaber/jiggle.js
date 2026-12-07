@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-07
+
 ### Changed
 - Breaking: the water slab's `setChargeMode('uniform')` sets the gold charges to 0 instead of keeping their last solved values.
 
