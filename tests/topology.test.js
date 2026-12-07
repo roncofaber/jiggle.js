@@ -27,6 +27,10 @@ test('TermTable finds, swap-removes and renumbers terms', () => {
     bonds.renumber(3, 0);
     assert.ok(bonds.find([2, 0]) >= 0);
     assert.equal(bonds.termsOf(3).length, 0);
+    bonds.renumber(2, 2);
+    assert.equal(bonds.termsOf(2).length, 2);
+    assert.ok(bonds.find([2, 0]) >= 0);
+    assert.throws(() => bonds.renumber(2, 0), RangeError);
 
     const angles = new TermTable({ kind: 'angle', arity: 3 });
     angles.add(1, [0, 1, 2]);

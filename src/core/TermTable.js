@@ -62,6 +62,8 @@ export class TermTable {
 
     // Atom index `from` becomes `to`; atom `to` must have no terms left.
     renumber(from, to) {
+        if (from === to) return;
+        if (this._inc[to]?.length) throw new RangeError(`TermTable '${this.kind}': renumber target atom ${to} still has terms`);
         const l = this._inc[from];
         if (!l) return;
         for (const t of l) for (let k = 0; k < this.arity; k++) if (this.atoms[t * this.arity + k] === from) this.atoms[t * this.arity + k] = to;
