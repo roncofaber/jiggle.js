@@ -1,5 +1,36 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+- Breaking: thermostats are components added with `sim.addThermostat`, not forces: `ThermalForce`, `BerendsenForce`, `AndersenForce` and `NoseHooverForce` are removed in favour of `LangevinThermostat`, `BerendsenThermostat`, `AndersenThermostat` and `NoseHooverChainThermostat`; `isLangevin` now only marks velocity-acting effects (`FlockForce`).
+- Breaking: constraints are `Constraint` instances applied inside the step (holonomic ones after each drift and kick, `GroupRecenter` after the drifts, before the forces) instead of an `apply` call at the end of the step; `sim.addConstraint` refuses other objects.
+- Breaking: `FiniteFieldForce` drops `shift` and unwraps x through the new image flags (`store.imageX`); `energy` takes `(store, sim)`.
+- Breaking: deep imports moved: `GroupRecenter` is `src/constrain/GroupRecenter.js`, `BondedForce` is `src/force/BondedForce.js`, `csvr.js` is `src/thermostat/csvr.js`; the package exports are unchanged.
+- Breaking: the water slab's `thermostat` member is the first of `sim.thermostats` (the gold CSVR by default), and `scene.step()` is `scene.sim.step()`.
+- `sim.energy()` adds `heat`, `work`, `conserved` and `epoch` from the new `sim.ledger`; `sim.degreesOfFreedom()` subtracts constraints and keeps the momentum degrees of freedom when a thermostat does not conserve momentum.
+- `sim.initVelocities` projects the drawn velocities onto the constraints.
+- `sim.removeParticle` asks every force, constraint and set whether the removal is allowed before any of them renumbers.
+- Boundaries fold only atoms that left the box.
+- The water slab and the electrode slab run on the engine (`RigidBodySet`, `KinematicSite`, the thermostat classes); their trajectories are unchanged up to rounding.
+
+### Added
+- `Integrator`, `BAOABIntegrator` (default) and `VelocityVerletIntegrator`; the `integrator` option of `Simulation` and `createSystem`.
+- `IntegrableSet`, `AtomSet` and `RigidBodySet` (planar rigid bodies, central-particle form), with `sim.addSet`, `sim.addRigidBodies`, `sim.removeSet` and `sim.setFixed`; `Channel`.
+- `Thermostat`, `CSVRThermostat` and `RegionalCSVRThermostat`; every thermostat takes `group` and `every`.
+- `Constraint` and `RattleConstraint` (SHAKE and RATTLE).
+- `KinematicSite`, an atom moved along a prescribed path whose work is accounted, as LAMMPS `fix move`.
+- `Group` and `sim.addGroup`, `EnergyLedger`, `sim.hooks` (`postForce`, `endOfStep`), `sim.timeFs`, and `Force`, the base of every force.
+- Image flags `store.imageX` and `store.imageY`, and `store.body` and `store.kinematic`.
+- `createSystem` keys `integrator`, `groups`, `constraints` (`shake`) and `rigid`, and fix styles `temp/csvr` and `temp/csvr/regional`.
+- Water slab thermostats `'csvr/regional'` (with `region`) and `'nose-hoover'`, or any `Thermostat` instances.
+
+### Upgrade notes
+- Replace `new ThermalForce(...)` and `sim.addForce` with `new LangevinThermostat(...)` and `sim.addThermostat`, and likewise for the Berendsen, Andersen and Nose-Hoover forces.
+- Make custom constraints subclasses of `Constraint`.
+- Set `store.imageX` instead of passing `shift` to `FiniteFieldForce`.
+- Update deep imports to the moved paths above.
+
 ## [0.22.0]
 
 ### Added

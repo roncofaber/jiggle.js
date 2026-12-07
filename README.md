@@ -77,7 +77,7 @@ Constant potential uses `ConstantPotential` with the DSF kernel: the matrix is `
 | `width`, `height` | required | Box size in Å |
 | `dt` | `2` | Timestep in fs (12 fs is six steps; equipartition holds, 4 fs heats the gold) |
 | `temperature` | `300` | Thermostat temperature in K (`setTemperature(T)` changes it) |
-| `thermostat`, `tau` | `'csvr'`, `100` | `'csvr'`: stochastic velocity rescaling (Bussi, Donadio and Parrinello 2007) with time constant `tau` in fs, applied separately to water translation, water rotation, ions and mobile gold; it samples the canonical ensemble while barely perturbing the dynamics. `'langevin'`: per-particle friction and noise (`gamma`, `ionGamma`). `relax` always uses Langevin |
+| `thermostat`, `tau` | `'csvr'`, `100` | `'csvr'`: stochastic velocity rescaling (Bussi, Donadio and Parrinello 2007) with time constant `tau` in fs, one `CSVRThermostat` on the mobile gold and one on the fluid, each rescaling water translation, water rotation and ions separately; it samples the canonical ensemble while barely perturbing the dynamics. `'langevin'`: per-particle friction and noise (`gamma`, `ionGamma`). `'csvr/regional'`: CSVR per slab of `region` Å along x (default 20). `'nose-hoover'`: a Nosé-Hoover chain with `tau`. Any `Thermostat` instance, or an array of them, is used as given. `relax` always uses Langevin |
 | `gamma` | `0.005` | Langevin friction of the water (translation and rotation) in fs^-1, with `thermostat: 'langevin'` |
 | `ionGamma` | `0.01` | Langevin friction of ions and mobile gold in fs^-1 |
 | `maxSpeed` | `0.05` | Speed cap in Å/fs (a safeguard; `stats.speedCaps` counts hits) |
@@ -141,9 +141,9 @@ A scene starts from a stored, pre-equilibrated state when `start` is given, whic
 
 ### Stepping and control
 
-The scene owns its stepping: `scene.step()` (also `scene.sim.step()`) runs its own rigid-body integrator, thermostat and pair forces, so `scene.sim.addForce` does not apply, and `scene.sim.energy()` sees neither the water bodies nor the pair forces: use `scene.energy()`. To add forces use `scene.setBias(fn)`, called after the pair forces of every force evaluation as `fn(store, sim)`, as the umbrella restraint does (`harmonicRestraint` makes one).
+The scene is built on the engine: the waters are a `RigidBodySet`, the ions and mobile gold the default `AtomSet`, the cursor a `KinematicSite`, the thermostats `Thermostat` components on named groups (`gold`, `fluid`, `waters`, `ionsAndGold`), and `scene.step()` is `scene.sim.step()`. `scene.sim.energy()` leaves out the scene's own potential terms, so use `scene.energy()`. To add forces use `scene.setBias(fn)`, called after the pair forces of every force evaluation as `fn(store, sim)` (a `postForce` hook), as the umbrella restraint does (`harmonicRestraint` makes one).
 
-The scene exposes `sim`, `store`, `coulomb` (the `DSFKernel`, or the `EwaldKernel` with `'ewald'` and `'pppm'`; its `probe` and `probeKernel` carry the cursor into the constant-potential solve), `pairs`, `cpm`, `thermostat`, `profiles` (`water` counts O in group `'W'`, `ions` has `'Na'` and `'Cl'`), `water` (`o`, `h` with `h[2m]` and `h[2m + 1]` the H of molecule `m`, and the centre of mass, angle and velocities of each body), `stats`, `electrodes`, `surfXL`, `surfXR` and `timeFs`. Water sites have `fixed = 1` in `store` because they are integrated as bodies. `step()` advances one `dt` (also available as `sim.step()`); `setProbe({ x, y }, steps = 1)` activates the cursor and pins it to the point (at once when it is first activated, afterwards moving linearly there over `steps` steps, so a frame of n steps passes `n`), or removes it with `null`. The cursor is an extra site (`scene.cursor`: `index`, `sigma`, `active`, `x`, `y`; species `'P'`) that exerts and feels nothing when inactive; when active it acts on every site through the same Lennard-Jones and Coulomb as the rest of the system with its own `cursorCutoff`, but its position is kinematic: forces on it are discarded and it is not thermostatted or counted in any temperature, profile or `exportState`. Its charge is part of the constant-potential right-hand side, so the electrodes respond to it, and the solve happens at the next force pass, not in `setProbe`. A cursor driven faster than `maxSpeed` outruns the molecules it pushes and trips the speed cap, so raise `maxSpeed` (0.2 Å/fs) for fast mouse sweeps; `setCursorCharge(q)` changes the cursor charge in e (it also scales with the growth after activation); `setTemperature(T)` sets the thermostat target in K; `setCharge`, `setPotential`, `setCpmSites`, `setElectrodeMode` and `relax(steps = 3000)` behave as in `createElectrodeSlab`, and `setElectrodeCharge(Q)` sets the left charge in `'charge'` mode; `exportState()` returns the stored state described above; `kinetic()`, `temperatures()` and `potentialEnergy()` (pairs, constant-potential energy, cursor and, with `'ewald'` or `'pppm'`, the reciprocal, self, background and field terms, kcal/mol) report diagnostics. `energy()` returns `{ kinetic, potential, heat, work, conserved, epoch }`: `heat` is the energy the thermostats added, `work` the energy the moving cursor added, and `conserved = kinetic + potential - heat - work` stays constant up to integration error while `epoch`, which counts discrete changes (settings, the cursor appearing, growing or leaving, `relax`), stays the same; it leaves out `setBias` forces and holds for charges solved every step. `sample()` adds a sample to `profiles.ions`, `profiles.water` and `profiles.charge` (the charge of every site but the cursor, per `waterBin`) and records the left electrode charge; `potentialProfile()` returns the mean potential across x over the window in kcal/(mol e), the model's own DSF potential averaged over y, so exact up to the binning (with `'dsf'` it shows no macroscopic potential drop, since the DSF interaction ends at the cutoff; a Poisson potential does not exist for 1/r pairs in a 2D slice; with `'ewald'` or `'pppm'` it is the full periodic potential, field included, with the two gold halves at `+potential / 2` and `-potential / 2`, so it shows the drop); `capacitance()` returns `var(Q) / kT` of the left electrode over the window in e²/(kcal/mol) in `'potential'` and `'thermo'` modes, else `null`. `ConstantPotential` accepts any kernel with `rc`, `rc2`, `probe`, `energy(r)` and `energyR2(r2)`.
+The scene exposes `sim`, `store`, `coulomb` (the `DSFKernel`, or the `EwaldKernel` with `'ewald'` and `'pppm'`; its `probe` and `probeKernel` carry the cursor into the constant-potential solve), `pairs`, `cpm`, `thermostat` (the first of `sim.thermostats`), `profiles` (`water` counts O in group `'W'`, `ions` has `'Na'` and `'Cl'`), `water` (`o`, `h` with `h[2m]` and `h[2m + 1]` the H of molecule `m`, and the centre of mass, angle and velocities of each body), `stats`, `electrodes`, `surfXL`, `surfXR` and `timeFs`. Water sites have `fixed = 1` in `store` because they are integrated as bodies. `step()` advances one `dt` (also available as `sim.step()`); `setProbe({ x, y }, steps = 1)` activates the cursor and pins it to the point (at once when it is first activated, afterwards moving linearly there over `steps` steps, so a frame of n steps passes `n`), or removes it with `null`. The cursor is an extra site (`scene.cursor`: `index`, `sigma`, `active`, `x`, `y`; species `'P'`) that exerts and feels nothing when inactive; when active it acts on every site through the same Lennard-Jones and Coulomb as the rest of the system with its own `cursorCutoff`, but its position is kinematic: forces on it are discarded and it is not thermostatted or counted in any temperature, profile or `exportState`. Its charge is part of the constant-potential right-hand side, so the electrodes respond to it, and the solve happens at the next force pass, not in `setProbe`. A cursor driven faster than `maxSpeed` outruns the molecules it pushes and trips the speed cap, so raise `maxSpeed` (0.2 Å/fs) for fast mouse sweeps; `setCursorCharge(q)` changes the cursor charge in e (it also scales with the growth after activation); `setTemperature(T)` sets the target of every thermostat in K; `setCharge`, `setPotential`, `setCpmSites`, `setElectrodeMode` and `relax(steps = 3000)` behave as in `createElectrodeSlab`, and `setElectrodeCharge(Q)` sets the left charge in `'charge'` mode; `exportState()` returns the stored state described above; `kinetic()`, `temperatures()` and `potentialEnergy()` (pairs, constant-potential energy, cursor and, with `'ewald'` or `'pppm'`, the reciprocal, self, background and field terms, kcal/mol) report diagnostics. `energy()` returns `{ kinetic, potential, heat, work, conserved, epoch }`: `heat` is the energy the thermostats added, `work` the energy the moving cursor added, and `conserved = kinetic + potential - heat - work` (plus a Nosé-Hoover chain's own energy) stays constant up to integration error while `epoch`, which counts discrete changes (settings, the cursor appearing, growing or leaving, `relax`), stays the same; it leaves out `setBias` forces and holds for charges solved every step. `sample()` adds a sample to `profiles.ions`, `profiles.water` and `profiles.charge` (the charge of every site but the cursor, per `waterBin`) and records the left electrode charge; `potentialProfile()` returns the mean potential across x over the window in kcal/(mol e), the model's own DSF potential averaged over y, so exact up to the binning (with `'dsf'` it shows no macroscopic potential drop, since the DSF interaction ends at the cutoff; a Poisson potential does not exist for 1/r pairs in a 2D slice; with `'ewald'` or `'pppm'` it is the full periodic potential, field included, with the two gold halves at `+potential / 2` and `-potential / 2`, so it shows the drop); `capacitance()` returns `var(Q) / kT` of the left electrode over the window in e²/(kcal/mol) in `'potential'` and `'thermo'` modes, else `null`. `ConstantPotential` accepts any kernel with `rc`, `rc2`, `probe`, `energy(r)` and `energyR2(r2)`.
 
 ### Units
 
@@ -300,11 +300,15 @@ const lj = createSystem({
   | `wca` | none | `epsilon`, `sigma` | `lj/cut` cut at `2^(1/6) sigma`: purely repulsive | Lorentz-Berthelot |
   | `morse` | `cutoff` | `D0`, `alpha`, `r0` | `D0 [exp(-2 alpha (r - r0)) - 2 exp(-alpha (r - r0))]` | geometric `D0`, `alpha`; arithmetic `r0` |
 
-- `fixes`: `langevin` (`temperature`, `damp`), `nvt` (Nose-Hoover chain, `damp` is tau), `temp/berendsen`, `andersen` (`temperature`, `nu` in 1/fs; not a LAMMPS fix style).
+- `fixes`: `langevin` (`temperature`, `damp`), `nvt` (Nose-Hoover chain, `damp` is tau), `temp/berendsen`, `temp/csvr`, `temp/csvr/regional` (also `region` in Å), `andersen` (`temperature`, `nu` in 1/fs; not a LAMMPS fix style). Every one also takes `group` (a name from `groups`) and `every`.
+- `integrator`: `'baoab'` (default) or `'verlet'` (NVE, no thermostat slot).
+- `groups`: `{ name: [atom indices] }`, for thermostats' `group`.
+- `constraints`: `[{ style: 'shake', bonds: [type, ...], tolerance?, maxIter? }]`; the bonds of those types are held at `r0` (SHAKE and RATTLE) and their bond force is dropped.
+- `rigid`: `{ templates: { name: [{ species, dx, dy }] }, molecules: [{ template, x, y, theta }] }`; each molecule is a rigid body, appended after the atoms, with offsets taken about the template's centre of mass and its intramolecular pairs excluded.
 - Differences from LAMMPS: every pair style is shifted so the energy is zero at the cutoff (LAMMPS `pair_modify shift yes`), so `energy().potential` differs from an unshifted LAMMPS `pe` by a constant; `morse` mixes (LAMMPS gives no rule); `wca` is jiggle's name for `lj/cut` at `2^(1/6) sigma`; a non-periodic side (`f`) reflects atoms, like `fix wall/reflect`, instead of losing them; a pair cutoff plus the neighbor skin must stay under half of every periodic box length.
 - `properties`: per-atom values, as LAMMPS `fix property/atom`: `{ spin: { type: 'int', value: 1 } }` makes `sim.store.properties.spin` (`type` `'float'` or `'int'`, default `'float'`; `value` default 0, unitless), and explicit atoms may set it (`{ species: 'A', x, y, spin: -1 }`). See [Per-atom properties](#per-atom-properties).
 - `velocity` draws Maxwell-Boltzmann velocities, zeroes the total momentum and rescales so `sim.temperature()` equals the target.
-- `sim.energy()` returns `{ kinetic, potential, total }` in kcal/mol, the potential summed over the enabled forces that have one; `sim.kineticEnergy()` stays in the internal amu Å²/fs².
+- `sim.energy()` returns `{ kinetic, potential, total, heat, work, conserved, epoch }` in kcal/mol, the potential summed over the enabled forces that have one; `sim.kineticEnergy()` stays in the internal amu Å²/fs².
 - A species takes `mass`, `q` and the per-species coefficients of the pair style; `forceField.pairs` entries take the same coefficients. With `pair: null` only `mass` and `q`.
 
 ### Bonds and angles
@@ -516,21 +520,28 @@ Unknown options throw a `RangeError` naming the accepted ones, in the constructo
 | `dt` | `1` | Timestep in fs |
 | `maxSpeed` | `50` | Per-step speed guard in Å/fs |
 | `rng` | `createRng()` | Random source; pass `createRng(seed)` for a reproducible run |
+| `integrator` | `BAOABIntegrator` | The step scheme; see [Integrators](#integrators) |
 
 A `fromMixture` group takes `species`, `count`, `radius` (or `radiusMin` and `radiusMax`, or `radiusSampler`) and `mass`.
 
 | Member | Description |
 |--------|-------------|
-| `sim.step(context?)` | Advance one fixed-`dt` tick (BAOAB) |
+| `sim.step(context?)` | Advance one fixed-`dt` tick through `sim.integrator`; see [Dynamics](#dynamics-srcintegrate-srcthermostat-srcconstrain) |
 | `sim.resize(width, height)` | Rescale the box and particle positions |
 | `sim.addForce(force)` / `removeForce(force)` | Chainable |
-| `sim.addConstraint(constraint)` / `sim.removeConstraint(constraint)` | Chainable; constraints run after each step |
+| `sim.addConstraint(constraint)` / `sim.removeConstraint(constraint)` | Chainable; a `Constraint` instance, applied inside the step |
+| `sim.addThermostat(t)` / `sim.removeThermostat(t)` | Chainable; removing one keeps the heat it exchanged in the ledger |
+| `sim.addGroup(name, indices)` | Chainable; a named `Group` that thermostats select with `group` |
+| `sim.addRigidBodies(set)` / `sim.addSet(set)` / `sim.removeSet(set)` | Chainable; integrable sets besides the default `AtomSet` |
+| `sim.setFixed(indices, on = true)` | Fix or free atoms; the default atom set is rebuilt |
+| `sim.hooks` | `{ postForce: [], endOfStep: [] }`, functions called with `sim` |
 | `sim.addParticle(desc)` / `removeParticle(index)` | O(1) removal |
 | `sim.temperature()` | Instantaneous temperature, `2 KE / (dof kB)`, in the units style (K for real) |
-| `sim.degreesOfFreedom()` | Two per free particle, less two when the box is periodic in x and y and nothing is fixed (the conserved total momentum) |
+| `sim.degreesOfFreedom(group?)` | Two per free atom and three per planar rigid body, less those the constraints remove, less two when the box is periodic in x and y, nothing is fixed and every thermostat conserves momentum |
 | `sim.initVelocities(temperature)` | Chainable Maxwell-Boltzmann velocity initialization in K |
 | `sim.kineticEnergy()` | Total kinetic energy in amu Å²/fs², the integrator's internal units |
-| `sim.energy()` | `{ kinetic, potential, total }` in the units style (kcal/mol for real): the potential sums `potentialEnergy(store, sim)` of every enabled force that has one (a thermostat reservoir is not included) |
+| `sim.energy()` | `{ kinetic, potential, total, heat, work, conserved, epoch }` in the units style (kcal/mol for real): the potential sums `potentialEnergy(store, sim)` of every enabled force that has one; see [the ledger](#energy-ledger) |
+| `sim.timeFs` | Simulated time in fs, advanced by every step |
 | `sim.particleCount` | Live particle count |
 | `sim.store` | Structure-of-arrays backing store; `store.addProperty(name, { type, value })` adds a per-atom array at `store.properties[name]` |
 | `sim.zeroCOMVelocity` | Subtract COM drift each step (off by default; meaningless with periodic boundaries) |
@@ -538,7 +549,7 @@ A `fromMixture` group takes `species`, `count`, `radius` (or `radiusMin` and `ra
 | `sim.units` | The units style's converter (`style`, `toInternal(dim, v)`, `toUser(dim, v)`, `label(dim)`); the store and `dt` stay in real units |
 | `sim.rng` | Random source of `initVelocities` and the `from*` initialisers |
 
-`createRng(seed)` returns a seeded generator (mulberry32) with `random()` in [0, 1) and `gaussian()`; `ThermalForce`, `AndersenForce` and the scenes take one as `rng` (scenes: `seed`), so a run that is given a seed never calls `Math.random`.
+`createRng(seed)` returns a seeded generator (mulberry32) with `random()` in [0, 1) and `gaussian()`; `Simulation`, the thermostats and the scenes take one as `rng` (scenes: `seed`), so a run that is given a seed never calls `Math.random`.
 
 #### Charge and fixed particles
 
@@ -657,32 +668,7 @@ Morse pair potential, same species/mixing API: `{ De, re, a }` per species, `ove
 
 #### fix (`src/fix`)
 
-Fixes act on the particles every step: thermostats, external and cursor forces, constraints and the constant-potential solve.
-
-##### ThermalForce (Langevin, in the O slot of BAOAB)
-
-Exact Ornstein-Uhlenbeck integrator; fluctuation-dissipation is automatic.
-
-```js
-new ThermalForce({ temperature: 300, gamma: 0.01 })
-```
-
-| Option | Default | Description |
-|--------|---------|-------------|
-| `temperature` | `300` | Target temperature in K |
-| `gamma` | `0.01` | Friction in 1/fs |
-
-##### BerendsenForce / AndersenForce / NoseHooverForce
-
-Alternative thermostats (all disabled by default: set `force.enabled = true`).
-
-```js
-const ber = new BerendsenForce({ temperature: 300, tau: 100 }); ber.enabled = true;
-const and = new AndersenForce({ temperature: 300, nu: 0.01 });  and.enabled = true;
-const nh  = new NoseHooverForce({ temperature: 300, tau: 100 }); nh.enabled = true;
-```
-
-Berendsen rescales velocities exponentially (no true canonical ensemble); Andersen redraws velocities from Maxwell-Boltzmann at collision rate `nu`; Nosé-Hoover is a deterministic chain of `chain` thermostat variables (default `3`; Martyna, Tuckerman and Klein 1996) with time constant `tau`, propagated in `nRespa` sub-steps per O slot (default `4`), each with third-order Suzuki-Yoshida weights. `nh.energy()` is the chain's energy in kcal/mol, so `kinetic + potential + nh.energy()` is conserved.
+Fixes act on the particles every step: external and cursor forces, the kinematic site and the constant-potential solve. Thermostats and constraints are under [Dynamics](#dynamics-srcintegrate-srcthermostat-srcconstrain).
 
 ##### MouseForce / MouseLJForce
 
@@ -705,24 +691,21 @@ canvas.addEventListener('mousemove', e => mouse.setPosition(px, py));   // sim u
 
 ##### Others
 
-`GravityForce({ gx, gy })`, `FiniteFieldForce` (a uniform field along x, as LAMMPS `fix efield`, which the long-range water slab uses for the potential difference), and `ConstantPotential` and `GroupRecenter`, described below.
+`GravityForce({ gx, gy })`, `FiniteFieldForce` (a uniform field along x, as LAMMPS `fix efield`, which the long-range water slab uses for the potential difference; it takes each charge's x unwrapped through the image flags, `x + imageX * width`), and `ConstantPotential` and `KinematicSite`, described below.
 
 ##### ConstantPotential
 
 `ConstantPotential` is the constant-potential electrode solve; see [Constant-potential electrodes](#constant-potential-electrodes-dsf-and-screened-coulomb).
 
-##### GroupRecenter
+##### KinematicSite
 
-A constraint (`sim.addConstraint(constraint)`, `sim.removeConstraint(constraint)`, run after each step): `GroupRecenter` keeps the mass-weighted center of mass of a group of particle indices at its initial position and removes the group's center-of-mass velocity. It tracks periodic y crossings without introducing a box-sized jump. Particle removal updates group membership and resizing scales the stored references. `offset(store, sim)` returns the current center-of-mass displacement in Å.
+An atom moved along a prescribed path, as LAMMPS `fix move`: it is not integrated or thermostatted, it interacts with every other atom through shifted-force Lennard-Jones (`sigma`, `epsilon`, mixed with `types[ljType[j]]` by `mix`) and, with `kernel` and `charge`, Coulomb, and the work its motion does on the system goes into `sim.ledger.work`. `setTarget({ x, y }, steps = 1)` activates it at the point and afterwards moves it there linearly over `steps` steps; `setTarget(null)` removes it. Its charge grows over `growSteps` steps after activation. `extraForce` (such as a k-space solver's push on it, `{ fx, fy }`) is taken off the force it reports and cleared at each evaluation.
 
 ```js
-const recenter = new GroupRecenter({ indices: [0, 1, 2, 3] });
-sim.addConstraint(recenter);
+const site = new KinematicSite({ index: i, cutoff: 8, sigma: 3, epsilon: 0.2, types, ljType, kernel, charge: 1, growSteps: 20 });
+sim.addForce(site);
+site.setTarget({ x: 10, y: 5 }, 4);
 ```
-
-| Option | Description |
-|--------|-------------|
-| `indices` | Particle indices belonging to the group |
 
 #### compute (`src/compute`)
 
@@ -751,6 +734,53 @@ Each boundary declares `periodicX` and `periodicY`; forces and `degreesOfFreedom
 ```js
 const sim = new Simulation({ width: 160, height: 100, boundary: new SlabBoundary() });
 ```
+
+### Dynamics (`src/integrate`, `src/thermostat`, `src/constrain`)
+
+A step is a composition, in the way of GROMACS and OpenMM: an `Integrator` that fixes the scheme, the `IntegrableSet`s it moves, the thermostats in its velocity slot, the constraints, and the forces. Each is a class with one job, so a thermostat works on atoms and rigid bodies alike, and constraints work under any thermostat.
+
+```js
+const sim = new Simulation({ width: 60, height: 60, rng: createRng(1) });
+sim.addGroup('solvent', solventIndices)
+   .addThermostat(new CSVRThermostat({ temperature: 300, tau: 100, group: 'solvent' }))
+   .addConstraint(new RattleConstraint({ pairs: [[0, 1, 1.0]] }));
+```
+
+#### Integrators
+
+`BAOABIntegrator` (the default) is Leimkuhler and Matthews' scheme with their constrained variant: half kick, half drift, thermostats, half drift, forces, half kick. Holonomic constraints project positions after each drift and velocities after each kick and thermostat (SHAKE and RATTLE). After the drifts the sets wrap through the boundary (image flags count the box lengths crossed, as in LAMMPS), non-holonomic constraints act, rigid sets place their members and kinematic sites move; then the forces, in the order added, the `postForce` hooks, and the sets gathering forces onto their bodies. `VelocityVerletIntegrator` is the same without the thermostat slot (NVE). `new Simulation({ integrator })` or `createSystem({ integrator: 'baoab' | 'verlet' })` chooses one.
+
+#### Integrable sets
+
+| Class | Moves | Channels |
+|-------|-------|----------|
+| `AtomSet` | Every atom that is not fixed, kinematic or owned by another set; built and rebuilt by `sim` | `atoms` |
+| `RigidBodySet({ template, mass?, inertia?, maxOmega? })` | Planar rigid bodies of central-particle form (as HOOMD): each body is a centre of mass, an angle and their velocities, its members stored as fixed atoms placed every step; `template` lists `{ species, mass, charge, radius, dx, dy }` with offsets about the centre of mass | `translation`, `rotation` |
+
+`set.add(store, { x, y, theta }, members?)` adds a body, creating its member atoms or adopting `members`. A thermostat acts on channels, so it sees the translation and rotation of bodies and the velocities of atoms as separate degrees of freedom; CSVR rescales each channel separately by default (`partition: 'all'` rescales them together).
+
+#### Thermostats
+
+Every thermostat takes `temperature` (K), `group` (a name given to `sim.addGroup`; default every atom), `every` (act every n-th step, with the time step scaled to match) and `rng`, and tallies the energy it exchanged as heat.
+
+| Class | Method | Own options |
+|-------|--------|-------------|
+| `LangevinThermostat` | Exact Ornstein-Uhlenbeck per degree of freedom | `gamma` (1/fs) |
+| `CSVRThermostat` | Stochastic velocity rescaling (Bussi, Donadio and Parrinello 2007) | `tau` (fs), `partition` |
+| `RegionalCSVRThermostat` | CSVR per slab along an axis, slabs with fewer than `minDof` degrees of freedom merged with a neighbour | `tau`, `region` (Å), `axis`, `minDof` |
+| `NoseHooverChainThermostat` | Nosé-Hoover chain (Martyna, Tuckerman and Klein 1996), Suzuki-Yoshida sub-steps; its energy is `reservoir()` | `tau`, `chain`, `nRespa` |
+| `BerendsenThermostat` | Weak coupling (no canonical ensemble) | `tau` |
+| `AndersenThermostat` | Maxwell-Boltzmann redraws at a collision rate | `nu` (1/fs) |
+
+A subclass of `Thermostat` implements `apply(channels, dt, sim)`.
+
+#### Constraints
+
+`RattleConstraint({ pairs: [[i, j, d], ...], tolerance = 1e-10, maxIter = 500 })` holds fixed distances (SHAKE on positions, RATTLE on velocities) and removes one degree of freedom per pair. `GroupRecenter({ indices })` is non-holonomic: after the drifts it moves a group back so its mass-weighted centre stays where it was at its first step, and removes the group's centre-of-mass velocity (two degrees of freedom); `offset(store, sim)` returns the current displacement in Å. A subclass of `Constraint` sets `holonomic` and implements `positions(sim, reference, h)` and `velocities(sim)`, or `adjust(sim)`, and `dof(group)`.
+
+#### Energy ledger
+
+`sim.ledger` keeps what makes `conserved = kinetic + potential - heat - work + reservoir` constant up to integration error: `heat` from the thermostats (`heat(sim.thermostats)`, including removed ones), `work` from kinematic sites, `reservoir(sim.thermostats)` (a Nosé-Hoover chain's energy) and `epoch`, which `bump()` advances at discrete external changes across which `conserved` jumps.
 
 ### Renderers
 
@@ -851,7 +881,11 @@ npm run demo      # serve the demos on :3000
 
 | Folder | Holds |
 |--------|-------|
-| `src/core` | `Simulation`, `ParticleStore`, `SimulationClock`, `SpecialPairs` |
+| `src/core` | `Simulation`, `ParticleStore`, `SimulationClock`, `SpecialPairs`, `Group`, `EnergyLedger` |
+| `src/integrate` | `Integrator` and its schemes, `IntegrableSet` and its kinds (`AtomSet`, `RigidBodySet`), `Channel` |
+| `src/thermostat` | `Thermostat` and its kinds |
+| `src/constrain` | `Constraint` and its kinds (`RattleConstraint`, `GroupRecenter`) |
+| `src/force` | `Force`, the base of every force, and `BondedForce` |
 | `src/input` | `createSystem`, `createLattice`, the style registries and the built-in styles |
 | `src/pair`, `src/kspace`, `src/bond`, `src/angle`, `src/fix`, `src/compute`, `src/boundary` | The building blocks, by LAMMPS category |
 | `src/lattice` | Lattice Monte Carlo: lattices, models, sweeps and `LatticeSimulation` |

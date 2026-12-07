@@ -96,13 +96,6 @@ export function createElectrodeSlab(options = {}) {
     if (cpm) cpm.update(store, sim);
     else setCharge(charge);
 
-    let timeFs = 0;
-    const advance = sim.step.bind(sim);
-    sim.step = (context = {}) => {
-        advance(context);
-        timeFs += sim.dt;
-    };
-
     return {
         sim, store, forceField: ff, coulomb, cpm, thermostat, profiles, surfXL, surfXR, electrodes,
         setCharge,
@@ -111,12 +104,17 @@ export function createElectrodeSlab(options = {}) {
         setElectrodeMode,
         setProbe(p) { coulomb.probe = p; },
         relax(steps = 500) {
-            relaxWith([[sim, 'dt', 0.5], [thermostat, 'gamma', 0.2], [sim, 'maxSpeed', 0.05]], steps, advance);
+            const timeFs = sim.timeFs;
+            try {
+                relaxWith([[sim, 'dt', 0.5], [thermostat, 'gamma', 0.2], [sim, 'maxSpeed', 0.05]], steps, () => sim.step());
+            } finally {
+                sim.timeFs = timeFs;
+            }
         },
         sample() {
             profiles.ions.sample(store);
             profiles.water.sample(store);
         },
-        get timeFs() { return timeFs; },
+        get timeFs() { return sim.timeFs; },
     };
 }

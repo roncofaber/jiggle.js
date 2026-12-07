@@ -383,3 +383,11 @@ test('the force field sets the masses, charges and cross terms of the electrode 
     }
     assert.equal(KCAL_PER_VOLT, 23.0605);
 });
+
+test('the scene clock is the simulation clock, and relax leaves it where it was', () => {
+    const scene = createElectrodeSlab({ ...BOX });
+    scene.relax(5);
+    for (let k = 0; k < 3; k++) scene.sim.step();
+    assert.equal(scene.sim.timeFs, 3 * scene.sim.dt);
+    assert.equal(scene.timeFs, scene.sim.timeFs);
+});

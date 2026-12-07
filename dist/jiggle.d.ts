@@ -44,6 +44,13 @@ export class ParticleStore {
     mass: Float64Array;
     charge: Float64Array;
     fixed: Uint8Array;
+    /** Box lengths crossed in x and y since the atom was added, as LAMMPS image flags; x + imageX * width is unwrapped. */
+    imageX: Int32Array;
+    imageY: Int32Array;
+    /** Index of the rigid body owning the atom in its set, or -1. */
+    body: Int32Array;
+    /** 1 for an atom moved by a kinematic site, not integrated. */
+    kinematic: Uint8Array;
     species: string[];
     /** Per-atom arrays made by addProperty, keyed by name; replaced when the store grows. */
     properties: Record<string, Float64Array | Int32Array>;
@@ -72,6 +79,8 @@ export interface SimulationOptions {
     units?: UnitStyle;
     /** Random source for initial velocities and mixtures (default: a fresh unseeded createRng()). */
     rng?: Rng;
+    /** The step scheme (default new BAOABIntegrator()). */
+    integrator?: Integrator;
 }
 
 /** A seeded random source (mulberry32): random() in [0, 1), gaussian() standard normal. */
@@ -94,12 +103,6 @@ export interface MixtureGroup {
     mass?: number;
 }
 
-export interface Constraint {
-    apply(store: ParticleStore, sim: Simulation): void;
-    onRemove?(index: number, last: number, store: ParticleStore): void;
-    onResize?(sx: number, sy: number): void;
-}
-
 export class Simulation {
     width: number;
     height: number;
@@ -107,8 +110,18 @@ export class Simulation {
     maxSpeed: number;
     zeroCOMVelocity: boolean;
     store: ParticleStore;
-    forces: object[];
+    forces: Force[];
     constraints: Constraint[];
+    thermostats: Thermostat[];
+    groups: Map<string, Group>;
+    /** The default AtomSet first, then every set added. */
+    sets: IntegrableSet[];
+    hooks: { postForce: ((sim: Simulation) => void)[]; endOfStep: ((sim: Simulation) => void)[] };
+    ledger: EnergyLedger;
+    integrator: Integrator;
+    /** Simulated time in fs. */
+    timeFs: number;
+    stats: { speedCaps: number; omegaCaps: number; bodyResets: number };
     boundary: PeriodicBoundary | SlabBoundary | ReflectiveBoundary | AbsorbingBoundary;
 
     constructor(options?: SimulationOptions);
@@ -130,30 +143,220 @@ export class Simulation {
     removeForce(force: object): this;
     addConstraint(constraint: Constraint): this;
     removeConstraint(constraint: Constraint): this;
+    addThermostat(thermostat: Thermostat): this;
+    /** Its heat stays in the ledger. */
+    removeThermostat(thermostat: Thermostat): this;
+    addGroup(name: string, indices: ArrayLike<number>): this;
+    addSet(set: IntegrableSet): this;
+    addRigidBodies(set: RigidBodySet): this;
+    removeSet(set: IntegrableSet): this;
+    setFixed(indices: number | ArrayLike<number>, on?: boolean): this;
+    /** Rebuilds the default atom set after a topology change; integrators call it. */
+    refresh(): void;
+    markTopologyStale(): this;
+    computeForces(context?: object): void;
     addParticle(descriptor: ParticleDescriptor): this;
     removeParticle(index: number): this;
     rng: Rng;
-    /** Two per free particle, less two when the box is periodic in x and y and nothing is fixed. */
-    degreesOfFreedom(): number;
+    /** Two per free atom and three per planar body, less constraint dof, less two for momentum when the box is periodic, nothing is fixed and every thermostat conserves momentum. */
+    degreesOfFreedom(group?: string | null): number;
     /** The units style of energy() and temperature(); converts anything read from the store (real) to it. */
     readonly units: Units;
     /** From KE = dof kBT / 2, in the units style (K for real and metal, T* for lj). */
     temperature(): number;
     /** In amu Å²/fs², the integrator's internal units; use energy() for kcal/mol. */
     kineticEnergy(): number;
-    /** Kinetic, potential (every enabled force with potentialEnergy) and total energy in the units style (kcal/mol for real). */
-    energy(): { kinetic: number; potential: number; total: number };
+    /** In the units style (kcal/mol for real); conserved = kinetic + potential - heat - work + the thermostats' reservoirs, constant within an epoch. */
+    energy(): { kinetic: number; potential: number; total: number; heat: number; work: number; conserved: number; epoch: number };
     initVelocities(temperature: number, rng?: Rng): this;
     readonly particleCount: number;
 }
 
-export class GroupRecenter {
+/** Base of every force: apply adds to store.fx and fy; disabled forces are skipped. */
+export abstract class Force {
+    enabled: boolean;
+    apply(store: ParticleStore, sim: Simulation, context?: object): void;
+    potentialEnergy?(store: ParticleStore, sim: Simulation): number | object;
+    /** Throws if the particle cannot be removed (a bonded atom); checked before any part changes. */
+    assertRemovable(index: number, sim: Simulation): void;
+    onRemove(index: number, last: number, store: ParticleStore): void;
+}
+
+/** A named set of atom indices, kept current when atoms are removed. */
+export class Group {
+    constructor(name: string, indices: ArrayLike<number>);
+    readonly name: string;
+    indices: Int32Array;
+    has(i: number): boolean;
+    onRemove(index: number, last: number): void;
+}
+
+/** Heat from thermostats, work from kinematic sites, and the epoch of discrete external changes. */
+export class EnergyLedger {
+    work: number;
+    epoch: number;
+    bump(): void;
+    /** Keeps a removed thermostat's heat. */
+    retire(thermostat: Thermostat): void;
+    heat(thermostats: Thermostat[]): number;
+    reservoir(thermostats: Thermostat[]): number;
+}
+
+/** The step scheme; sets, thermostats, constraints and forces are its parts. */
+export abstract class Integrator {
+    abstract step(sim: Simulation): void;
+}
+/** Leimkuhler-Matthews BAOAB with SHAKE/RATTLE after each drift and kick; the default. */
+export class BAOABIntegrator extends Integrator {
+    step(sim: Simulation): void;
+}
+/** BAOAB without the thermostat slot (NVE). */
+export class VelocityVerletIntegrator extends BAOABIntegrator {}
+
+/** A list of velocity components a thermostat acts on, with their inverse inertia and owning atoms. */
+export class Channel {
+    name: string;
+    count: number;
+    dof: number;
+    v: Float64Array[];
+    inv: Float64Array;
+    index: Int32Array;
+    /** In amu Å²/fs². */
+    kinetic(): number;
+}
+
+/** Something the integrator moves: atoms, rigid bodies. */
+export abstract class IntegrableSet {
+    kick(h: number, sim: Simulation): void;
+    drift(h: number, sim: Simulation): void;
+    wrap(sim: Simulation): void;
+    afterDrift(sim: Simulation): void;
+    gatherForces(sim: Simulation): void;
+    afterKick(sim: Simulation): void;
+    guard(sim: Simulation): void;
+    channels(sim: Simulation): Channel[];
+    kinetic(): number;
+    initVelocities(kBT: number, rng: Rng): void;
+    owns(i: number): boolean;
+    onRemove(index: number, last: number): void;
+}
+
+/** The free atoms (not fixed, kinematic or in a body); built by Simulation. */
+export class AtomSet extends IntegrableSet {
+    constructor(store: ParticleStore, indices: ArrayLike<number>);
+}
+
+export interface RigidMember { species?: string; mass: number; charge?: number; radius?: number; dx: number; dy: number }
+
+/** Planar rigid bodies, central-particle form: a centre of mass and angle per body, members stored as fixed atoms placed every step. Offsets are about the centre of mass. */
+export class RigidBodySet extends IntegrableSet {
+    constructor(options: { template: RigidMember[]; mass?: number | null; inertia?: number | null; maxOmega?: number });
+    count: number;
+    maxOmega: number;
+    x: Float64Array; y: Float64Array; theta: Float64Array;
+    vx: Float64Array; vy: Float64Array; omega: Float64Array;
+    imageX: Int32Array; imageY: Int32Array;
+    /** Adds a body, creating its member atoms or adopting members; returns its index. */
+    add(store: ParticleStore, pose: { x: number; y: number; theta?: number }, members?: ArrayLike<number>): number;
+}
+
+export interface ThermostatOptions {
+    /** K (default 300). */
+    temperature?: number;
+    /** A name given to sim.addGroup; default every atom. */
+    group?: string | null;
+    /** Act every n-th step, with the time step scaled to match (default 1). */
+    every?: number;
+    rng?: Rng | null;
+}
+
+/** Acts on channels in the integrator's velocity slot and tallies the energy it exchanged as heat. */
+export abstract class Thermostat {
+    constructor(options?: ThermostatOptions);
+    temperature: number;
+    group: string | null;
+    every: number;
+    enabled: boolean;
+    tallies: boolean;
+    conservesMomentum: boolean;
+    abstract apply(channels: Channel[], dt: number, sim: Simulation): void;
+    run(sim: Simulation): void;
+    /** Energy stored in the thermostat's own variables, kcal/mol. */
+    reservoir(): number;
+}
+export class LangevinThermostat extends Thermostat {
+    constructor(options?: ThermostatOptions & { gamma?: number });
+    /** 1/fs (default 0.01). */
+    gamma: number;
+}
+export class CSVRThermostat extends Thermostat {
+    /** partition 'channel' (default) rescales each channel on its own, 'all' rescales them together. */
+    constructor(options?: ThermostatOptions & { tau?: number; partition?: 'channel' | 'all' });
+    tau: number;
+}
+export class RegionalCSVRThermostat extends Thermostat {
+    constructor(options?: ThermostatOptions & { tau?: number; region?: number; axis?: 'x' | 'y'; minDof?: number });
+    tau: number;
+    region: number;
+}
+export class NoseHooverChainThermostat extends Thermostat {
+    constructor(options?: ThermostatOptions & { tau?: number; chain?: number; nRespa?: number });
+    tau: number;
+}
+export class BerendsenThermostat extends Thermostat {
+    constructor(options?: ThermostatOptions & { tau?: number });
+    tau: number;
+}
+export class AndersenThermostat extends Thermostat {
+    constructor(options?: ThermostatOptions & { nu?: number });
+    /** Collision rate in 1/fs. */
+    nu: number;
+}
+
+/** Holonomic constraints act inside the step (positions after each drift, velocities after each kick and thermostat); others adjust after the drifts. */
+export abstract class Constraint {
+    holonomic: boolean;
+    positions(sim: Simulation, reference: { x: Float64Array; y: Float64Array } | null, h: number): void;
+    velocities(sim: Simulation): void;
+    adjust(sim: Simulation): void;
+    /** Degrees of freedom it removes from a group (all atoms when null). */
+    dof(group: Group | null): number;
+    assertRemovable(index: number, sim: Simulation): void;
+    onRemove(index: number, last: number, store: ParticleStore): void;
+}
+/** Fixed distances [i, j, d]: SHAKE on positions, RATTLE on velocities. */
+export class RattleConstraint extends Constraint {
+    constructor(options: { pairs: [number, number, number][]; tolerance?: number; maxIter?: number });
+}
+/** Keeps a group's mass-weighted centre where it was at its first step and removes its centre-of-mass velocity. */
+export class GroupRecenter extends Constraint {
     indices: number[];
     constructor(options: { indices: number[] });
-    apply(store: ParticleStore, sim: Simulation): void;
-    onRemove(index: number, last: number, store: ParticleStore): void;
     onResize(sx: number, sy: number): void;
     offset(store: ParticleStore, sim: Simulation): number;
+}
+
+/** An atom moved along a prescribed path (LAMMPS fix move) that interacts by shifted-force LJ and, with a kernel, Coulomb; the work its motion does goes into sim.ledger.work. */
+export class KinematicSite extends Force {
+    constructor(options: {
+        index: number; cutoff: number; sigma: number; epsilon: number;
+        types?: { epsilon: number; sigma: number }[]; ljType: Int32Array;
+        mix?: (a: { epsilon: number; sigma: number }, b: { epsilon: number; sigma: number }) => { epsilon: number; sigma: number };
+        kernel?: DSFKernel | EwaldKernel | null; charge?: number; growSteps?: number; minR2?: number;
+        extraForce?: { fx: number; fy: number } | null;
+        onActivate?: (site: KinematicSite) => void; onDeactivate?: (site: KinematicSite) => void;
+    });
+    readonly active: boolean;
+    readonly charge: number;
+    /** Growth after activation, 0 to 1. */
+    scale: number;
+    probe: { x: number; y: number; q: number; fx: number; fy: number };
+    /** Taken off the reported force and cleared at each evaluation. */
+    extraForce: { fx: number; fy: number } | null;
+    /** Activates at p, then moves there linearly over steps steps; null removes it. */
+    setTarget(p: { x: number; y: number } | null, steps?: number): void;
+    setCharge(q: number): void;
+    potentialEnergy(store: ParticleStore, sim: Simulation): number;
 }
 
 export interface RollingProfileOptions {
@@ -305,7 +508,7 @@ export interface ElectrodeSlabScene {
     store: ParticleStore;
     coulomb: ScreenedCoulomb2DForce;
     cpm: ConstantPotential | null;
-    thermostat: ThermalForce;
+    thermostat: LangevinThermostat;
     profiles: { ions: RollingProfile; water: RollingProfile };
     surfXL: number;
     surfXR: number;
@@ -329,7 +532,10 @@ export interface WaterSlabOptions {
     height: number;
     dt?: number;
     temperature?: number;
-    thermostat?: 'csvr' | 'langevin';
+    /** Or any Thermostat, or an array of them, used as given. */
+    thermostat?: 'csvr' | 'langevin' | 'csvr/regional' | 'nose-hoover' | Thermostat | Thermostat[];
+    /** Slab width in Å of 'csvr/regional' (default 20). */
+    region?: number;
     /** CSVR time constant in fs. */
     tau?: number;
     gamma?: number;
@@ -438,7 +644,9 @@ export interface WaterSlabScene {
     forceField: WaterSlabForceField;
     pairs: PackedPairForce;
     cpm: ConstantPotential | null;
-    thermostat: ThermalForce;
+    /** The first of sim.thermostats. */
+    thermostat: Thermostat;
+    state: { readonly thermostat: string; readonly gamma: number; maxOmega: number };
     profiles: { ions: RollingProfile; water: RollingProfile; charge: RollingProfile };
     stats: { bodyResets: number; speedCaps: number; omegaCaps: number };
     water: WaterBodies;
@@ -864,14 +1072,13 @@ export class CoulombPairForce {
     potentialEnergy(store: ParticleStore, sim: Simulation): number;
 }
 
-/** Uniform field along +x in kcal/(mol Å e), as LAMMPS fix efield; with a box periodic in x it holds a potential drop field * width across the cell. shift unwraps x per particle for the energy. */
-export class FiniteFieldForce {
-    constructor(options?: { field?: number; shift?: Float64Array | null; probe?: { x: number; y: number; q: number } | null });
+/** Uniform field along +x in kcal/(mol Å e), as LAMMPS fix efield; with a box periodic in x it holds a potential drop field * width across the cell. The energy takes x unwrapped through the image flags, x + imageX * width. */
+export class FiniteFieldForce extends Force {
+    constructor(options?: { field?: number; probe?: { x: number; y: number; q: number } | null });
     field: number;
-    shift: Float64Array | null;
     probe: { x: number; y: number; q: number; fx?: number; fy?: number } | null;
-    apply(store: ParticleStore): void;
-    energy(store: ParticleStore): number;
+    apply(store: ParticleStore, sim: Simulation): void;
+    energy(store: ParticleStore, sim: Simulation): number;
 }
 
 export interface PackedPairForceOptions {
@@ -915,48 +1122,6 @@ export class SimulationClock {
     /** Call once per animation frame; returns how many fixed-dt steps to run. */
     tick(now?: number): number;
     reset(): void;
-}
-
-export class ThermalForce {
-    temperature: number;
-    gamma: number;
-    isLangevin: boolean;
-    constructor(options?: { temperature?: number; gamma?: number; rng?: Rng });
-    apply(store: ParticleStore, sim: Simulation, context?: object): void;
-}
-
-export class BerendsenForce {
-    temperature: number;
-    tau: number;
-    isLangevin: boolean;
-    enabled: boolean;
-    constructor(options?: { temperature?: number; tau?: number });
-    apply(store: ParticleStore, sim: Simulation, context?: object): void;
-}
-
-export class AndersenForce {
-    temperature: number;
-    nu: number;
-    isLangevin: boolean;
-    enabled: boolean;
-    constructor(options?: { temperature?: number; nu?: number; rng?: Rng });
-    apply(store: ParticleStore, sim: Simulation, context?: object): void;
-}
-
-/** Nose-Hoover chain (Martyna-Tuckerman-Klein) of `chain` variables. */
-export class NoseHooverForce {
-    temperature: number;
-    tau: number;
-    nRespa: number;
-    isLangevin: boolean;
-    enabled: boolean;
-    /** Chain positions and velocities (1/fs). */
-    eta: Float64Array;
-    vEta: Float64Array;
-    constructor(options?: { temperature?: number; tau?: number; chain?: number; nRespa?: number });
-    /** The chain's energy in kcal/mol: kinetic + potential + energy() is conserved. */
-    energy(): number;
-    apply(store: ParticleStore, sim: Simulation, context?: object): void;
 }
 
 export interface LJForceOptions {
