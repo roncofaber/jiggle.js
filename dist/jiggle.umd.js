@@ -8938,7 +8938,7 @@ void main() { o = u_color * v_alpha; }`;
 
     // The water slab mount scene. A page module can wrap it, as `export const createScene = (options, view) =>
     // createWaterSlabScene(options, view, hooks)`: extendLook(look, slab, layout) returns the look to draw (called again on
-    // every setLook) and drawExtras(extras, slab, layout, { ready }) draws on the extra canvases.
+    // every setLook) and drawExtras(extras, slab, layout, { ready, dpr }) draws on the extra canvases.
     async function createWaterSlabScene(options = {}, view, hooks = {}) {
         rejectUnknown('createWaterSlabScene hooks', hooks, ['extendLook', 'drawExtras']);
         const { extendLook = null, drawExtras = null } = hooks;
@@ -9011,7 +9011,7 @@ void main() { o = u_color * v_alpha; }`;
         };
         let look = lookOf(data);
         const r = new CanvasRenderer(canvas, { look, scale: box.scale, dpr: view.dpr, origin: { x: box.offsetPx, y: 0 }, backend: data.backend ?? 'auto' });
-        let shown;
+        let shown, dpr = view.dpr;
         const hasCursor = () => look.marks?.some(m => m.id === 'cursor');
         return {
             draw({ elapsedMs = 0 } = {}) {
@@ -9021,8 +9021,8 @@ void main() { o = u_color * v_alpha; }`;
                 shown = state;
                 r.render(slab.sim, { elapsedMs });
             },
-            drawExtras({ ready = true } = {}) { drawExtras?.(extras, slab, box, { ready }); },
-            resize({ dpr }) { r.resize({ dpr }); },
+            drawExtras({ ready = true } = {}) { drawExtras?.(extras, slab, box, { ready, dpr }); },
+            resize(next) { dpr = next.dpr; r.resize({ dpr }); },
             setLook(d = {}) {
                 look = lookOf(d);
                 r.setLook(look);

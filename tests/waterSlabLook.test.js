@@ -58,7 +58,7 @@ test("a wrapper's extendLook marks survive setLook, and drawExtras gets the extr
     const seen = [];
     const scene = await slabScene({
         extendLook: look => ({ ...look, marks: [...look.marks, { mark: 'square', points: [[1, 1], [2, 2], [3, 3]] }] }),
-        drawExtras: (extras, slab, layout, { ready }) => seen.push([extras, slab === scene.slab, layout.scale, ready]),
+        drawExtras: (extras, slab, layout, { ready, dpr }) => seen.push([extras, slab === scene.slab, layout.scale, ready, dpr]),
     });
     const c = canvas2d(), strip = { name: 'strip' };
     const r = scene.renderer(c, { profiles: strip }, {});
@@ -70,7 +70,9 @@ test("a wrapper's extendLook marks survive setLook, and drawExtras gets the extr
     assert.equal(blits(c).length, before);
     assert.equal(c.ctx.calls.find(k => k.name === 'fillRect').fill, '#ffffff');
     r.drawExtras({ ready: true });
-    assert.deepEqual(seen, [[{ profiles: strip }, true, scene.layout.scale, true]]);
+    r.resize({ dpr: 2 });
+    r.drawExtras({ ready: false });
+    assert.deepEqual(seen, [[{ profiles: strip }, true, scene.layout.scale, true, 1], [{ profiles: strip }, true, scene.layout.scale, false, 2]]);
 });
 
 test('palette and sizes override the defaults, and unknown keys are refused', () => {

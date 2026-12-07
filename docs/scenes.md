@@ -146,7 +146,7 @@ The `layout` limits and their defaults are `{ boxWidth: 205, boxHeight: 74, minS
 
 The scene is drawn by `CanvasRenderer` with `waterSlabLook({ palette, sizes, forceField, cursorSigma })`, themed with `renderer: { palette, sizes }` over `WATER_SLAB_PALETTE` (`background, line, water, h, Na, Cl, Au, probe, chargePos, chargeNeg`) and `WATER_SLAB_SIZES` (`line` and `lineGlyph`, the outline and glyph strokes in px; `oScale`, `clScale`, the O and Cl radii over sigma / 2; `hRadius` in Å; `waterAlpha`; `cursorScale`; `haloScale`, the gold glow's radius over the gold's; `shadow`, `wobble`, `hatch`; `referenceScale`), and restyled while running with `handle.setLook({ palette, sizes })`. The sizes `shadow` (hard offset shadow), `wobble` (hand-drawn outlines, four variants per species) and `hatch` (hatched gold) are off by default; with `referenceScale` (px/Å) the stroke sizes hold at that zoom and follow the drawing scale, never thinner than a 1 px line or a 2 px hatch spacing. The cursor is the look's mark with id `'cursor'`, which the scene shows with the sign of its charge.
 
-A page extends the scene from its own module, which `mount` loads by URL (in the worker, so it imports the same `jiggle.esm.js` the page uses). `createWaterSlabScene(options, view, { extendLook, drawExtras })` takes `extendLook(look, slab, layout)`, which returns the look to draw and is called again on every `setLook`, and `drawExtras(extras, slab, layout, { ready })`, which draws on the extra canvases (`ready` is false while a reduced-motion frame is being computed). Gold drawn in the side bands, and a concentration-profile strip:
+A page extends the scene from its own module, which `mount` loads by URL (in the worker, so it imports the same `jiggle.esm.js` the page uses). `createWaterSlabScene(options, view, { extendLook, drawExtras })` takes `extendLook(look, slab, layout)`, which returns the look to draw and is called again on every `setLook`, and `drawExtras(extras, slab, layout, { ready, dpr })`, which draws on the extra canvases (`ready` is false while a reduced-motion frame is being computed; `dpr` is the current device pixel ratio). Gold drawn in the side bands, and a concentration-profile strip:
 
 ```js
 // hero-scene.js
@@ -171,12 +171,12 @@ function extendLook(look, slab, layout) {
     return { ...look, marks: [...look.marks, { ...gold, points }] };
 }
 
-function drawExtras({ profiles: g }, slab, layout, { ready }) {
+function drawExtras({ profiles: g }, slab, layout, { ready, dpr }) {
     if (!g) return;
     g.clearRect(0, 0, g.canvas.width, g.canvas.height);
     if (!ready) return;
     const rel = slab.relativeProfiles();                 // { from, to, water, Na, Cl }, each { x, value }
-    // ... draw rel.water, rel.Na and rel.Cl across x * layout.scale + layout.offsetPx
+    // ... draw rel.water, rel.Na and rel.Cl across (x * layout.scale + layout.offsetPx) * dpr device px
 }
 
 export const createScene = (options, view) => createWaterSlabScene(options, view, { extendLook, drawExtras });

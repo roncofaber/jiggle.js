@@ -1697,7 +1697,7 @@ export interface MountSceneRenderer {
 /** The water slab mount scene; a page module wraps it to add marks (extendLook, called again on every setLook) and draw extra canvases. */
 export function createWaterSlabScene(options: object, view: MountView, hooks?: {
     extendLook?(look: Look, slab: WaterSlabScene, layout: { width: number; height: number; scale: number; heightPx: number; offsetPx: number }): Look;
-    drawExtras?(extras: Record<string, Context2D>, slab: WaterSlabScene, layout: { width: number; height: number; scale: number; heightPx: number; offsetPx: number }, o: { ready: boolean }): void;
+    drawExtras?(extras: Record<string, Context2D>, slab: WaterSlabScene, layout: { width: number; height: number; scale: number; heightPx: number; offsetPx: number }, o: { ready: boolean; dpr: number }): void;
 }): Promise<MountScene>;
 
 export interface MountOptions {
