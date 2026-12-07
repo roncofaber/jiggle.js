@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- Water slab `setThermostat(kind, { tau, gamma, ionGamma })` sets the thermostat time constants of the running scene, reported in `state.tau`, `state.gamma` and `state.ionGamma`.
+
 ## [0.26.0] - 2026-12-07
 
 ### Changed

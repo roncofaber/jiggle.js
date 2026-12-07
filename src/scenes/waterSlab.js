@@ -17,7 +17,7 @@ import { KB, FORCE_CONV }     from '../utils/units.js';
 import { createRng }          from '../utils/random.js';
 import { yAveragedKernel, potentialProfile as convolve } from '../compute/potential.js';
 import { longRangeProfile }   from '../compute/potentialLongRange.js';
-import { positive, nonNegative, positiveInt0, positiveInt, finite, oneOf } from '../utils/validate.js';
+import { positive, nonNegative, positiveInt0, positiveInt, finite, oneOf, rejectUnknown } from '../utils/validate.js';
 import { relaxGoldSlab }      from './gold.js';
 import { validateStart, cropStart, exportStart } from './waterSlabState.js';
 import {
@@ -312,10 +312,16 @@ export function createWaterSlab(options) {
 
     const { setCharge, setPotential, setElectrodeCharge, setCpmSites } = electrodeCharges({ sim, store, cpm, surfL, surfR, onChange: bump });
     let currentTemperature = temperature, kind = custom ? 'custom' : thermostatKind, chargeScale = 1, ionChargeScale = 1;
-    const setThermostat = next => {
+    // tau, gamma and ionGamma given here are kept for later kinds.
+    const times = { tau: layout.options.tau, gamma: layout.options.gamma, ionGamma: layout.options.ionGamma };
+    const setThermostat = (next, given = {}) => {
         oneOf('thermostat', next, THERMOSTATS);
+        rejectUnknown('setThermostat', given, Object.keys(times));
+        if (given.tau !== undefined) positive('tau', given.tau);
+        for (const name of ['gamma', 'ionGamma']) if (given[name] !== undefined) nonNegative(name, given[name]);
+        Object.assign(times, given);
         for (const t of [...sim.thermostats]) sim.removeThermostat(t);
-        for (const { style, ...params } of thermostatFixes(next, layout.options, currentTemperature)) {
+        for (const { style, ...params } of thermostatFixes(next, { ...layout.options, ...times }, currentTemperature)) {
             sim.addThermostat(fixStyle(style).make(params, { sim, rng, style }));
         }
         kind = next;
@@ -438,7 +444,9 @@ export function createWaterSlab(options) {
             get chargeMode() { return cpm && cpm.enabled !== false ? cpm.mode : 'uniform'; },
             get chargeScale() { return chargeScale; },
             get ionChargeScale() { return ionChargeScale; },
-            get gamma() { return gamma; },
+            get tau() { return times.tau; },
+            get gamma() { return times.gamma; },
+            get ionGamma() { return times.ionGamma; },
             get maxOmega() { return water?.maxOmega ?? 0.3; },
             set maxOmega(v) { if (water) water.maxOmega = v; },
         },

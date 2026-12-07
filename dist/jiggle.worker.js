@@ -6376,10 +6376,16 @@ function createWaterSlab(options) {
 
     const { setCharge, setPotential, setElectrodeCharge, setCpmSites } = electrodeCharges({ sim, store, cpm, surfL, surfR, onChange: bump });
     let currentTemperature = temperature, kind = custom ? 'custom' : thermostatKind, chargeScale = 1, ionChargeScale = 1;
-    const setThermostat = next => {
+    // tau, gamma and ionGamma given here are kept for later kinds.
+    const times = { tau: layout.options.tau, gamma: layout.options.gamma, ionGamma: layout.options.ionGamma };
+    const setThermostat = (next, given = {}) => {
         oneOf('thermostat', next, THERMOSTATS);
+        rejectUnknown('setThermostat', given, Object.keys(times));
+        if (given.tau !== undefined) positive$1('tau', given.tau);
+        for (const name of ['gamma', 'ionGamma']) if (given[name] !== undefined) nonNegative$1(name, given[name]);
+        Object.assign(times, given);
         for (const t of [...sim.thermostats]) sim.removeThermostat(t);
-        for (const { style, ...params } of thermostatFixes(next, layout.options, currentTemperature)) {
+        for (const { style, ...params } of thermostatFixes(next, { ...layout.options, ...times }, currentTemperature)) {
             sim.addThermostat(fixStyle(style).make(params, { sim, rng, style }));
         }
         kind = next;
@@ -6502,7 +6508,9 @@ function createWaterSlab(options) {
             get chargeMode() { return cpm && cpm.enabled !== false ? cpm.mode : 'uniform'; },
             get chargeScale() { return chargeScale; },
             get ionChargeScale() { return ionChargeScale; },
-            get gamma() { return gamma; },
+            get tau() { return times.tau; },
+            get gamma() { return times.gamma; },
+            get ionGamma() { return times.ionGamma; },
             get maxOmega() { return water?.maxOmega ?? 0.3; },
             set maxOmega(v) { if (water) water.maxOmega = v; },
         },
@@ -7710,7 +7718,7 @@ async function createWaterSlabScene(options = {}, view, hooks = {}) {
             setPotential: v => slab.setPotential(v),
             setTemperature: T => { goal = T; },
             setCursorCharge: q => slab.setCursorCharge(q),
-            setThermostat: kind => slab.setThermostat(kind),
+            setThermostat: (kind, options) => slab.setThermostat(kind, options),
             setChargeMode: mode => slab.setChargeMode(mode),
             setChargeScale: (k, options) => slab.setChargeScale(k, options),
         },

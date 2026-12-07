@@ -676,6 +676,20 @@ test('setThermostat swaps the thermostats of the running scene and starts a new 
     assert.throws(() => scene.setThermostat('berendsen'), RangeError);
 });
 
+test('setThermostat takes and keeps tau, gamma and ionGamma', () => {
+    const scene = createWaterSlab(BOX);
+    scene.setThermostat('nose-hoover', { tau: 250 });
+    assert.equal(scene.thermostat.tau, 250);
+    scene.setThermostat('langevin', { gamma: 0.02, ionGamma: 0.04 });
+    assert.deepEqual(scene.sim.thermostats.map(t => t.gamma), [0.02, 0.04]);
+    scene.setThermostat('csvr');
+    assert.ok(scene.sim.thermostats.every(t => t.tau === 250));
+    assert.deepEqual([scene.state.tau, scene.state.gamma, scene.state.ionGamma], [250, 0.02, 0.04]);
+    assert.throws(() => scene.setThermostat('csvr', { tau: 0 }), RangeError);
+    assert.throws(() => scene.setThermostat('csvr', { damp: 50 }), /unknown option/);
+    assert.equal(scene.state.tau, 250);
+});
+
 test('setChargeMode uncharges the gold and turns constant potential back on', () => {
     const scene = createWaterSlab({ ...BOX, potential: 9.2 }), gold = () => Float64Array.from(scene.store.charge.subarray(0, scene.nAu));
     for (let k = 0; k < 20; k++) scene.step();
