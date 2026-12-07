@@ -138,14 +138,3 @@ export function electrodeCharges({ sim, store, cpm, surfL, surfR, onChange = () 
         },
     };
 }
-
-// Runs advance() steps times with each [object, key, value] of overrides applied, restoring them even if a step throws.
-export function relaxWith(overrides, steps, advance) {
-    const saved = overrides.map(([obj, key]) => obj[key]);
-    for (const [obj, key, value] of overrides) obj[key] = value;
-    try {
-        for (let k = 0; k < steps; k++) advance();
-    } finally {
-        overrides.forEach(([obj, key], n) => { obj[key] = saved[n]; });
-    }
-}

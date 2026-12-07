@@ -136,7 +136,7 @@ test('zero ion concentration adds no ions', () => {
 
 test('relax restores parameters after a failed step', () => {
     const scene = createElectrodeSlab({ ...BOX, dt: 0.9, gamma: 0.03 });
-    scene.thermostat.apply = () => { throw new Error('stop'); };
+    scene.sim.hooks.postForce.push(() => { throw new Error('stop'); });
     assert.throws(() => scene.relax(1), /stop/);
     assert.deepEqual(
         [scene.sim.dt, scene.thermostat.gamma, scene.sim.maxSpeed],

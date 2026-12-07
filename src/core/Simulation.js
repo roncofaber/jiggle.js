@@ -9,6 +9,7 @@ import { Constraint }        from '../constrain/Constraint.js';
 import { EnergyLedger }      from './EnergyLedger.js';
 import { AtomSet }           from '../integrate/AtomSet.js';
 import { BAOABIntegrator }   from '../integrate/BAOABIntegrator.js';
+import { LangevinThermostat } from '../thermostat/LangevinThermostat.js';
 
 const SIM_OPTIONS = ['count', 'width', 'height', 'boundary', 'maxSpeed', 'dt', 'rng', 'units', 'integrator'];
 const MIXTURE_OPTIONS = ['width', 'height', 'boundary', 'dt', 'maxSpeed', 'rng'];
@@ -401,5 +402,34 @@ export class Simulation {
 
     step() {
         this.integrator.step(this);
+    }
+
+    // Damped steps to remove overlaps: a strong Langevin thermostat in place of the thermostats, a shorter step and
+    // tighter caps on speed and body spin, all restored afterwards (also when a step throws), with the clock where it
+    // was. Starts a new energy epoch; the cap counters are reset after a run that finishes. Internal units.
+    relax({ steps = 500, temperature, gamma = 0.1, every = 1, dt = 0.5, maxSpeed = 0.02, maxOmega = 0.1 } = {}) {
+        temperature ??= this.thermostats.find(t => t.enabled !== false)?.temperature;
+        if (!Number.isFinite(temperature)) throw new RangeError('relax: give a temperature when no thermostat is enabled');
+        this.refresh();
+        this.ledger.bump();
+        const spun = this.sets.filter(s => 'maxOmega' in s);
+        const saved = { thermostats: this.thermostats, dt: this.dt, maxSpeed: this.maxSpeed, timeFs: this.timeFs, maxOmega: spun.map(s => s.maxOmega) };
+        const strong = new LangevinThermostat({ temperature, gamma, every, rng: this.rng });
+        this.thermostats = [strong];
+        this.dt = dt;
+        this.maxSpeed = maxSpeed;
+        for (const s of spun) s.maxOmega = maxOmega;
+        try {
+            for (let k = 0; k < steps; k++) this.step();
+        } finally {
+            this.thermostats = saved.thermostats;
+            this.ledger.retire(strong);
+            this.dt = saved.dt;
+            this.maxSpeed = saved.maxSpeed;
+            spun.forEach((s, n) => { s.maxOmega = saved.maxOmega[n]; });
+            this.timeFs = saved.timeFs;
+        }
+        this.stats.speedCaps = this.stats.omegaCaps = this.stats.bodyResets = 0;
+        return this;
     }
 }

@@ -338,26 +338,7 @@ export function createWaterSlab({
 
     // Relaxes with a strong Langevin thermostat on everything, a short step and tight speed caps, restoring the
     // thermostats, step, caps and clock afterwards.
-    const relax = (steps = 3000) => {
-        bump();
-        const saved = { thermostats: sim.thermostats, dt: sim.dt, maxSpeed: sim.maxSpeed, maxOmega: water.maxOmega, timeFs: sim.timeFs };
-        const strong = new LangevinThermostat({ temperature: currentTemperature, gamma: 0.1, every: thermostatEvery, rng });
-        sim.thermostats = [strong];
-        sim.dt = 0.5;
-        sim.maxSpeed = 0.02;
-        water.maxOmega = 0.1;
-        try {
-            for (let k = 0; k < steps; k++) sim.step();
-        } finally {
-            sim.thermostats = saved.thermostats;
-            sim.ledger.retire(strong);
-            sim.dt = saved.dt;
-            sim.maxSpeed = saved.maxSpeed;
-            water.maxOmega = saved.maxOmega;
-            sim.timeFs = saved.timeFs;
-        }
-        stats.speedCaps = stats.omegaCaps = stats.bodyResets = 0;
-    };
+    const relax = (steps = 3000) => { sim.relax({ steps, temperature: currentTemperature, every: thermostatEvery }); };
 
     const step = () => sim.step();
 

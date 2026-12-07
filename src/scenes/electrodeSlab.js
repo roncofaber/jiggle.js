@@ -9,7 +9,7 @@ import { createRng }             from '../utils/random.js';
 import { ELECTRODE_FF }          from './forcefields.js';
 import { rejectUnknown, positive, nonNegative } from '../utils/validate.js';
 import {
-    checkElectrodeOptions, resolveSlabForceField, addElectrodes, fluidSlots, electrodeModes, electrodeCharges, relaxWith,
+    checkElectrodeOptions, resolveSlabForceField, addElectrodes, fluidSlots, electrodeModes, electrodeCharges,
 } from './slab.js';
 
 const ELECTRODE_OPTIONS = [
@@ -103,15 +103,7 @@ export function createElectrodeSlab(options = {}) {
         setCpmSites,
         setElectrodeMode,
         setProbe(p) { coulomb.probe = p; },
-        relax(steps = 500) {
-            const timeFs = sim.timeFs;
-            sim.ledger.bump();
-            try {
-                relaxWith([[sim, 'dt', 0.5], [thermostat, 'gamma', 0.2], [sim, 'maxSpeed', 0.05]], steps, () => sim.step());
-            } finally {
-                sim.timeFs = timeFs;
-            }
-        },
+        relax(steps = 500) { sim.relax({ steps, gamma: 0.2, maxSpeed: 0.05 }); },
         sample() {
             profiles.ions.sample(store);
             profiles.water.sample(store);

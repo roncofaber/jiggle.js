@@ -529,6 +529,7 @@ A `fromMixture` group takes `species`, `count`, `radius` (or `radiusMin` and `ra
 | Member | Description |
 |--------|-------------|
 | `sim.step()` | Advance one fixed-`dt` tick through `sim.integrator`; see [Dynamics](#dynamics-srcintegrate-srcthermostat-srcconstrain) |
+| `sim.relax({ steps = 500, temperature, gamma = 0.1, every = 1, dt = 0.5, maxSpeed = 0.02, maxOmega = 0.1 })` | Damped steps that remove overlaps: a strong Langevin thermostat replaces the thermostats, with a shorter step and tighter speed and spin caps, all restored afterwards (also when a step throws) with the clock unchanged; starts a new energy epoch. `temperature` defaults to the first enabled thermostat's |
 | `sim.resize(width, height)` | Rescale the box and particle positions |
 | `sim.addForce(force)` / `removeForce(force)` | Chainable |
 | `sim.addConstraint(constraint)` / `sim.removeConstraint(constraint)` | Chainable; a `Constraint` instance, applied inside the step |

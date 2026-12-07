@@ -138,6 +138,8 @@ export class Simulation {
     }): Simulation;
 
     step(): void;
+    /** Damped steps under a temporary strong Langevin thermostat, shorter dt and tighter caps, all restored afterwards; starts a new energy epoch. */
+    relax(options?: { steps?: number; temperature?: number; gamma?: number; every?: number; dt?: number; maxSpeed?: number; maxOmega?: number }): this;
     resize(width: number, height: number): void;
     addForce(force: object): this;
     removeForce(force: object): this;

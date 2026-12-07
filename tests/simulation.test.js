@@ -628,3 +628,17 @@ test('gravity energy is the negative work of its force', async () => {
     assert.ok(sim.store.y[0] < 460, 'the atom fell');
     assert.ok(Math.abs(sim.energy().total - e0) < 1e-9 * Math.abs(sim.energy().kinetic), `drift ${sim.energy().total - e0}`);
 });
+
+test('relax runs damped steps and restores everything, even when a step throws', () => {
+    const sim = idealGas(3, 50).addThermostat(new LangevinThermostat({ temperature: 300, gamma: 0.01 }));
+    for (let k = 0; k < 5; k++) sim.step();
+    const state = () => [sim.thermostats, sim.dt, sim.maxSpeed, sim.timeFs];
+    const before = state(), epoch = sim.energy().epoch;
+    sim.relax({ steps: 50 });
+    assert.deepEqual(state(), before);
+    assert.ok(sim.energy().epoch > epoch);
+    let calls = 0;
+    sim.hooks.postForce.push(() => { if (++calls === 10) throw new Error('boom'); });
+    assert.throws(() => sim.relax({ steps: 50 }), /boom/);
+    assert.deepEqual(state(), before);
+});
