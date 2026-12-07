@@ -14,6 +14,7 @@ import { AndersenThermostat } from '../thermostat/AndersenThermostat.js';
 import { HarmonicBondForce } from '../bond/HarmonicBondForce.js';
 import { FENEBondForce }    from '../bond/FENEBondForce.js';
 import { HarmonicAngleForce } from '../angle/HarmonicAngleForce.js';
+import { PackedPairForce }   from '../pair/PackedPairForce.js';
 import { registerPairStyle, registerFixStyle, registerBondStyle, registerAngleStyle, positive, nonNegative } from './registry.js';
 
 function checkLJ(species, pairs) {
@@ -48,6 +49,51 @@ registerPairStyle('lj/cut/coul/dsf', {
         context.checkCutoff('pair coulCutoff', cutoff);
         return [lj, new CoulombPairForce({ kernel: new DSFKernel({ cutoff, ...(params.alpha !== undefined && { alpha: params.alpha }) }) })];
     },
+});
+
+// Shifted-force LJ (the exact derivative of U(r) - U(rc) + fc (r^2 - rc^2) / 2, as LAMMPS lj/smooth/linear) and Coulomb
+// on one PackedPairForce, which needs a box periodic in y and leaves out pairs within a rigid molecule; species with no
+// epsilon and sigma carry no LJ site. Pairs between two frozen atoms are skipped.
+function packedPair(style, params, { sim, species, pairs, neighbor, checkCutoff, frozen, charged, molecules, weights, bonded }, makeKernel) {
+    const { cutoff, coulCutoff = cutoff, shellEvery = 1, clamp } = params;
+    positive('pair cutoff', cutoff);
+    positive('pair coulCutoff', coulCutoff);
+    checkCutoff('pair cutoff', cutoff);
+    checkCutoff('pair coulCutoff', coulCutoff);
+    if (!Number.isInteger(shellEvery) || shellEvery < 1) throw new RangeError(`createSystem pair '${style}': shellEvery must be a positive integer`);
+    if (!sim.boundary.periodicY) throw new RangeError(`createSystem pair '${style}': needs a boundary periodic in y; use 'lj/cut/coul/dsf' for others`);
+    if (bonded && [...weights.lj, ...weights.coul].some(w => w !== 1)) throw new RangeError(`createSystem pair '${style}': cannot weight bonded pairs by special weights; use 'lj/cut/coul/dsf'`);
+    const names = Object.keys(species), typeOf = new Map();
+    for (const name of names) {
+        const { epsilon, sigma } = species[name];
+        if (epsilon === undefined && sigma === undefined) continue;
+        positive(`forceField '${name}' sigma`, sigma);
+        nonNegative(`forceField '${name}' epsilon`, epsilon);
+        typeOf.set(name, typeOf.size);
+    }
+    const ljTypes = [...typeOf.keys()].map(n => ({ epsilon: species[n].epsilon, sigma: species[n].sigma }));
+    const ljPairs = Object.entries(pairs).map(([key, p]) => {
+        const [a, b] = key.split('-');
+        if (!typeOf.has(a) || !typeOf.has(b)) throw new RangeError(`createSystem pair '${style}': forceField.pairs ${key} names a species without epsilon and sigma`);
+        if (!(p.sigma > 0) || !(p.epsilon >= 0)) throw new RangeError(`forceField.pairs ${key} needs a finite positive sigma and a non-negative epsilon, or 'mix'`);
+        return { types: [typeOf.get(a), typeOf.get(b)], epsilon: p.epsilon, sigma: p.sigma };
+    });
+    const { count } = sim.store;
+    const ljType = Int32Array.from({ length: count }, (_, i) => typeOf.get(sim.store.species[i]) ?? -1);
+    const molId = new Int32Array(count).fill(-1);
+    molecules.forEach((members, m) => { for (const i of members) molId[i] = m; });
+    const minSigma = Math.min(...ljTypes.map(t => t.sigma));
+    if (clamp !== undefined) positive('pair clamp', clamp);
+    return new PackedPairForce({
+        kernel: makeKernel(coulCutoff), ljCutoff: cutoff, skin: neighbor.skin ?? 2.0, shellEvery, ljType, ljTypes, ljPairs, molId,
+        alwaysCharged: charged, anchored: frozen, clamp: clamp ?? (Number.isFinite(minSigma) ? minSigma / 2 : null),
+    });
+}
+
+registerPairStyle('lj/sf/coul/dsf', {
+    keys: { cutoff: 'length', coulCutoff: 'length', alpha: 'inverseLength', shellEvery: null, clamp: 'length' }, species: LJ_SPECIES, coulomb: true,
+    make: (params, context) => packedPair('lj/sf/coul/dsf', params, context,
+        rc => new DSFKernel({ cutoff: rc, ...(params.alpha !== undefined && { alpha: params.alpha }) })),
 });
 
 const skinOf = neighbor => (neighbor.skin !== undefined ? { skin: neighbor.skin } : {});

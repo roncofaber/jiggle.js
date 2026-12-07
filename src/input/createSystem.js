@@ -130,11 +130,13 @@ function addPair(sim, pair, spec, species, pairs, neighbor, special, weights, ri
     const forces = [spec.make(params, { ...build, sim, species, pairs, neighbor, checkCutoff })].flat().filter(Boolean);
     if (special && (rigid || [...weights.lj, ...weights.coul].some(w => w !== 1))) {
         for (const force of forces) {
+            if (force.excludesMolecules) continue;
             if (typeof force.setSpecial !== 'function') throw new RangeError(`createSystem: pair style '${style}' made a force without setSpecial, so it cannot weight bonded pairs`);
             force.setSpecial(special, weights);
         }
     }
     for (const force of forces) sim.addForce(force);
+    build.coulomb = forces.map(f => f.kernel ?? f.k).find(Boolean) ?? null;
 }
 
 function setTemperature(sim, { temperature, seed }) {
@@ -242,6 +244,13 @@ export function createSystem(input = {}) {
     for (const f of fixSpecs) if (f.spec.topology) makeFix(f);
 
     const weights = readSpecial(special);
+    // Atoms a pair force must treat as charged: charged now, or in an electrode whose solver will charge them.
+    build.charged = Uint8Array.from(sim.store.charge.subarray(0, sim.store.count), q => (q !== 0 ? 1 : 0));
+    for (const f of fixSpecs) {
+        if (f.style !== 'electrode/conp') continue;
+        for (const name of [f.params.left, f.params.right]) for (const i of sim.groups.get(name)?.indices ?? []) build.charged[i] = 1;
+    }
+    Object.assign(build, { molecules, weights, bonded: !!terms.bond?.entries.length });
     addPair(sim, pair, pairSpec, species, pairs, neighbor, specialPairs(sim.store.count, terms.bond, molecules), weights, molecules.length > 0, build);
     const { shaken, others } = readConstraints(constraints, terms.bond, sim);
     for (const [kind, t] of Object.entries(terms)) {

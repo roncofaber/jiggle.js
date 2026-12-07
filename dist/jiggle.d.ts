@@ -775,6 +775,13 @@ export interface PairStyleContext {
     checkCutoff(name: string, rc: number): void;
     /** 1 for the atoms a freeze fix fixed. */
     frozen: Uint8Array;
+    /** 1 for atoms charged at build or in an electrode/conp group. */
+    charged: Uint8Array;
+    /** Member atom indices of each rigid molecule. */
+    molecules: number[][];
+    /** The special weights, and whether the input has bonds. */
+    weights: { lj: number[]; coul: number[] };
+    bonded: boolean;
 }
 export interface PairStyle {
     /** The pair command's keys (style implied) and their dimensions. */
@@ -1113,10 +1120,14 @@ export interface PackedPairForceOptions {
     molId: Int32Array;
     alwaysCharged: Uint8Array;
     anchored: Uint8Array;
+    /** Below this distance (Å) the LJ force is held at its value there; default r² = 3 Å². */
+    clamp?: number | null;
 }
 
 export class PackedPairForce {
     constructor(options: PackedPairForceOptions);
+    /** Pairs within one molecule (molId) are left out; createSystem needs no setSpecial for rigid molecules. */
+    readonly excludesMolecules: true;
     rebuilds: number;
     buildMs: number;
     invalidate(): void;

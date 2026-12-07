@@ -7,6 +7,8 @@ import { ELECTRODE_FF } from '../src/scenes/forcefields.js';
 import { readFileSync } from 'node:fs';
 import { runStatistics, summarize, file as statisticsFile, THERMOSTATS as STAT_THERMOSTATS } from './fixtures/golden/statistics.mjs';
 import { CSVRThermostat, LangevinThermostat, BerendsenThermostat } from '../src/index.js';
+import { createSystem } from '../src/index.js';
+import { slabAsInput } from './fixtures/slabAsInput.mjs';
 
 const BOX = { width: 70, height: 34 };
 
@@ -626,4 +628,23 @@ test('any thermostat can drive the slab', () => {
         assert.ok(Object.values(scene.temperatures()).every(Number.isFinite));
     }
     assert.throws(() => createWaterSlab({ ...BOX, thermostat: 'andersen' }), /thermostat/);
+});
+
+test('lj/sf/coul/dsf on the water slab\'s atoms gives the scene\'s forces and energy', () => {
+    const scene = createWaterSlab({ width: 70, height: 34, seed: 3, chargeMode: 'uniform' });
+    const { input, toInput } = slabAsInput(scene);
+    const sim = createSystem(input);
+    sim.refresh();
+    const pairs = sim.forces.find(f => f.constructor.name === 'PackedPairForce');
+    for (const [s, f] of [[scene.sim, scene.pairs], [sim, pairs]]) { s.store.resetForces(); f.apply(s.store, s); }
+    let scale = 0, worst = 0;
+    for (let i = 0; i < scene.store.count; i++) scale = Math.max(scale, Math.abs(scene.store.fx[i]), Math.abs(scene.store.fy[i]));
+    for (let i = 0; i < scene.store.count; i++) {
+        const j = toInput[i];
+        worst = Math.max(worst, Math.abs(scene.store.fx[i] - sim.store.fx[j]), Math.abs(scene.store.fy[i] - sim.store.fy[j]));
+    }
+    assert.ok(worst < 1e-9 * scale, `force differs by ${worst} (scale ${scale})`);
+    const e = f => { const u = f.potentialEnergy(f === pairs ? sim.store : scene.store, f === pairs ? sim : scene.sim); return u.coulomb + u.lj; };
+    const e0 = e(scene.pairs);
+    assert.ok(Math.abs(e(pairs) - e0) < 1e-9 * Math.abs(e0), `energy ${e(pairs)} vs ${e0}`);
 });

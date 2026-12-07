@@ -15,10 +15,15 @@ const CELLS = 2;
 // U(r) - U(rc) + fc (r^2 - rc^2) / 2 with fc = f(rc) the force/r at the cutoff.
 // With a boundary periodic in x, x is handled like y (unwrapped, per-pair shift). With a kernel that has
 // exclusion tables (EwaldKernel), same-molecule pairs get its correction every step, since the reciprocal
-// sum includes them.
+// sum includes them. Below r = clamp (default sqrt(3) Å) the LJ force is held at its value there. Pairs within one
+// molecule (molId) are left out, so createSystem needs no setSpecial for rigid molecules (excludesMolecules).
 export class PackedPairForce extends Force {
-    constructor({ kernel, ljCutoff, skin = 2.0, shellEvery = 1, ljType, ljTypes, ljPairs = [], molId, alwaysCharged, anchored }) {
+    excludesMolecules = true;
+
+    constructor({ kernel, ljCutoff, skin = 2.0, shellEvery = 1, ljType, ljTypes, ljPairs = [], molId, alwaysCharged, anchored, clamp = null }) {
         super();
+        // r² = 3 exactly by default: sqrt(3) squared is not 3 in floating point, and the scenes' trajectories use 3.
+        this.clamp2 = clamp === null ? 3 : clamp * clamp;
         this.k = kernel;
         this.rcC = kernel.rc;
         this.rcL = ljCutoff;
@@ -286,7 +291,7 @@ export class PackedPairForce extends Force {
         }
         this.phase = (this.phase + 1) % this.shellEvery;
         if (this.nX) this._exclusions(lfx, lfy);
-        const { lx, ly, lStart, lj, ltp, a12, a6, fc, ls, lxs, rcL2, n, _px: px } = this;
+        const { lx, ly, lStart, lj, ltp, a12, a6, fc, ls, lxs, rcL2, n, _px: px, clamp2 } = this;
         for (let a = 0; a < n; a++) {
             const xa = lx[a], ya = ly[a];
             let fxa = 0, fya = 0;
@@ -295,7 +300,7 @@ export class PackedPairForce extends Force {
                 const dx = xa - lx[b] + (px ? lxs[p] : 0), dy = ya - ly[b] + ls[p];
                 let d2 = dx * dx + dy * dy;
                 if (d2 >= rcL2) continue;
-                if (d2 < 3) d2 = 3;
+                if (d2 < clamp2) d2 = clamp2;
                 const r2i = 1 / d2, r6i = r2i * r2i * r2i;
                 const f = r2i * (a12[tp] * r6i * r6i - a6[tp] * r6i) - fc[tp];
                 const gx = f * dx, gy = f * dy;
@@ -326,19 +331,19 @@ export class PackedPairForce extends Force {
             const a = this.xa[p], b = this.xb[p], dx = lx[a] - lx[b] + this.xsx[p], dy = ly[a] - ly[b] + this.xsy[p];
             coul += lq[a] * lq[b] * k.exclusionEnergyR2(dx * dx + dy * dy);
         }
-        const { lStart, lj: lji, ltp, a12, a6, fc, ls, lxs } = this;
+        const { lStart, lj: lji, ltp, a12, a6, fc, ls, lxs, clamp2 } = this;
         const rc4 = rcL2 * rcL2;
         for (let a = 0; a < n; a++) {
             for (let p = lStart[a]; p < lStart[a + 1]; p++) {
                 const b = lji[p], tp = ltp[p], dx = lx[a] - lx[b] + (px ? lxs[p] : 0), dy = ly[a] - ly[b] + ls[p];
                 const d2 = dx * dx + dy * dy;
                 if (d2 >= rcL2) continue;
-                // Below the clamp the force is held at its r² = 3 value, so the energy continues linearly in r².
-                const r2 = d2 < 3 ? 3 : d2, i6 = 1 / (r2 * r2 * r2), c6 = 1 / (rc4 * rcL2);
+                // Below the clamp the force is held at its value there, so the energy continues linearly in r².
+                const r2 = d2 < clamp2 ? clamp2 : d2, i6 = 1 / (r2 * r2 * r2), c6 = 1 / (rc4 * rcL2);
                 const u = a12[tp] / 12 * i6 * i6 - a6[tp] / 6 * i6;
                 const uc = a12[tp] / 12 * c6 * c6 - a6[tp] / 6 * c6;
                 lj += u - uc + fc[tp] * (r2 - rcL2) / 2;
-                if (d2 < 3) lj += (i6 / r2 * (a12[tp] * i6 - a6[tp]) - fc[tp]) * (3 - d2) / 2;
+                if (d2 < clamp2) lj += (i6 / r2 * (a12[tp] * i6 - a6[tp]) - fc[tp]) * (clamp2 - d2) / 2;
             }
         }
         return { coulomb: coul, lj };

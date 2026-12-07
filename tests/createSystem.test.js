@@ -255,3 +255,21 @@ test('limit caps atom speed and body spin', () => {
     const [set] = sim.sets.filter(s => s.constructor.name === 'RigidBodySet');
     assert.equal(set.maxOmega, 0.05);
 });
+
+test('lj/sf/coul/dsf in lj units keeps the well', () => {
+    const sim = createSystem({
+        units: 'lj', box: { width: 20, height: 20 }, forceField: { A: { mass: 1, epsilon: 1, sigma: 1 } },
+        atoms: [{ species: 'A', x: 5, y: 5 }, { species: 'A', x: 6.12, y: 5 }], pair: { style: 'lj/sf/coul/dsf', cutoff: 2.5 },
+    });
+    sim.computeForces();
+    assert.ok(sim.store.fx[0] < -0.1, `force ${sim.store.fx[0]} at 1.12 sigma should push the pair apart`);
+});
+
+test('lj/sf/coul/dsf refuses what it cannot do', () => {
+    const base = { box: { width: 40, height: 40 }, forceField: { O: { mass: 16, epsilon: 0.1, sigma: 3 } }, pair: { style: 'lj/sf/coul/dsf', cutoff: 8 } };
+    assert.throws(() => createSystem({ ...base, boundary: 'f f', atoms: { O: 4 } }), /periodic in y; use 'lj\/cut\/coul\/dsf'/);
+    assert.throws(() => createSystem({
+        ...base, forceField: { ...base.forceField, bonds: { OO: { K: 100, r0: 1.5 } } }, bond: { style: 'harmonic' },
+        atoms: [{ species: 'O', x: 10, y: 10 }, { species: 'O', x: 11.5, y: 10 }], bonds: [['OO', 0, 1]],
+    }), /special weights; use 'lj\/cut\/coul\/dsf'/);
+});
