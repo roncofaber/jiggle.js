@@ -13,9 +13,10 @@ import { Thermostat }          from '../thermostat/Thermostat.js';
 import { BAOABIntegrator }     from '../integrate/BAOABIntegrator.js';
 import { VelocityVerletIntegrator } from '../integrate/VelocityVerletIntegrator.js';
 import { RattleConstraint }    from '../constrain/RattleConstraint.js';
+import { RigidBodySet }        from '../integrate/RigidBodySet.js';
 import { TERMS, findTermStyle, readTerms, readSpecial, specialPairs } from './topology.js';
 
-const TOP = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'bond', 'angle', 'bonds', 'angles', 'special', 'neighbor', 'velocity', 'fixes', 'seed', 'properties', 'integrator', 'groups', 'constraints'];
+const TOP = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'bond', 'angle', 'bonds', 'angles', 'special', 'neighbor', 'velocity', 'fixes', 'seed', 'properties', 'integrator', 'groups', 'constraints', 'rigid'];
 const INTEGRATORS = { baoab: BAOABIntegrator, verlet: VelocityVerletIntegrator };
 const BASE_SPECIES = { mass: 'mass', q: 'charge' };
 const ATOM_FIELDS = { x: 'length', y: 'length', vx: 'velocity', vy: 'velocity' };
@@ -101,7 +102,7 @@ function placeAtoms(sim, atoms, species, box, rng, props) {
     for (const [name, n] of entries) for (let i = 0; i < n; i++, k++) add(name, positions[k][0], positions[k][1]);
 }
 
-function addPair(sim, pair, spec, species, pairs, neighbor, special, weights) {
+function addPair(sim, pair, spec, species, pairs, neighbor, special, weights, rigid = false) {
     const charged = Object.values(species).some(sp => sp.q);
     const coulombStyles = () => pairStyleNames(s => s.coulomb).join(', ');
     if (spec === null) {
@@ -121,7 +122,7 @@ function addPair(sim, pair, spec, species, pairs, neighbor, special, weights) {
         throw new RangeError(`createSystem: ${name} plus neighbor skin (${len(reach)}) must be less than half the periodic box length (${len(half)})`);
     };
     const forces = [spec.make(params, { sim, species, pairs, neighbor, checkCutoff })].flat().filter(Boolean);
-    if (special && [...weights.lj, ...weights.coul].some(w => w !== 1)) {
+    if (special && (rigid || [...weights.lj, ...weights.coul].some(w => w !== 1))) {
         for (const force of forces) {
             if (typeof force.setSpecial !== 'function') throw new RangeError(`createSystem: pair style '${style}' made a force without setSpecial, so it cannot weight bonded pairs`);
             force.setSpecial(special, weights);
@@ -141,8 +142,9 @@ function setTemperature(sim, { temperature, seed }) {
 
 // Converts every dimensioned number of an input from its units style to the internal real units, once, using the
 // dimensions the pair and fix styles declare; anything else passes through for the checks below to judge.
+const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
+
 function toInternal(input, u, pairSpec, termSpecs) {
-    const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
     const map = (o, dims) => isObj(o) ? Object.fromEntries(Object.entries(o).map(([k, v]) => [k, dims[k] && typeof v === 'number' ? u.toInternal(dims[k], v) : v])) : o;
     const { forceField, atoms, box, timestep, pair, neighbor, velocity, fixes, bond, angle } = input;
     const coeffs = pairSpec?.species ?? {}, speciesDims = { ...BASE_SPECIES, ...coeffs };
@@ -167,6 +169,11 @@ function toInternal(input, u, pairSpec, termSpecs) {
         neighbor: map(neighbor, { skin: 'length' }),
         velocity: map(velocity, { temperature: 'temperature' }),
         fixes: Array.isArray(fixes) ? fixes.map(f => map(f, fixStyle(f?.style)?.keys ?? {})) : fixes,
+        rigid: isObj(input.rigid) ? {
+            ...input.rigid,
+            templates: isObj(input.rigid.templates) ? Object.fromEntries(Object.entries(input.rigid.templates).map(([k, t]) => [k, Array.isArray(t) ? t.map(m => map(m, { dx: 'length', dy: 'length' })) : t])) : input.rigid.templates,
+            molecules: Array.isArray(input.rigid.molecules) ? input.rigid.molecules.map(m => map(m, { x: 'length', y: 'length' })) : input.rigid.molecules,
+        } : input.rigid,
     };
 }
 
@@ -178,7 +185,7 @@ export function createSystem(input = {}) {
     const pairSpec = findPairStyle(input.pair);
     const termSpecs = { bond: findTermStyle('bond', input.bond, input.bonds), angle: findTermStyle('angle', input.angle, input.angles) };
     const {
-        units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed, bond, angle, bonds, angles, special, properties, integrator = 'baoab', groups = {}, constraints = [],
+        units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed, bond, angle, bonds, angles, special, properties, integrator = 'baoab', groups = {}, constraints = [], rigid,
     } = toInternal(input, u, pairSpec, termSpecs);
     if (!box || typeof box !== 'object') throw new RangeError('createSystem: box { width, height } is required');
     rejectUnknown('createSystem box', box, ['width', 'height']);
@@ -200,8 +207,9 @@ export function createSystem(input = {}) {
         bond: readTerms('bond', termSpecs.bond, bond, forceField.bonds ?? undefined, bonds, sim.store.count),
         angle: readTerms('angle', termSpecs.angle, angle, forceField.angles ?? undefined, angles, sim.store.count),
     };
+    const molecules = addRigid(sim, rigid, species);
     const weights = readSpecial(special);
-    addPair(sim, pair, pairSpec, species, pairs, neighbor, specialPairs(sim.store.count, terms.bond), weights);
+    addPair(sim, pair, pairSpec, species, pairs, neighbor, specialPairs(sim.store.count, terms.bond, molecules), weights, molecules.length > 0);
     const shaken = readShake(constraints, terms.bond);
     for (const [kind, t] of Object.entries(terms)) {
         if (!t) continue;
@@ -234,6 +242,50 @@ export function createSystem(input = {}) {
 
     if (velocity) setTemperature(sim, velocity);
     return sim;
+}
+
+// rigid: { templates: { name: [{ species, dx, dy }] }, molecules: [{ template, x, y, theta }] }: each molecule is a
+// rigid body of its template's members, appended after the atoms; offsets are taken from the template's centre of mass.
+// Returns the member index lists, whose pairs the pair force leaves out.
+function addRigid(sim, rigid, species) {
+    if (rigid === undefined) return [];
+    if (!isObj(rigid)) throw new RangeError('createSystem: rigid must be { templates, molecules }');
+    rejectUnknown('createSystem rigid', rigid, ['templates', 'molecules']);
+    const { templates, molecules = [] } = rigid;
+    if (!isObj(templates)) throw new RangeError('createSystem rigid: templates must be { name: [{ species, dx, dy }] }');
+    if (!Array.isArray(molecules)) throw new RangeError('createSystem rigid: molecules must be an array');
+    const sets = {};
+    for (const [name, members] of Object.entries(templates)) {
+        if (!Array.isArray(members) || !members.length) throw new RangeError(`createSystem rigid: template '${name}' must list its members`);
+        let M = 0, cx = 0, cy = 0;
+        for (const m of members) {
+            rejectUnknown(`createSystem rigid template '${name}' member`, m, ['species', 'dx', 'dy']);
+            if (!(m.species in species)) throw new RangeError(`createSystem rigid: template '${name}' species '${m.species}' is not in forceField`);
+            if (!Number.isFinite(m.dx) || !Number.isFinite(m.dy)) throw new RangeError(`createSystem rigid: template '${name}' members need finite dx and dy`);
+            const mass = species[m.species].mass;
+            M += mass; cx += mass * m.dx; cy += mass * m.dy;
+        }
+        cx /= M; cy /= M;
+        sets[name] = new RigidBodySet({
+            template: members.map(m => {
+                const sp = species[m.species];
+                return { species: m.species, mass: sp.mass, charge: sp.q ?? 0, radius: Number.isFinite(sp.sigma) ? sp.sigma / 2 : DEFAULT_RADIUS, dx: m.dx - cx, dy: m.dy - cy };
+            }),
+        });
+    }
+    const lists = [];
+    for (const mol of molecules) {
+        if (!isObj(mol)) throw new RangeError('createSystem rigid: each molecule must be { template, x, y, theta }');
+        rejectUnknown('createSystem rigid molecule', mol, ['template', 'x', 'y', 'theta']);
+        const set = sets[mol.template];
+        if (!set) throw new RangeError(`createSystem rigid: unknown template '${mol.template}'; known: ${Object.keys(sets).join(', ')}`);
+        if (!Number.isFinite(mol.x) || !Number.isFinite(mol.y) || !Number.isFinite(mol.theta ?? 0)) throw new RangeError('createSystem rigid: molecules need finite x, y and theta');
+        const b = set.add(sim.store, { x: mol.x, y: mol.y, theta: mol.theta ?? 0 });
+        const t = set.template.length;
+        lists.push(Array.from(set.members.subarray(b * t, b * t + t)));
+    }
+    for (const set of Object.values(sets)) if (set.count) sim.addRigidBodies(set);
+    return lists;
 }
 
 // constraints: [{ style: 'shake', bonds: [type, ...], tolerance?, maxIter? }]: the bonds of those types become fixed

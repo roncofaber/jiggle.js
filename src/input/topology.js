@@ -62,4 +62,4 @@ export function readSpecial(special = {}) {
     return { lj: read('lj'), coul: read('coul') };
 }
 
-export const specialPairs = (count, bonds) => (bonds?.entries.length ? new SpecialPairs(count, bonds.entries.map(b => [b.i, b.j])) : null);
+export const specialPairs = (count, bonds, rigid = []) => (bonds?.entries.length || rigid.length ? new SpecialPairs(count, (bonds?.entries ?? []).map(b => [b.i, b.j]), rigid) : null);

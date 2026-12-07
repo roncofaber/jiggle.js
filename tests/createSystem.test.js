@@ -189,3 +189,22 @@ test('shake constrains the named bond types', () => {
     assert.throws(() => createSystem(input([{ style: 'shake', bonds: ['OH'] }])), /bond type 'OH'/);
     assert.throws(() => createSystem(input([{ style: 'rattle', bonds: ['OO'] }])), /shake/);
 });
+
+test('rigid molecules come from templates and skip their own pairs', () => {
+    const input = (molecules, extra) => ({
+        box: { width: 40, height: 40 }, timestep: 1, seed: 2,
+        forceField: { O: { mass: 16, epsilon: 0.15, sigma: 3.1 }, H: { mass: 1, epsilon: 0.05, sigma: 2 } },
+        atoms: [], pair: { style: 'lj/cut', cutoff: 9 },
+        rigid: { templates: { water: [{ species: 'O', dx: 0, dy: 0 }, { species: 'H', dx: 0.8, dy: 0.6 }, { species: 'H', dx: -0.8, dy: 0.6 }] }, molecules },
+        ...extra,
+    });
+    const one = createSystem(input([{ template: 'water', x: 10, y: 10 }]));
+    assert.equal(one.store.count, 3);
+    assert.equal(one.energy().potential, 0);
+    const two = createSystem(input([{ template: 'water', x: 10, y: 10 }, { template: 'water', x: 14, y: 10, theta: 1 }], { velocity: { temperature: 300 } }));
+    assert.notEqual(two.energy().potential, 0);
+    const [set] = two.sets.filter(s => s.constructor.name === 'RigidBodySet');
+    assert.equal(set.count, 2);
+    assert.ok(Math.abs(set.template.reduce((m, t) => m + t.mass * t.dy, 0)) < 1e-12, 'offsets measured from the centre of mass');
+    assert.throws(() => createSystem(input([{ template: 'ice', x: 1, y: 1 }])), /template 'ice'/);
+});

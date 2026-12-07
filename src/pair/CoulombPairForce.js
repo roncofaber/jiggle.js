@@ -22,8 +22,8 @@ export class CoulombPairForce extends Force {
     // with exclusion tables, corrected as an exclusion) only when its lj weight is 0 too.
     setSpecial(special, { coul, lj = coul } = {}) {
         this._special = special;
-        this._coul = special ? [1, ...SpecialPairs.checkWeights('CoulombPairForce.setSpecial coul', coul)] : null;
-        this._lj = special ? [1, ...SpecialPairs.checkWeights('CoulombPairForce.setSpecial lj', lj)] : null;
+        this._coul = special ? [1, ...SpecialPairs.checkWeights('CoulombPairForce.setSpecial coul', coul), 0] : null;
+        this._lj = special ? [1, ...SpecialPairs.checkWeights('CoulombPairForce.setSpecial lj', lj), 0] : null;
         return this;
     }
 

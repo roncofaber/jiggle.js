@@ -47,6 +47,7 @@ export { BAOABIntegrator }    from './integrate/BAOABIntegrator.js';
 export { VelocityVerletIntegrator } from './integrate/VelocityVerletIntegrator.js';
 export { IntegrableSet }      from './integrate/IntegrableSet.js';
 export { AtomSet }            from './integrate/AtomSet.js';
+export { RigidBodySet }       from './integrate/RigidBodySet.js';
 export { Channel }            from './integrate/Channel.js';
 export { Group }              from './core/Group.js';
 export { EnergyLedger }       from './core/EnergyLedger.js';

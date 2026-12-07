@@ -15,6 +15,14 @@ export class PeriodicBoundary {
         if (store.y[i] !== y) store.imageY[i] += Math.round((y - store.y[i]) / sim.height);
     }
 
+    // A body centre: null when inside, else the folded point and the box lengths crossed.
+    wrapPoint(x, y, vx, vy, sim) {
+        const W = sim.width, H = sim.height;
+        if ((x >= 0 && x < W && y >= 0 && y < H) || !Number.isFinite(x + y)) return null;
+        const jumpX = Math.floor(x / W), y1 = ((y % H) + H) % H;
+        return { x: x - W * jumpX, y: y1, vx, vy, jumpX, jumpY: Math.round((y - y1) / H) };
+    }
+
     // Returns a reused Float64Array - read immediately, do not store the reference.
     minImage(dx, dy, sim) {
         this._mi[0] = dx - sim.width  * Math.round(dx / sim.width);

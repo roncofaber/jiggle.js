@@ -58,11 +58,11 @@ export class PairForce extends Force {
     // The largest pair cutoff.
     get maxCutoff() { return this._maxRc; }
 
-    // special: a SpecialPairs (or anything with level(i, j) giving 0 for ordinary pairs and 1 to 3 for 1-2, 1-3 and
-    // 1-4 pairs); lj: the factors of those three levels.
+    // special: a SpecialPairs (or anything with level(i, j) giving 0 for ordinary pairs, 1 to 3 for 1-2, 1-3 and 1-4
+    // pairs and 4 for pairs in one rigid molecule, which are left out); lj: the factors of the three bonded levels.
     setSpecial(special, { lj } = {}) {
         this._special = special;
-        this._weights = special ? [1, ...SpecialPairs.checkWeights(`${this.constructor.name}.setSpecial lj`, lj)] : null;
+        this._weights = special ? [1, ...SpecialPairs.checkWeights(`${this.constructor.name}.setSpecial lj`, lj), 0] : null;
         return this;
     }
 

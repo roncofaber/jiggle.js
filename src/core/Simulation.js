@@ -176,6 +176,10 @@ export class Simulation {
         return this;
     }
 
+    addRigidBodies(set) {
+        return this.addSet(set);
+    }
+
     removeSet(set) {
         this._userSets = this._userSets.filter(s => s !== set);
         this._topologyStale = true;
@@ -206,7 +210,8 @@ export class Simulation {
     }
 
     // Rebuilds the default atom set when the topology changed: atoms added, removed or fixed, sets added, or the store
-    // grown. Integrators call it at the start of a step and after a boundary removes atoms.
+    // grown, and places the members of every other set. Integrators call it at the start of a step and after a
+    // boundary removes atoms.
     refresh() {
         const store = this.store;
         if (!this._topologyStale && this._seen.count === store.count && this._seen.vx === store.vx) return;
@@ -216,6 +221,8 @@ export class Simulation {
         for (let i = 0; i < store.count; i++) if (!store.fixed[i] && !owned[i]) free.push(i);
         this._atoms = new AtomSet(store, free);
         this.sets = [this._atoms, ...this._userSets];
+        // Bodies added since the last refresh have their members placed
+        for (const set of this._userSets) { set.afterDrift(this); set.afterKick(this); }
         this._topologyStale = false;
         this._seen = { count: store.count, vx: store.vx };
         this.topologyVersion++;

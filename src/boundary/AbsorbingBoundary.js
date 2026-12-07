@@ -9,6 +9,9 @@ export class AbsorbingBoundary {
 
     applyPosition() {}
 
+    // Bodies are not removed; their members are, which a rigid set refuses.
+    wrapPoint() { return null; }
+
     minImage(dx, dy) { return [dx, dy]; }
 
     // Removes through sim.removeParticle (O(1) swap-remove), so forces and constraints renumber or refuse.

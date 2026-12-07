@@ -31,6 +31,17 @@ export class SlabBoundary {
         }
     }
 
+    // A body centre: null when inside, else x reflected off the walls (flipping vx) and y wrapped.
+    wrapPoint(x, y, vx, vy, sim) {
+        const W = sim.width, H = sim.height, period = 2 * W;
+        if (x >= 0 && x <= W && y >= 0 && y < H) return null;
+        const fold = ((x % period) + period) % period;
+        if (!Number.isFinite(fold)) return null;
+        const y1 = ((y % H) + H) % H;
+        return fold > W ? { x: period - fold, y: y1, vx: -vx, vy, jumpX: 0, jumpY: Math.round((y - y1) / H) }
+            : { x: fold, y: y1, vx, vy, jumpX: 0, jumpY: Math.round((y - y1) / H) };
+    }
+
     // Returns a reused Float64Array - read immediately, do not store the reference.
     minImage(dx, dy, sim) {
         this._mi[0] = dx;
