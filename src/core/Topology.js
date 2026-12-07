@@ -6,11 +6,11 @@ import { jointly } from '../constrain/Constraint.js';
 import { FORCE_CONV } from '../utils/units.js';
 
 const SPECIES_UNITS = { mass: 'mass', q: 'charge' };
+const POSE_UNITS    = { x: 'length', y: 'length', theta: null, vx: 'velocity', vy: 'velocity', omega: 'frequency' };
 const DEFAULT_RADIUS = 1; // Å, for drawing and placement when the pair style has no sigma
 
 // The drawn radius of an atom of a species (internal units): half its sigma, or the default.
 export const speciesRadius = sp => (Number.isFinite(sp.sigma) ? sp.sigma / 2 : DEFAULT_RADIUS);
-const POSE_UNITS    = { x: 'length', y: 'length', theta: null, vx: 'velocity', vy: 'velocity', omega: 'frequency' };
 
 // The simulation's bonded terms, rigid membership and special pairs. Special levels are kept as per-atom rows
 // (partner to level) and updated locally on every edit; special() compiles them into a SpecialPairs snapshot.

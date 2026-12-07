@@ -284,7 +284,7 @@ const { dU } = sim.topology.edit(tx => {
 console.log(`dU = ${dU.toFixed(1)} kcal/mol`);
 ```
 
-`dU` depends on the geometry the transfer happens from (moved to a proton far from oxygen 3 it would be mostly bond strain), and a reaction rule would accept or reject the move on it.
+`dU` depends on the geometry the transfer happens from: with the proton far from oxygen 3, the new O-H bond would start stretched and `dU` would be mostly its strain. A reaction rule accepts or rejects the move on `dU`.
 
 A Monte Carlo reaction step makes the move, reads `dU` with the transaction open, and keeps or undoes it on a Metropolis test. Moving the proton back:
 

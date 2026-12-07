@@ -1406,7 +1406,7 @@ export class SpecialPairs {
     level(i: number, j: number): number;
 }
 /** Base of the bonded forces. Built from a list it holds a private table and refuses to remove a particle; built on a topology it reads the topology's table and coefficient rows on every call. */
-export class BondedForce {
+export class BondedForce extends Force {
     /** The topology a force reads, or null for one built from a list. */
     readonly topology: Topology | null;
     /** Bond types left out because SHAKE holds them (on a topology only). */
