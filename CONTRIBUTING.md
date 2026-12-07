@@ -9,15 +9,16 @@ jiggle needs Node 22 or later for development; the library itself has no runtime
 ```bash
 npm install
 npm test          # node:test: physics invariants, golden trajectories, scenes, mount
+npm run check-docs  # run the docs' examples, check their links and anchors
 npm run build     # rollup -> dist/
-npm run ci        # both, as CI runs them
+npm run ci        # all three, as CI runs them
 npm run dev       # rebuild on change
 npm run demo      # serve the demos on :3000, then open demo/index.html
 ```
 
 ## Checks a change must pass
 
-- `npm run ci`: the tests and the build. CI (GitHub Actions) also fails if `dist/` differs from a fresh build, so run `npm run build` and commit `dist/` with any source change.
+- `npm run ci`: the tests, the docs check and the build. CI (GitHub Actions) also fails if `dist/` differs from a fresh build, so run `npm run build` and commit `dist/` with any source change.
 - `dist/jiggle.d.ts` is written by hand: update it with any change to the public API.
 - Golden trajectories (`tests/golden.test.js`) compare 200 steps of fixed cases with stored positions and velocities, exactly or to 1e-9 relative. A change that is meant to alter a trajectory re-records only the affected cases with `node tests/fixtures/golden/record.mjs <case ...>`, and says why in the commit.
 - The water slab's statistics test compares mean temperatures and profiles over independent seeds with `tests/fixtures/golden/statistics.json`, recorded from the scene before the modular rebuild. It must pass unchanged: a failure there means the physics changed.
@@ -58,3 +59,15 @@ The build writes three files to `dist/`: `jiggle.esm.js` (the whole library; als
 ## Demos
 
 `demo/index.html` (served with `npm run demo`) links the binary mixture, crystal, flocking and ideal gas demos, the `mount` demo and the playground, with live energy graphs, force and thermostat sliders, and the Electrode preset (surface charge, screening length, coupling and electrode-mode controls).
+
+## Performance
+
+The website hero (3551 atoms, rigid water, constant-potential gold) steps in about 0.55 ms in Node, and its frame takes about 0.3 ms on a GPU. In a step, the packed pair force takes 40-50% and its Verlet-list rebuilds 15% (35% while the cursor stirs the water). The pair kernels run at about 4.4 ns per pair, close to what plain JavaScript reaches: interleaved memory layouts, larger tables, branchless loops and other skins were measured and gave nothing.
+
+Measured and not adopted: deferring rebuilds by evaluating the few fast-moving sites from a separate list (about -20% per step with the cursor, -4% without) costs too much complexity for the gain.
+
+Possible future work, if a larger system needs it:
+
+- WebAssembly SIMD for the pair kernel: two doubles or four floats per instruction, an estimated 2-3x on the kernel and about 1.5x per step. It needs a second toolchain (Rust or C) and a second copy of the kernel kept in step with the JavaScript one. Prototype and measure it before committing.
+- Threads: workers sharing memory through `SharedArrayBuffer`, which needs the page to be cross-origin isolated (`Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy` headers). Synchronising every step costs tens of microseconds, so it pays only for systems about ten times the hero's, and it keeps a seed's trajectory only if forces are summed in a fixed order.
+- WebGPU compute for systems of 10^5 atoms and more: a rewrite of the engine rather than an optimisation.

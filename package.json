@@ -17,7 +17,8 @@
     "dev": "rollup -c -w",
     "demo": "npx serve . --listen 3000",
     "test": "node --test",
-    "ci": "npm test && npm run build"
+    "check-docs": "node scripts/check-docs.mjs",
+    "ci": "npm test && npm run check-docs && npm run build"
   },
   "keywords": [
     "canvas",

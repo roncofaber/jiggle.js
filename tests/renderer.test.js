@@ -269,6 +269,26 @@ test('auto takes the 2D canvas when WebGL2 is software-rendered', () => {
     assert.equal(new CanvasRenderer(c, { look: disc(), scale: 10, backend: 'webgl2', makeCanvas: probe('llvmpipe') }).backend, 'webgl2');
 });
 
+test('the probe asks for the debug renderer extension only where RENDERER is masked, and leaves its context alone', () => {
+    const asked = [];
+    const probe = (masked, unmasked) => (w, h) => {
+        const c = makeCanvas(w, h);
+        if (w === 1 && h === 1) c.getContext = type => (type === 'webgl2' ? {
+            RENDERER: 1,
+            getExtension: name => { asked.push(name); return name === 'WEBGL_debug_renderer_info' ? { UNMASKED_RENDERER_WEBGL: 2 } : { loseContext() {} }; },
+            getParameter: p => (p === 1 ? masked : unmasked),
+        } : null);
+        return c;
+    };
+    const gl = fakeGl(), c = Object.assign(glCanvas(gl), { width: 200, height: 100 });
+    const ctx = fakeContext(c);
+    c.getContext = type => (type === 'webgl2' ? gl : ctx);
+    assert.equal(new CanvasRenderer(c, { look: disc(), scale: 10, makeCanvas: probe('llvmpipe', null) }).backend, 'canvas2d');
+    assert.deepEqual(asked, []);
+    assert.equal(new CanvasRenderer(c, { look: disc(), scale: 10, makeCanvas: probe('WebKit WebGL', 'SwiftShader') }).backend, 'canvas2d');
+    assert.deepEqual(asked, ['WEBGL_debug_renderer_info']);
+});
+
 test('canvas2d draws one drawImage per instance, each from its own sprite, on whole pixels', () => {
     const c = canvas2d();
     const look = { background: '#123', marks: [{ mark: 'disc', fill: { by: 'species', values: { A: '#f00', B: '#00f' } } }] };

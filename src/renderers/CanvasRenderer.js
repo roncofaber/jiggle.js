@@ -28,9 +28,12 @@ function probeGl(makeCanvas) {
     try {
         const gl = makeCanvas(1, 1).getContext('webgl2');
         if (!gl) return false;
-        const info = gl.getExtension('WEBGL_debug_renderer_info');
-        const name = String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER) ?? '');
-        gl.getExtension('WEBGL_lose_context')?.loseContext();
+        let name = String(gl.getParameter(gl.RENDERER) ?? '');
+        // Chrome masks RENDERER and names the GPU only through the debug extension, which Firefox deprecates
+        if (name === 'WebKit WebGL') {
+            const info = gl.getExtension('WEBGL_debug_renderer_info');
+            if (info) name = String(gl.getParameter(info.UNMASKED_RENDERER_WEBGL) ?? '');
+        }
         return SOFTWARE_GL.test(name);
     } catch {
         return false;

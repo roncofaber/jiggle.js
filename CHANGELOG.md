@@ -6,8 +6,10 @@
 - Breaking: `ScreenedCoulomb2DForce`, `CoulombPairForce` and `ConstantPotential` throw when a periodic box length is under twice the cutoff, where they missed a pair's second image; the electrode slab needs `height >= 8 * lambda` (48 Å by default).
 - Breaking: `createSystem` refuses `electrode/conp` with `kspace` but no `efield` fix.
 - Breaking: the random generator is xoshiro128** (period 2^128 - 1) with paired Box-Muller Gaussians, so every seeded trajectory differs from 0.24.0.
-- The trimmed cell stencil and smaller loops make the water slab step about 4% faster; trajectories differ only by summation order.
 - `zeroCOMVelocity` keeps the rotation in a box with a periodic direction, and `degreesOfFreedom()` leaves out the momentum it removes.
+- The trimmed cell stencil and smaller loops make the water slab step about 4% faster; trajectories differ only by summation order.
+- `CanvasRenderer`'s backend probe reads `RENDERER` and asks for the debug renderer extension only where `RENDERER` is masked, and no longer loses its probe context, which silences two Firefox warnings.
+- `npm run ci` runs the docs' examples and checks their links (`npm run check-docs`).
 
 ### Fixed
 - The default CSVR thermostat (`partition: 'channel'`) leaves the conserved momentum out of the temperature and its target, which ran N/(N-1) warm.
