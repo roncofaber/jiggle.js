@@ -110,10 +110,8 @@ export class Topology {
         if (this._species.has(name)) throw new RangeError(`${where}: species '${name}' is already defined`);
         if (!values || typeof values !== 'object') throw new RangeError(`${where} '${name}': values must be an object`);
         rejectUnknown(`${where} '${name}'`, values, [...Object.keys(SPECIES_UNITS), ...Object.keys(pair ?? {})]);
-        // All of a style's per-species coefficients or none, as createSystem's styles read them: none is a species
-        // without that interaction (an LJ-less site under lj/sf), and whether the style allows one is its own check.
-        const given = Object.keys(pair ?? {}).filter(k => values[k] !== undefined);
-        if (given.length && given.length < Object.keys(pair).length) throw new RangeError(`${where} '${name}': give all of the pair style's coefficients (${Object.keys(pair).join(', ')}) or none`);
+        // Any subset of the pair style's per-species coefficients: which ones a species may leave out (an LJ-less site,
+        // a coefficient its explicit pairs cover) is the style's own check.
         const { mass, q = 0 } = values;
         if (!Number.isFinite(mass) || mass <= 0) throw new RangeError(`${where} '${name}': mass must be finite and positive`);
         const dims = { ...pair, ...SPECIES_UNITS }, record = { ...values, q };

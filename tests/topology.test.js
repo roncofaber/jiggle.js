@@ -121,7 +121,6 @@ test('bond types and species convert coefficients from the units style', () => {
     lj.defineSpecies('O', { mass: 16, q: -0.8, epsilon: 1, sigma: 3 });
     assert.equal(lj.species('O').epsilon, u.toInternal('energy', 1));
     lj.defineSpecies('H', { mass: 1, q: 0.4 });
-    assert.throws(() => lj.defineSpecies('X', { mass: 1, epsilon: 1 }), /all of the pair style's coefficients/);
 });
 
 test('removing a bonded atom keeps the other bonds on the same atoms', () => {

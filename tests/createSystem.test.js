@@ -193,6 +193,16 @@ test('shake constrains the named bond types', () => {
     assert.throws(() => createSystem(input([{ style: 'rattle', bonds: ['OO'] }])), /shake/);
 });
 
+test('a species may leave out pair coefficients its explicit pairs cover', () => {
+    const sim = createSystem({
+        box: { width: 30, height: 30 }, atoms: [{ species: 'O', x: 5, y: 5 }, { species: 'L', x: 8, y: 5 }, { species: 'L', x: 5, y: 7.5 }], pair: { style: 'buck', cutoff: 8 },
+        forceField: { O: { mass: 16, A: 1000, rho: 0.3, C: 10 }, L: { mass: 7, A: 100, rho: 0.2 }, pairs: { 'L-L': { A: 100, rho: 0.2, C: 0 }, 'O-L': { A: 500, rho: 0.25, C: 0 } } },
+    });
+    const U = (A, rho, r) => A * Math.exp(-r / rho) - A * Math.exp(-8 / rho);
+    const want = U(500, 0.25, 3) + U(500, 0.25, 2.5) + U(100, 0.2, Math.hypot(3, 2.5));
+    assert.ok(Math.abs(sim.energy().potential - want) <= 1e-12 * want, `${sim.energy().potential} vs ${want}`);
+});
+
 test('removing a shaken bond frees one degree of freedom', () => {
     const sim = createSystem({
         box: { width: 30, height: 30 }, timestep: 0.5, seed: 4, velocity: { temperature: 300 },
