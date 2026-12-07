@@ -3,8 +3,8 @@ import { Integrator } from './Integrator.js';
 // BAOAB (Leimkuhler and Matthews), with constraints as in their constrained scheme (Proc. R. Soc. A 472, 20160138,
 // 2016): half kick, half drift, thermostats, half drift, forces, half kick, with holonomic constraints projecting the
 // positions after each drift and the velocities after each kick and thermostat. Positions are then wrapped through the
-// boundary; non-holonomic constraints (recentring) act after that, before the forces. Rigid sets write their members'
-// positions before the forces and their members' velocities after the last kick.
+// boundary; non-holonomic constraints (recentring) act after that, then rigid sets write their members' positions and
+// kinematic sites move, before the forces. Rigid sets write their members' velocities after the last kick.
 export class BAOABIntegrator extends Integrator {
     constructor() {
         super();
@@ -26,6 +26,7 @@ export class BAOABIntegrator extends Integrator {
         }
         for (const c of sim.constraints) if (!c.holonomic) c.adjust(sim);
         for (const set of sim.sets) set.afterDrift(sim);
+        for (const f of sim.forces) if (f.enabled !== false && f.move) f.move(sim);
         sim.computeForces();
         this.kick(sim, h, holonomic);
         for (const set of sim.sets) set.guard(sim);

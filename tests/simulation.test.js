@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
     Simulation, ParticleStore, CellGrid, LJForce, LangevinThermostat, BerendsenThermostat,
     NoseHooverChainThermostat, CSVRThermostat, RegionalCSVRThermostat, AndersenThermostat, PeriodicBoundary, SlabBoundary, AbsorbingBoundary, MouseForce, MorseForce, KB, FORCE_CONV,
-    createSystem, createRng,
+    createSystem, createRng, KinematicSite, VelocityVerletIntegrator,
 } from '../src/index.js';
 
 const originalRandom = Math.random;
@@ -577,4 +577,42 @@ test('thermostats at zero temperature and empty regions stay finite', () => {
     sim.addThermostat(new RegionalCSVRThermostat({ temperature: 300, region: 20, minDof: 2 }));
     for (let k = 0; k < 100; k++) sim.step();
     assert.ok(finite(sim), 'regional with empty regions');
+});
+
+function withSite(extra = {}) {
+    const sim = argonFluid({ integrator: 'verlet', timestep: 1, ...extra });
+    const index = sim.store.add({ x: 30, y: 30, mass: 1, species: 'P', fixed: true });
+    const ljType = new Int32Array(sim.store.count).fill(0);
+    ljType[index] = -1;
+    const site = new KinematicSite({ index, cutoff: 8, sigma: 3, epsilon: 0.2, types: [{ sigma: 3.4, epsilon: 0.238 }], ljType, growSteps: 10 });
+    sim.addForce(site);
+    return { sim, site, index };
+}
+
+test('a moving kinematic site does work that the ledger accounts for', () => {
+    const { sim, site } = withSite();
+    site.setTarget({ x: 25, y: 30 });
+    const epoch0 = sim.energy().epoch;
+    for (let k = 0; k < 20; k++) sim.step();
+    const e1 = sim.energy();
+    assert.ok(e1.epoch > epoch0, 'activation and growth start new epochs');
+    let kin = 0;
+    for (let k = 0; k < 1000; k++) {
+        if (k % 250 === 0) site.setTarget({ x: k % 500 ? 25 : 35, y: 30 }, 250);
+        sim.step();
+        kin += sim.energy().kinetic;
+    }
+    const e2 = sim.energy();
+    assert.equal(e2.epoch, e1.epoch);
+    assert.ok(Math.abs(e2.work - e1.work) > 2e-3 * kin / 1000, `work ${e2.work - e1.work} kcal/mol too small to test`);
+    assert.ok(Math.abs(e2.conserved - e1.conserved) < 1e-3 * kin / 1000, `conserved drifted ${e2.conserved - e1.conserved} kcal/mol`);
+});
+
+test('a kinematic site is not integrated or counted in the temperature', () => {
+    const { sim, site, index } = withSite({ integrator: 'baoab', fixes: [{ style: 'langevin', temperature: 300, damp: 100 }] });
+    site.setTarget({ x: 30, y: 30 });
+    for (let k = 0; k < 50; k++) sim.step();
+    assert.equal(sim.store.kinematic[index], 1);
+    assert.equal(sim.degreesOfFreedom(), 2 * 100);
+    assert.deepEqual([sim.store.x[index], sim.store.y[index]], [30, 30]);
 });

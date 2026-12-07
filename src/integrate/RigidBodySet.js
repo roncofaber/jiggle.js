@@ -1,5 +1,6 @@
 import { IntegrableSet } from './IntegrableSet.js';
 import { Channel }       from './Channel.js';
+import { wrapCoordinate } from '../boundary/wrap.js';
 
 const grow = (a, n) => { const b = new a.constructor(n); b.set(a); return b; };
 
@@ -200,11 +201,4 @@ export class RigidBodySet extends IntegrableSet {
             omega[b] = Math.sqrt(kBT / inertia[b]) * rng.gaussian();
         }
     }
-}
-
-// v folded into [0, L), as the water slab always has: unchanged when inside, and 0 if rounding lands on L
-export function wrapCoordinate(v, L) {
-    if (v >= 0 && v < L) return v;
-    const r = v % L + (v < 0 ? L : 0);
-    return r < L || r !== r ? r : 0;
 }

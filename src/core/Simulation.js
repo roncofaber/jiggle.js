@@ -218,7 +218,7 @@ export class Simulation {
         const owned = new Uint8Array(store.count);
         for (const set of this._userSets) for (let i = 0; i < store.count; i++) if (set.owns(i)) owned[i] = 1;
         const free = [];
-        for (let i = 0; i < store.count; i++) if (!store.fixed[i] && !owned[i]) free.push(i);
+        for (let i = 0; i < store.count; i++) if (!store.fixed[i] && !store.kinematic[i] && !owned[i]) free.push(i);
         this._atoms = new AtomSet(store, free);
         this.sets = [this._atoms, ...this._userSets];
         // Bodies added since the last refresh have their members placed
@@ -265,6 +265,7 @@ export class Simulation {
     // ── Force management ──────────────────────────────────────────────
 
     addForce(force) {
+        force.attach?.(this);
         this.forces.push(force);
         this._forcesStale = true;
         return this;
