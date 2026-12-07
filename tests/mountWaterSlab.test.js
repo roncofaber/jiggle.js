@@ -60,3 +60,13 @@ test('a start given as an object is cropped to the laid-out box', async () => {
     assert.equal(scene.slab.sim.width, scene.layout.width);
     assert.ok(scene.slab.sim.height < 60);
 });
+
+test('the thermostat, charge mode and charge scale calls reach the running slab', async () => {
+    const scene = await createScene({ layout: SMALL }, view);
+    scene.calls.setThermostat('nose-hoover');
+    scene.calls.setChargeScale(1.1);
+    scene.calls.setChargeMode('uniform');
+    assert.equal(scene.slab.state.thermostat, 'nose-hoover');
+    assert.equal(scene.slab.state.chargeScale, 1.1);
+    assert.equal(scene.slab.state.chargeMode, 'uniform');
+});

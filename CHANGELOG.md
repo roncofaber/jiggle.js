@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- Water slab `setThermostat(kind)`, `setChargeMode(mode)` and `setChargeScale(k, { ions })`, applied to the running scene and available as mount calls.
+
 ### Changed
 - Breaking: `ScreenedCoulomb2DForce`, `CoulombPairForce` and `ConstantPotential` throw when a periodic box length is under twice the cutoff, where they missed a pair's second image; the electrode slab needs `height >= 8 * lambda` (48 Å by default).
 - Breaking: `createSystem` refuses `electrode/conp` with `kspace` but no `efield` fix.

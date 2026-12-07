@@ -98,6 +98,9 @@ export async function createWaterSlabScene(options = {}, view, hooks = {}) {
             setPotential: v => slab.setPotential(v),
             setTemperature: T => { goal = T; },
             setCursorCharge: q => slab.setCursorCharge(q),
+            setThermostat: kind => slab.setThermostat(kind),
+            setChargeMode: mode => slab.setChargeMode(mode),
+            setChargeScale: (k, options) => slab.setChargeScale(k, options),
         },
         renderer: (canvas, extras = {}, data = {}) => slabRenderer(slab, box, view, canvas, extras, data, extendLook, drawExtras),
     };

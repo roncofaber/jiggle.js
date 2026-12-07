@@ -123,19 +123,19 @@ export function electrodeCharges({ sim, store, cpm, surfL, surfR, onChange = () 
             onChange();
             if (!cpm || cpm.mode === 'charge') throw new Error(`setPotential needs a constant-potential chargeMode; use ${cpm ? 'setElectrodeCharge' : 'setCharge'}`);
             cpm.setPotential(dV);
-            cpm.update(store, sim);
+            if (cpm.enabled !== false) cpm.update(store, sim);
         },
         setElectrodeCharge(Q) {
             onChange();
             if (!cpm || cpm.mode !== 'charge') throw new Error("setElectrodeCharge needs chargeMode 'charge'");
             cpm.setCharge(Q);
-            cpm.update(store, sim);
+            if (cpm.enabled !== false) cpm.update(store, sim);
         },
         setCpmSites(mode) {
             onChange();
             if (!cpm) throw new Error("setCpmSites needs a chargeMode other than 'uniform'");
             cpm.setSites(mode);
-            cpm.update(store, sim);
+            if (cpm.enabled !== false) cpm.update(store, sim);
         },
     };
 }

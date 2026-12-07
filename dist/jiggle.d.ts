@@ -657,7 +657,10 @@ export interface WaterSlabScene {
     cpm: ConstantPotential | null;
     /** The first of sim.thermostats. */
     thermostat: Thermostat | null;
-    state: { readonly thermostat: string; readonly gamma: number; maxOmega: number };
+    state: {
+        readonly thermostat: string; readonly gamma: number; maxOmega: number;
+        readonly chargeMode: string; readonly chargeScale: number; readonly ionChargeScale: number;
+    };
     profiles: { ions: RollingProfile; water: RollingProfile; charge: RollingProfile };
     stats: { bodyResets: number; speedCaps: number; omegaCaps: number };
     water: WaterBodies;
@@ -682,6 +685,12 @@ export interface WaterSlabScene {
     setTemperature(T: number): void;
     /** Changes the cursor charge in e. */
     setCursorCharge(q: number): void;
+    /** Replaces the thermostats with a built-in kind at the current target, keeping positions and velocities; starts a new energy epoch. */
+    setThermostat(kind: 'csvr' | 'langevin' | 'csvr/regional' | 'nose-hoover'): void;
+    /** 'uniform' stops the constant-potential solve and keeps the gold at its last charges; the scene's own constant-potential mode resumes it. */
+    setChargeMode(mode: 'uniform' | 'potential' | 'charge' | 'thermo'): void;
+    /** Water charges, and with ions the ion charges, at k times their values at build. */
+    setChargeScale(k: number, options?: { ions?: boolean }): void;
     /** Pins the cursor to (x, y), moving there over `steps` steps; null removes it. */
     setProbe(p: { x: number; y: number } | null, steps?: number): void;
     cursor: { readonly index: number; readonly sigma: number; readonly active: boolean; readonly charge: number; readonly x: number; readonly y: number };

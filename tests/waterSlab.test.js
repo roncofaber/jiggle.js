@@ -659,3 +659,47 @@ test('the water slab is built from its createSystem input', () => {
     assert.deepEqual(scene.sim.forces.map(f => f.constructor.name), [...sim.forces.map(f => f.constructor.name), 'KinematicSite']);
     assert.ok(createWaterSlab({ ...options, temperature: 0 }).sim.thermostats.every(t => t.temperature === 0));
 });
+
+test('setThermostat swaps the thermostats of the running scene and starts a new energy epoch', () => {
+    const scene = createWaterSlab(BOX);
+    for (let k = 0; k < 20; k++) scene.step();
+    scene.setTemperature(350);
+    const x = Float64Array.from(scene.store.x), vx = Float64Array.from(scene.store.vx), epoch = scene.energy().epoch;
+    scene.setThermostat('langevin');
+    assert.ok(scene.sim.thermostats.length > 0);
+    for (const t of scene.sim.thermostats) assert.ok(t instanceof LangevinThermostat && t.temperature === 350);
+    assert.equal(scene.state.thermostat, 'langevin');
+    assert.equal(scene.thermostat, scene.sim.thermostats[0]);
+    assert.deepEqual(Float64Array.from(scene.store.x), x);
+    assert.deepEqual(Float64Array.from(scene.store.vx), vx);
+    assert.equal(scene.energy().epoch, epoch + 1);
+    assert.throws(() => scene.setThermostat('berendsen'), RangeError);
+});
+
+test('setChargeMode freezes the gold at its solved charges and turns constant potential back on', () => {
+    const scene = createWaterSlab({ ...BOX, potential: 9.2 }), gold = () => Float64Array.from(scene.store.charge.subarray(0, scene.nAu));
+    for (let k = 0; k < 20; k++) scene.step();
+    scene.setChargeMode('uniform');
+    const frozen = gold();
+    scene.setPotential(20);
+    for (let k = 0; k < 20; k++) scene.step();
+    assert.deepEqual(gold(), frozen);
+    assert.equal(scene.capacitance(), null);
+    scene.setChargeMode('potential');
+    scene.step();
+    assert.notDeepEqual(gold(), frozen);
+    assert.equal(scene.cpm.potential, 20);
+    assert.throws(() => createWaterSlab({ ...BOX, chargeMode: 'uniform' }).setChargeMode('potential'), /constant potential/);
+});
+
+test('setChargeScale scales the water charges, and the ions when asked, from their values at build', () => {
+    const scene = createWaterSlab(BOX), { charge } = scene.store, [o] = scene.water.o, [h] = scene.water.h, ion = scene.nAu;
+    const [qO, qH, qIon] = [charge[o], charge[h], charge[ion]], u = scene.potentialEnergy(), epoch = scene.energy().epoch;
+    scene.setChargeScale(1.2);
+    assert.deepEqual([charge[o], charge[h], charge[ion]], [1.2 * qO, 1.2 * qH, qIon]);
+    assert.notEqual(scene.potentialEnergy(), u);
+    assert.equal(scene.energy().epoch, epoch + 1);
+    scene.setChargeScale(0.8, { ions: true });
+    assert.deepEqual([charge[o], charge[h], charge[ion]], [0.8 * qO, 0.8 * qH, 0.8 * qIon]);
+    assert.throws(() => scene.setChargeScale(-1), RangeError);
+});

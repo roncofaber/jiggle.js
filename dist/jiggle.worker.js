@@ -6050,19 +6050,19 @@ function electrodeCharges({ sim, store, cpm, surfL, surfR, onChange = () => {} }
             onChange();
             if (!cpm || cpm.mode === 'charge') throw new Error(`setPotential needs a constant-potential chargeMode; use ${cpm ? 'setElectrodeCharge' : 'setCharge'}`);
             cpm.setPotential(dV);
-            cpm.update(store, sim);
+            if (cpm.enabled !== false) cpm.update(store, sim);
         },
         setElectrodeCharge(Q) {
             onChange();
             if (!cpm || cpm.mode !== 'charge') throw new Error("setElectrodeCharge needs chargeMode 'charge'");
             cpm.setCharge(Q);
-            cpm.update(store, sim);
+            if (cpm.enabled !== false) cpm.update(store, sim);
         },
         setCpmSites(mode) {
             onChange();
             if (!cpm) throw new Error("setCpmSites needs a chargeMode other than 'uniform'");
             cpm.setSites(mode);
-            cpm.update(store, sim);
+            if (cpm.enabled !== false) cpm.update(store, sim);
         },
     };
 }
@@ -6075,6 +6075,18 @@ const WATER_SLAB_OPTIONS = [
     'cursorCharge', 'cursorCutoff', 'cursorGrowSteps', 'start', 'healSteps', 'seed', 'region',
 ];
 const THERMOSTATS = ['csvr', 'langevin', 'csvr/regional', 'nose-hoover'];
+
+// The thermostat fixes of a built-in kind, at temperature T.
+const thermostatFixes = (kind, o, T = o.temperature) => {
+    const t = { temperature: T, every: o.thermostatEvery };
+    return {
+        csvr: () => [{ style: 'temp/csvr', ...t, damp: o.tau, group: 'gold' }, { style: 'temp/csvr', ...t, damp: o.tau, group: 'fluid' }],
+        // gamma 0 is no thermostat
+        langevin: () => [[o.gamma, 'waters'], [o.ionGamma, 'ionsAndGold']].filter(([g]) => g > 0).map(([g, group]) => ({ style: 'langevin', ...t, damp: 1 / g, group })),
+        'csvr/regional': () => [{ style: 'temp/csvr/regional', ...t, damp: o.tau, region: o.region }],
+        'nose-hoover': () => [{ style: 'nvt', ...t, damp: o.tau }],
+    }[kind]();
+};
 const LJ_INDEX = { Au: 0, Na: 1, Cl: 2, O: 3 };
 const FF_FIELDS = { Au: ['epsilon', 'sigma', 'mass'], Na: ['epsilon', 'sigma', 'mass', 'q'], Cl: ['epsilon', 'sigma', 'mass', 'q'], water: ['qO', 'epsilon', 'sigma'] };
 
@@ -6217,14 +6229,7 @@ function waterSlabInput(options) {
     const fixes = [];
     if (electrodeMode !== 'recenter') fixes.push({ style: 'freeze', group: electrodeMode === 'frozen' ? 'gold' : 'back' });
     const constraints = electrodeMode === 'recenter' ? [{ style: 'recenter', group: 'left' }, { style: 'recenter', group: 'right' }] : [];
-    const t = { temperature: o.temperature, every: o.thermostatEvery };
-    if (!o.custom) fixes.push(...{
-        csvr: () => [{ style: 'temp/csvr', ...t, damp: o.tau, group: 'gold' }, { style: 'temp/csvr', ...t, damp: o.tau, group: 'fluid' }],
-        // gamma 0 is no thermostat
-        langevin: () => [[o.gamma, 'waters'], [o.ionGamma, 'ionsAndGold']].filter(([g]) => g > 0).map(([g, group]) => ({ style: 'langevin', ...t, damp: 1 / g, group })),
-        'csvr/regional': () => [{ style: 'temp/csvr/regional', ...t, damp: o.tau, region: o.region }],
-        'nose-hoover': () => [{ style: 'nvt', ...t, damp: o.tau }],
-    }[o.thermostatKind]());
+    if (!o.custom) fixes.push(...thermostatFixes(o.thermostatKind, o));
     if (longRange) fixes.push({ style: 'efield', field: 0 });
     const meanX = list => list.reduce((s, i) => s + atoms[i].x, 0) / list.length;
     if (chargeMode !== 'uniform') fixes.push({
@@ -6267,7 +6272,7 @@ function createWaterSlab(options) {
     const { nAu, nIon, nWater: nW, cursor: cur, surfXL, surfXR, layerX, electrodes, surfL, surfR, o: oIndex, h: hIndex } = layout;
     const nPoint = nAu + nIon + 1;
     const sim = createSystem(input);
-    const store = sim.store, rng = sim.rng;
+    const store = sim.store, rng = sim.rng, builtCharge = Float64Array.from(store.charge.subarray(0, store.count));
     const find = (...types) => sim.forces.find(f => types.some(T => f instanceof T)) ?? null;
     const pairs = find(PackedPairForce), cpm = find(ConstantPotential), kspace = find(EwaldForce, PPPMForce), field = find(FiniteFieldForce);
     const coulomb = pairs.k;
@@ -6349,7 +6354,43 @@ function createWaterSlab(options) {
     if (custom) for (const t of [thermostatKind].flat()) sim.addThermostat(t);
 
     const { setCharge, setPotential, setElectrodeCharge, setCpmSites } = electrodeCharges({ sim, store, cpm, surfL, surfR, onChange: bump });
-    let currentTemperature = temperature;
+    let currentTemperature = temperature, kind = custom ? 'custom' : thermostatKind, chargeScale = 1, ionChargeScale = 1;
+    const setThermostat = next => {
+        oneOf('thermostat', next, THERMOSTATS);
+        for (const t of [...sim.thermostats]) sim.removeThermostat(t);
+        for (const { style, ...params } of thermostatFixes(next, layout.options, currentTemperature)) {
+            sim.addThermostat(fixStyle(style).make(params, { sim, rng, style }));
+        }
+        kind = next;
+        bump();
+    };
+    // 'uniform' stops the constant-potential solve and keeps the gold at its last charges; the scene's own constant-potential
+    // mode solves again from them at the next force pass.
+    const setChargeMode = mode => {
+        if (mode === 'uniform') {
+            if (cpm) cpm.enabled = false;
+        } else {
+            if (!cpm) throw new RangeError(`setChargeMode('${mode}') needs a scene built with constant potential, not chargeMode 'uniform'`);
+            if (mode !== cpm.mode) throw new RangeError(`setChargeMode: the scene's constant potential runs in mode '${cpm.mode}', not '${mode}'`);
+            cpm.enabled = true;
+            cpm.invalidate();
+        }
+        bump();
+    };
+    // Water charges (and with ions, the ion charges) at k times their values at build; gold and the cursor are unchanged.
+    const setChargeScale = (k, { ions = false } = {}) => {
+        if (!Number.isFinite(k) || k < 0) throw new RangeError('charge scale must be finite and non-negative');
+        const q = store.charge;
+        for (const i of oIndex) q[i] = k * builtCharge[i];
+        for (const i of hIndex) q[i] = k * builtCharge[i];
+        const s = ions ? k : 1;
+        for (let i = nAu; i < nAu + nIon; i++) q[i] = s * builtCharge[i];
+        chargeScale = k;
+        ionChargeScale = s;
+        pairs.invalidate();
+        cpm?.invalidate();
+        bump();
+    };
     const setTemperature = T => {
         if (!Number.isFinite(T) || T < 0) throw new RangeError('temperature must be finite and non-negative');
         currentTemperature = T;
@@ -6432,9 +6473,13 @@ function createWaterSlab(options) {
     });
 
     return {
-        sim, store, coulomb, pairs, cpm, thermostat: sim.thermostats[0] ?? null, profiles, stats, forceField: ff,
+        sim, store, coulomb, pairs, cpm, profiles, stats, forceField: ff,
+        get thermostat() { return sim.thermostats[0] ?? null; },
         state: {
-            get thermostat() { return custom ? 'custom' : thermostatKind; },
+            get thermostat() { return kind; },
+            get chargeMode() { return cpm && cpm.enabled !== false ? cpm.mode : 'uniform'; },
+            get chargeScale() { return chargeScale; },
+            get ionChargeScale() { return ionChargeScale; },
             get gamma() { return gamma; },
             get maxOmega() { return water?.maxOmega ?? 0.3; },
             set maxOmega(v) { if (water) water.maxOmega = v; },
@@ -6447,7 +6492,7 @@ function createWaterSlab(options) {
             get y() { return y[cur]; },
         }, surfXL, surfXR, nAu, nIon, nWater: nW, indices,
         step, exportState, setCharge, setPotential, setElectrodeCharge, setCpmSites, setElectrodeMode, setProbe, setCursorCharge, setTemperature,
-        relax,
+        setThermostat, setChargeMode, setChargeScale, relax,
         setBias(fn) {
             if (fn !== null && typeof fn !== 'function') throw new TypeError('setBias takes a function or null');
             bias = fn;
@@ -6457,7 +6502,7 @@ function createWaterSlab(options) {
             profiles.ions.sample(store, ionSlots);
             profiles.water.sample(store, oIndex);
             sampleCharge();
-            if (cpm) {
+            if (cpm && cpm.enabled !== false) {
                 if (field) fieldSamples[chargeSampled % window] = field.field;
                 chargeSamples[chargeSampled++ % window] = cpm.charge;
             }
@@ -6500,7 +6545,7 @@ function createWaterSlab(options) {
         // Differential capacitance var(Q)/kT of the left electrode over the sampling window, in e^2/(kcal/mol),
         // the units of cpm.vacuumCapacitance; null where the charge does not fluctuate at fixed potential.
         capacitance() {
-            if (!cpm || !['potential', 'thermo'].includes(cpm.mode) || chargeSampled < 2) return null;
+            if (!cpm || cpm.enabled === false || !['potential', 'thermo'].includes(cpm.mode) || chargeSampled < 2) return null;
             const n = Math.min(chargeSampled, window);
             let mean = 0, sq = 0;
             for (let k = 0; k < n; k++) mean += chargeSamples[k];
@@ -7643,6 +7688,9 @@ async function createWaterSlabScene(options = {}, view, hooks = {}) {
             setPotential: v => slab.setPotential(v),
             setTemperature: T => { goal = T; },
             setCursorCharge: q => slab.setCursorCharge(q),
+            setThermostat: kind => slab.setThermostat(kind),
+            setChargeMode: mode => slab.setChargeMode(mode),
+            setChargeScale: (k, options) => slab.setChargeScale(k, options),
         },
         renderer: (canvas, extras = {}, data = {}) => slabRenderer(slab, box, view, canvas, extras, data, extendLook, drawExtras),
     };
