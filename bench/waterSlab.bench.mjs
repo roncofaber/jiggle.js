@@ -1,10 +1,13 @@
 // ms per step of the water slab: `node bench/waterSlab.bench.mjs` prints the cases, `--record` stores them as the
-// baseline, `--check` exits 1 if any case is more than 10% slower than the baseline.
+// baseline, `--check` exits 1 if any case is more than 10% slower than the baseline. A module path argument times
+// that module's createWaterSlab instead, such as an older scene to record the baseline from on the same machine.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { createWaterSlab } from '../src/index.js';
+import { createWaterSlab as current } from '../src/index.js';
 import { layout } from '../src/mount/scenes/waterSlab.js';
 
+const module = process.argv.slice(2).find(a => !a.startsWith('--'));
+const createWaterSlab = module ? (await import(module)).createWaterSlab : current;
 const BASELINE = fileURLToPath(new URL('./baseline.json', import.meta.url));
 const WARMUP = 200, STEPS = 500, RUNS = 3, SLACK = 1.1;
 

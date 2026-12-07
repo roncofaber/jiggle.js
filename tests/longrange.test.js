@@ -222,22 +222,21 @@ test('PackedPairForce rejects a periodic box too narrow for its cells', () => {
 
 test('FiniteFieldForce force is minus the energy gradient', () => {
     const { sim, store } = chargedBox({ width: 30, height: 30, n: 5, seed: 4 });
-    const shift = new Float64Array(store.count);
-    shift[1] = 30; shift[3] = 30;
-    const probe = { x: 12, y: 7, q: -0.6 }, field = new FiniteFieldForce({ field: 0.7, shift, probe });
+    store.imageX[1] = 1; store.imageX[3] = 1;
+    const probe = { x: 12, y: 7, q: -0.6 }, field = new FiniteFieldForce({ field: 0.7, probe });
     store.resetForces();
     field.apply(store, sim);
     const h = 1e-4;
     for (let i = 0; i < store.count; i++) {
         const x0 = store.x[i];
-        store.x[i] = x0 + h; const ep = field.energy(store);
-        store.x[i] = x0 - h; const em = field.energy(store);
+        store.x[i] = x0 + h; const ep = field.energy(store, sim);
+        store.x[i] = x0 - h; const em = field.energy(store, sim);
         store.x[i] = x0;
         assert.ok(Math.abs(-(ep - em) / (2 * h) - store.fx[i]) < 1e-9 && store.fy[i] === 0, `particle ${i}`);
     }
-    const e0 = field.energy(store);
+    const e0 = field.energy(store, sim);
     probe.x += h;
-    assert.ok(Math.abs(-(field.energy(store) - e0) / h - probe.fx) < 1e-9, 'probe');
+    assert.ok(Math.abs(-(field.energy(store, sim) - e0) / h - probe.fx) < 1e-9, 'probe');
 });
 
 // One gold slab of 2 x 3 layers continuing through the x boundary of a periodic box, no electrolyte.
@@ -249,14 +248,13 @@ function goldSlab({ W = 40, rows = 8, spacing = 2.88, layers = [1.2, 3.6, 6.0] }
         for (let r = 0; r < rows; r++) right.push(store.add({ x: W - lx, y: (r + ((l + 1) % 2) / 2) * spacing, charge: 0 }));
     });
     for (const k of ['x', 'y', 'fx', 'fy', 'charge']) { const w = new Float64Array(store._cap); w.set(store[k]); store[k] = w; }
-    const shift = new Float64Array(store._cap);
-    for (const i of left) shift[i] = W;
-    return { sim, store, left, right, shift };
+    for (const i of left) store.imageX[i] = 1;
+    return { sim, store, left, right };
 }
 
 function fieldSolver(slab, extra = {}) {
     const kernel = new EwaldKernel({ cutoff: 6 });
-    const field = new FiniteFieldForce({ shift: slab.shift });
+    const field = new FiniteFieldForce();
     const cpm = new ConstantPotential({
         coulomb: kernel, kspace: new EwaldForce({ kernel }), field, left: slab.left, right: slab.right,
         sites: 'all', planeLeft: 0, planeRight: 0, ...extra,

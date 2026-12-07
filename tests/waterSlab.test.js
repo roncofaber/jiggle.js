@@ -4,6 +4,9 @@ import { createWaterSlab, createElectrodeSlab, relaxGoldSlab, TIP3P, KB, WATER_S
 import { erfc } from '../src/pair/DSFKernel.js';
 import { ljMix } from '../src/utils/mixingRules.js';
 import { ELECTRODE_FF } from '../src/scenes/forcefields.js';
+import { readFileSync } from 'node:fs';
+import { runStatistics, summarize, file as statisticsFile, THERMOSTATS as STAT_THERMOSTATS } from './fixtures/golden/statistics.mjs';
+import { CSVRThermostat, LangevinThermostat, BerendsenThermostat } from '../src/index.js';
 
 const BOX = { width: 70, height: 34 };
 
@@ -576,4 +579,51 @@ test('createWaterSlab and createElectrodeSlab reject unknown options and accept 
         temperature: 300, cursorCharge: 0, cursorCutoff: 12, forceField: { pairs: { ...WATER_SLAB_FF.pairs } }, window: 10, start: null,
     });
     assert.ok(slab.store.count > 0);
+});
+
+test('the rebuilt slab matches the old one statistically', () => {
+    const reference = JSON.parse(readFileSync(statisticsFile, 'utf8'));
+    for (const thermostat of STAT_THERMOSTATS) {
+        const want = summarize(reference[thermostat]), got = summarize(runStatistics(thermostat));
+        for (const [key, [m, se]] of Object.entries(want.T)) {
+            const [m2, se2] = got.T[key], sigma = Math.hypot(se, se2);
+            assert.ok(Math.abs(m2 - m) <= 3 * sigma, `${thermostat} ${key}: ${m2} against ${m} (3 sigma ${3 * sigma})`);
+        }
+        // Coarse profile bins: within 3 combined standard errors plus 0.1, with at most 10% of bins outside
+        for (const key of ['water', 'Na', 'Cl']) {
+            const bad = want[key].filter(([m, se], k) => Math.abs(got[key][k][0] - m) > 3 * Math.hypot(se, got[key][k][1]) + 0.1);
+            assert.ok(bad.length <= 0.1 * want[key].length, `${thermostat} ${key}: ${bad.length} of ${want[key].length} bins outside`);
+        }
+    }
+});
+
+test('relax restores thermostats, dt, caps and time', () => {
+    const scene = createWaterSlab({ ...BOX });
+    for (let k = 0; k < 10; k++) scene.step();
+    const { sim } = scene, before = { thermostats: [...sim.thermostats], dt: sim.dt, maxSpeed: sim.maxSpeed, maxOmega: scene.state.maxOmega, timeFs: scene.timeFs };
+    const check = () => {
+        assert.deepEqual(sim.thermostats, before.thermostats);
+        assert.deepEqual([sim.dt, sim.maxSpeed, scene.state.maxOmega, scene.timeFs], [before.dt, before.maxSpeed, before.maxOmega, before.timeFs]);
+    };
+    const epoch = scene.energy().epoch;
+    scene.relax(20);
+    check();
+    assert.ok(scene.energy().epoch > epoch);
+    let calls = 0;
+    scene.setBias(() => { if (++calls > 5) throw new Error('stop'); });
+    assert.throws(() => scene.relax(20), /stop/);
+    check();
+});
+
+test('any thermostat can drive the slab', () => {
+    const kinds = ['csvr', 'langevin', 'csvr/regional', 'nose-hoover', new CSVRThermostat({ temperature: 300, tau: 50 }),
+        [new LangevinThermostat({ temperature: 300, gamma: 0.01 }), new BerendsenThermostat({ temperature: 300, tau: 200 })]];
+    for (const thermostat of kinds) {
+        const scene = createWaterSlab({ ...BOX, thermostat });
+        for (let k = 0; k < 200; k++) scene.step();
+        const { x, y, vx, vy, count } = scene.store;
+        for (let i = 0; i < count; i++) assert.ok(Number.isFinite(x[i] + y[i] + vx[i] + vy[i]), `${thermostat}: atom ${i}`);
+        assert.ok(Object.values(scene.temperatures()).every(Number.isFinite));
+    }
+    assert.throws(() => createWaterSlab({ ...BOX, thermostat: 'andersen' }), /thermostat/);
 });

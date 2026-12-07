@@ -121,7 +121,7 @@ export class RigidBodySet extends IntegrableSet {
                 const i = members[b * t + p];
                 x[i] = X + c * dx[p] - s * dy[p];
                 const v = Y + s * dx[p] + c * dy[p];
-                y[i] = wrapY ? wrapCoordinate(v, H) : v;
+                y[i] = !wrapY || (v >= 0 && v < H) ? v : wrapCoordinate(v, H);
             }
         }
     }

@@ -8,7 +8,8 @@ import { wrapCoordinate } from '../boundary/wrap.js';
 // steps) places it (the first time) or glides it there over steps; it grows from nothing over growSteps on placement.
 // The work it does while moving (the trapezoid of its force before and after each move times the displacement) goes to
 // sim.ledger.work; placing, growing and removing it are discrete changes, which bump the ledger's epoch. fx, fy is
-// the total force it exerts on the atoms, less extraForce (another solver's push on it, such as k-space). onActivate
+// the total force it exerts on the atoms, less extraForce (another solver's push on it, such as k-space, accumulated
+// since the last apply, which the site takes and clears). onActivate
 // and onDeactivate run when it is placed and removed. Below minR2 (Å²) the Lennard-Jones term is held at its value
 // there, so a site dropped onto an atom does not blow it away.
 export class KinematicSite extends Force {
@@ -154,7 +155,8 @@ export class KinematicSite extends Force {
             sx += f * dx; sy += f * dy;
         }
         this.fx = sx; this.fy = sy;
-        if (this.extraForce) { this.fx -= this.extraForce.fx; this.fy -= this.extraForce.fy; }
+        const extra = this.extraForce;
+        if (extra) { this.fx -= extra.fx; this.fy -= extra.fy; extra.fx = 0; extra.fy = 0; }
         const p = this._pending;
         if (p) {
             sim.ledger.work += 0.5 * ((p.fx + this.fx) * p.dx + (p.fy + this.fy) * p.dy);

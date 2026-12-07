@@ -14,7 +14,7 @@ const MODES = ['potential', 'charge', 'thermo'];
 // With a k-space solver (EwaldForce or PPPMForce, box periodic in x and y) the matrix is dense: A_ij is the full periodic
 // pair potential, its reciprocal part read from a table, and the electrolyte potential comes from the solver. With a
 // FiniteFieldForce as well, the gold is one conductor (the halves meet through the x boundary): every site obeys
-// phi_i - E x_i = psi with x unwrapped by field.shift, the field E takes the place of psi_L - psi_R as the macro
+// phi_i - E x_i = psi with x unwrapped by the image flags, the field E takes the place of psi_L - psi_R as the macro
 // variable (LAMMPS fix electrode ffield), and the potential difference is E times the box width. Mode 'charge' is
 // not offered under the field: solving E for a fixed left charge lets the field source do work E dM (in this planar
 // geometry the total dipole M does not follow W Q), and holding M instead does not hold the electrode charge.
@@ -156,7 +156,7 @@ export class ConstantPotential extends Force {
             throw new Error('ConstantPotential needs a boundary that is not periodic in x');
         }
         if (lr) this._setupLR(store, sim);
-        const m = this._selectSites(store);
+        const m = this._selectSites(store, sim);
         const { charge } = store;
         for (let a = 0; a < this.n; a++) if (!this._mask[a]) charge[this.gold[a]] = 0;
         if (m === 0) {
@@ -240,11 +240,11 @@ export class ConstantPotential extends Force {
         this._stale = false;
     }
 
-    _selectSites(store) {
+    _selectSites(store, sim) {
         const { n, gold, nLeft, _mask: mask, _actA: actA, active } = this;
-        const { x } = store, sh = this.field?.shift;
+        const { x, imageX } = store, W = this.field ? sim.width : 0;
         const xt = this._xt;
-        for (let a = 0; a < n; a++) xt[a] = x[gold[a]] + (sh ? sh[gold[a]] : 0);
+        for (let a = 0; a < n; a++) xt[a] = this.field ? x[gold[a]] + imageX[gold[a]] * W : x[gold[a]];
         let comL = 0, comR = 0;
         if (this.sites === 'surface') {
             for (let a = 0; a < nLeft; a++) comL += xt[a];
