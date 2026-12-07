@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- `dist/jiggle.esm.min.js`, the ESM build minified, with its source map `dist/jiggle.esm.min.js.map`.
 - `createSystem` `dielectric`, as LAMMPS `dielectric`: a relative permittivity dividing every Coulomb interaction, for implicit solvent.
 - `sim.topology` (`Topology`), which owns the bond and angle tables (`TermTable`), their types, the species, the special levels and the rigid membership; the bonded forces, the pair forces and SHAKE read it.
 - Topology commands `addBond`, `removeBond`, `addAngle`, `removeAngle`, `defineBondType`, `defineAngleType`, `defineSpecies`, `setSpecies` and `setCharge`, and queries `partners`, `bondCount`, `has`, `terms`, `indexOf` and `special()`.

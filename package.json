@@ -40,6 +40,7 @@
   "bugs": "https://github.com/roncofaber/jiggle.js/issues",
   "homepage": "https://github.com/roncofaber/jiggle.js#readme",
   "devDependencies": {
+    "@rollup/plugin-terser": "^1.1.0",
     "rollup": "^4.0.0"
   },
   "types": "dist/jiggle.d.ts",

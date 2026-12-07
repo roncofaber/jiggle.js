@@ -11,6 +11,8 @@ jiggle is not on npm yet. There are two ways to get it:
 - copy [`dist/jiggle.esm.js`](dist/jiggle.esm.js) into your site and import it; that one file is the whole library and starts its own worker. Keep a note of the version it came from (`package.json`, `CHANGELOG.md`).
 - `npm install github:roncofaber/jiggle.js` (add `#<commit>` to pin one), then `import { createSystem } from 'jiggle.js'` (ESM only; with a bundler, see [Worker](docs/scenes.md#worker)).
 
+`dist/jiggle.esm.min.js` is the same library minified, with a source map beside it; copy both and import it in place of `jiggle.esm.js` (a scene module must then import the same file).
+
 A script tag can load `dist/jiggle.umd.js`, which defines a global `Jiggle` and runs scenes on the main thread.
 
 ## Quick start
