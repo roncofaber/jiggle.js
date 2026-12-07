@@ -6,7 +6,8 @@ export { Simulation }         from './core/Simulation.js';
 export { ParticleStore }      from './core/ParticleStore.js';
 export { SimulationClock }    from './core/SimulationClock.js';
 export { SpecialPairs }       from './core/SpecialPairs.js';
-export { BondedForce }        from './core/BondedForce.js';
+export { Force }              from './force/Force.js';
+export { BondedForce }        from './force/BondedForce.js';
 
 // input
 export { createSystem }       from './input/createSystem.js';
@@ -35,6 +36,9 @@ export { HarmonicBondForce }  from './bond/HarmonicBondForce.js';
 export { FENEBondForce }      from './bond/FENEBondForce.js';
 export { HarmonicAngleForce } from './angle/HarmonicAngleForce.js';
 
+// constrain
+export { GroupRecenter }      from './constrain/GroupRecenter.js';
+
 // fix
 export { ThermalForce }       from './fix/ThermalForce.js';
 export { BerendsenForce }     from './fix/BerendsenForce.js';
@@ -42,7 +46,7 @@ export { AndersenForce }      from './fix/AndersenForce.js';
 export { NoseHooverForce }    from './fix/NoseHooverForce.js';
 export { ConstantPotential }  from './fix/ConstantPotential.js';
 export { FiniteFieldForce }   from './fix/FiniteFieldForce.js';
-export { GroupRecenter }      from './fix/GroupRecenter.js';
+
 export { GravityForce }       from './fix/GravityForce.js';
 export { MouseForce }         from './fix/MouseForce.js';
 export { MouseLJForce }       from './fix/MouseLJForce.js';

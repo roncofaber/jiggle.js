@@ -1,6 +1,7 @@
 import { pairKey, normalizePairs } from '../utils/mixingRules.js';
 import { CellGrid }                from '../utils/CellGrid.js';
 import { SpecialPairs }            from '../core/SpecialPairs.js';
+import { Force } from '../force/Force.js';
 
 // The shared engine of the species pair styles: a table of per-pair entries built from species coefficients, a
 // mixing rule and explicit pairs, a cell list (or a Verlet list with skin > 0), and special-pair weights. A style
@@ -9,8 +10,9 @@ import { SpecialPairs }            from '../core/SpecialPairs.js';
 // With indexed: true both also get the atoms' indices (entry, r2, i, j), so a style can read per-atom values
 // (store.properties), fetching the arrays in an apply/potentialEnergy override before calling super since growing
 // the store replaces them; the indices are opt-in because passing them slows the cell-list loop by a few percent.
-export class PairForce {
+export class PairForce extends Force {
     constructor({ species = {}, overrides = {}, mix, cutoff, entry, skin = 0, indexed = false }) {
+        super();
         if (!Number.isFinite(skin) || skin < 0) throw new RangeError('skin must be finite and non-negative');
         const names = Object.keys(species);
         const n     = names.length;

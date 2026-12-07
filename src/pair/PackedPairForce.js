@@ -1,4 +1,5 @@
 import { ljMix } from '../utils/mixingRules.js';
+import { Force } from '../force/Force.js';
 
 const CELLS = 2;
 
@@ -15,8 +16,9 @@ const CELLS = 2;
 // With a boundary periodic in x, x is handled like y (unwrapped, per-pair shift). With a kernel that has
 // exclusion tables (EwaldKernel), same-molecule pairs get its correction every step, since the reciprocal
 // sum includes them.
-export class PackedPairForce {
+export class PackedPairForce extends Force {
     constructor({ kernel, ljCutoff, skin = 2.0, shellEvery = 1, ljType, ljTypes, ljPairs = [], molId, alwaysCharged, anchored }) {
+        super();
         this.k = kernel;
         this.rcC = kernel.rc;
         this.rcL = ljCutoff;

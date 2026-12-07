@@ -1,10 +1,13 @@
+import { Force } from '../force/Force.js';
+
 // Uniform electric field along +x (kcal/(mol A e)) on every charge, as LAMMPS fix efield; with a box periodic
 // in x it applies a potential drop field * width across the cell (finite-field method, Dufils et al., PRL 123,
 // 195501, 2019). The energy -field * sum q (x + shift) uses shift to unwrap bodies that straddle the x boundary
 // (the scene's left gold half gets +width), so the sawtooth of -field * x lies where no charge crosses.
 // probe ({ x, y, q }), if given, is a charge outside the store; its force is added to probe.fx.
-export class FiniteFieldForce {
+export class FiniteFieldForce extends Force {
     constructor({ field = 0, shift = null, probe = null } = {}) {
+        super();
         if (!Number.isFinite(field)) throw new RangeError('field must be finite');
         this.field = field;
         this.shift = shift;

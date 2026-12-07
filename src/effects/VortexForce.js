@@ -1,7 +1,10 @@
+import { Force } from '../force/Force.js';
+
 // Tangential (curl) force around a fixed centre - produces swirling without attraction.
 // Positive strength = counterclockwise; negative = clockwise.
-export class VortexForce {
+export class VortexForce extends Force {
     constructor({ x = 0, y = 0, strength = 0.05, falloff = 1, minDist = 10 } = {}) {
+        super();
         this.x        = x;
         this.y        = y;
         this.strength = strength;

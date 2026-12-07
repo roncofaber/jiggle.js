@@ -1,7 +1,10 @@
+import { Force } from '../force/Force.js';
+
 // LJ interaction between the cursor (virtual particle) and all real particles.
 // Particles within sigma*cutoffMult are attracted; those closer than ~1.12*sigma are repelled.
-export class MouseLJForce {
+export class MouseLJForce extends Force {
     constructor({ epsilon = 0.002, sigma = 50, cutoffMult = 2.5 } = {}) {
+        super();
         this.epsilon    = epsilon;
         this.sigma      = sigma;
         this.cutoffMult = cutoffMult;

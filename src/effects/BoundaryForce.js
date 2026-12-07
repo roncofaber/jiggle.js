@@ -2,9 +2,11 @@
 // Particles feel no force beyond `margin` (Å) from a wall; force grows as a
 // power law reaching `strength` (Å/fs²) at the wall itself.
 import { FORCE_CONV } from '../utils/units.js';
+import { Force } from '../force/Force.js';
 
-export class BoundaryForce {
+export class BoundaryForce extends Force {
     constructor({ margin = 30, strength = 0.05, power = 2 } = {}) {
+        super();
         this.margin   = margin;   // Å
         this.strength = strength; // Å/fs² at wall (acceleration)
         this.power    = power;

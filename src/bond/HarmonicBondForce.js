@@ -1,4 +1,4 @@
-import { BondedForce } from '../core/BondedForce.js';
+import { BondedForce } from '../force/BondedForce.js';
 
 // Harmonic bonds, E = K (r - r0)^2 as LAMMPS bond_style harmonic (K holds the 1/2). bonds: [{ i, j, K, r0 }].
 export class HarmonicBondForce extends BondedForce {

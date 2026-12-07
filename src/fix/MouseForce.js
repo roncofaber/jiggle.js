@@ -1,10 +1,13 @@
+import { Force } from '../force/Force.js';
+
 // Cursor interaction: linearly-decaying repulsion, plus an optional
 // "stirring" drag that relaxes nearby particles toward the cursor's velocity.
 // The drag is an exact exponential relaxation (like the OU thermostat), so it
 // is stable at any strength, and a stationary cursor damps local motion the
 // way a finger in water does.
-export class MouseForce {
+export class MouseForce extends Force {
     constructor({ dist = 120, strength = 0.06, drag = 0, dragMax = 0.1, dragThreshold = 0.05 } = {}) {
+        super();
         this.dist     = dist;
         this.strength = strength;
         this.drag     = drag;           // relaxation rate in 1/fs; 0 disables stirring

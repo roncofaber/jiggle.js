@@ -1,11 +1,13 @@
 import { SpecialPairs } from '../core/SpecialPairs.js';
+import { Force } from '../force/Force.js';
 
 // Real-space Coulomb pairs within kernel.rc for any Simulation, through a cell list and the boundary's minimum
 // image (needs rc below half of each periodic box length). exclude(i, j) marks pairs left out of the real-space
 // sum; with a kernel that has exclusion tables (EwaldKernel) they get its correction instead, which assumes
 // excluded pairs lie within rc of each other, as atoms of one molecule do.
-export class CoulombPairForce {
+export class CoulombPairForce extends Force {
     constructor({ kernel, exclude = null }) {
+        super();
         this.kernel = kernel;
         this.exclude = exclude;
         this._head = null;

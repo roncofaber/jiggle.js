@@ -1,8 +1,10 @@
 import { CellGrid } from '../utils/CellGrid.js';
+import { Force } from '../force/Force.js';
 
 // Pairwise soft repulsion between all particles
-export class RepulsionForce {
+export class RepulsionForce extends Force {
     constructor({ dist = 45, strength = 0.06, minDistFrac = 0.05 } = {}) {
+        super();
         this.dist        = dist;
         this.strength    = strength;
         this.minDistFrac = minDistFrac;

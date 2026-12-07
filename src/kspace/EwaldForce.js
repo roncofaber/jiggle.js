@@ -1,12 +1,14 @@
 import { greens, backgroundEnergy, kCutoff, checkPeriodicBox } from './ewald2d.js';
+import { Force } from '../force/Force.js';
 
 const TWO_PI = 2 * Math.PI;
 
 // Reciprocal, self and background terms of the quasi-2D Ewald sum by direct summation over k-vectors, the
 // reference solver (cost N times the number of k-vectors). The real-space part is a pair force with the same
 // EwaldKernel. kernel.probe ({ x, y, q }), if set, is a charge outside the store; its force is added to probe.fx, probe.fy.
-export class EwaldForce {
+export class EwaldForce extends Force {
     constructor({ kernel, accuracy = kernel.accuracy ?? 1e-5 }) {
+        super();
         if (!Number.isFinite(accuracy) || accuracy <= 0 || accuracy >= 1) throw new RangeError('accuracy must be in (0, 1)');
         this.kernel = kernel;
         this.accuracy = accuracy;

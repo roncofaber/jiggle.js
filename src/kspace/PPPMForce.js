@@ -1,5 +1,6 @@
 import { greens, backgroundEnergy, kCutoff, checkPeriodicBox, reciprocalPairTable } from './ewald2d.js';
 import { fft2d } from '../utils/fft.js';
+import { Force } from '../force/Force.js';
 
 const TWO_PI = 2 * Math.PI;
 const ALIASES = 2;
@@ -14,8 +15,9 @@ const signed = (i, n) => (i < n / 2 ? i : i - n);
 // same weights to interpolate the mesh field back, so total momentum is conserved. Accuracy is the RMS force
 // error relative to the force between two unit charges 1 A apart, as LAMMPS: by default the mesh is the coarsest
 // power-of-two mesh, refined along the coarser spacing, whose Hockney-Eastwood error estimate meets it.
-export class PPPMForce {
+export class PPPMForce extends Force {
     constructor({ kernel, accuracy = 1e-5, order = 5, mesh = null }) {
+        super();
         if (!Number.isFinite(accuracy) || accuracy <= 0 || accuracy >= 1) throw new RangeError('accuracy must be in (0, 1)');
         if (!Number.isInteger(order) || order < 2 || order > 7) throw new RangeError('order must be an integer from 2 to 7');
         if (mesh !== null && !(Array.isArray(mesh) && mesh.length === 2)) throw new RangeError('mesh must be [mx, my] or null');

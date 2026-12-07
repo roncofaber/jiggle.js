@@ -1,6 +1,7 @@
 import { KB } from '../utils/units.js';
 import { createRng } from '../utils/random.js';
 import { reciprocalPairTable } from '../kspace/ewald2d.js';
+import { Force } from '../force/Force.js';
 
 const MODES = ['potential', 'charge', 'thermo'];
 
@@ -17,10 +18,11 @@ const MODES = ['potential', 'charge', 'thermo'];
 // variable (LAMMPS fix electrode ffield), and the potential difference is E times the box width. Mode 'charge' is
 // not offered under the field: solving E for a fixed left charge lets the field source do work E dM (in this planar
 // geometry the total dipole M does not follow W Q), and holding M instead does not hold the electrode charge.
-export class ConstantPotential {
+export class ConstantPotential extends Force {
     constructor({ coulomb, left, right, potential = 0, every = 1, tolerance = 1e-6,
                   maxIterations = 200, selfRadius = 1.0, sites = 'surface', planeLeft, planeRight, invertEvery = 0,
                   mode = 'potential', charge = 0, temperature = 300, thermoTau = 100, rng = createRng(), kspace = null, field = null }) {
+        super();
         if (!MODES.includes(mode)) throw new RangeError(`Unknown constant-potential mode: ${mode}`);
         if (!Number.isFinite(charge)) throw new RangeError('charge must be finite');
         if (!Number.isFinite(thermoTau) || thermoTau <= 0) throw new RangeError('thermoTau must be finite and positive');

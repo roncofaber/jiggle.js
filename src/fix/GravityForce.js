@@ -2,9 +2,11 @@
 // Internally scales to kcal/(mol·Å) via FORCE_CONV so the BAOAB integrator
 // produces the correct acceleration regardless of particle mass.
 import { FORCE_CONV } from '../utils/units.js';
+import { Force } from '../force/Force.js';
 
-export class GravityForce {
+export class GravityForce extends Force {
     constructor({ gx = 0, gy = 0 } = {}) {
+        super();
         this.gx = gx; // Å/fs²
         this.gy = gy; // Å/fs²
     }

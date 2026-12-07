@@ -1,4 +1,4 @@
-import { BondedForce } from '../core/BondedForce.js';
+import { BondedForce } from '../force/BondedForce.js';
 
 // Harmonic angles, E = K (theta - theta0)^2 as LAMMPS angle_style harmonic, theta0 in radians and j the vertex.
 // angles: [{ i, j, k, K, theta0 }].

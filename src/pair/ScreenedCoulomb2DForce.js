@@ -1,9 +1,11 @@
 import { besselK0, besselK1 } from '../utils/bessel.js';
+import { Force } from '../force/Force.js';
 
 // 2D screened Coulomb: U = C qi qj K0(r/lambda), shifted-force at rc.
 // Force/r is tabulated against r^2, so the pair loop has no sqrt or Bessel call.
-export class ScreenedCoulomb2DForce {
+export class ScreenedCoulomb2DForce extends Force {
     constructor({ coupling, lambda, rcMult = 4, rMin = 1.5, tableSize = 4096 }) {
+        super();
         this.C      = coupling;
         this.lambda = lambda;
         this.rc     = rcMult * lambda;

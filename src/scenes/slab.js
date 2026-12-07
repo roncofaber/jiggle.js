@@ -1,6 +1,6 @@
 // Electrode code shared by the slab scenes (createWaterSlab, createElectrodeSlab): force-field checks, gold layers,
 // fluid placement, electrode modes and charge control.
-import { GroupRecenter } from '../fix/GroupRecenter.js';
+import { GroupRecenter } from '../constrain/GroupRecenter.js';
 import { resolvePairs }  from '../utils/mixingRules.js';
 import { finite, oneOf, positiveInt } from '../utils/validate.js';
 
