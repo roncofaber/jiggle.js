@@ -270,7 +270,7 @@ export function createSystem(input = {}) {
         for (const name of [f.params.left, f.params.right]) for (const i of sim.groups.get(name)?.indices ?? []) build.charged[i] = 1;
     }
     Object.assign(build, { molecules, weights, bonded: !!terms.bond?.entries.length });
-    sim.topology.weights = { lj: [...weights.lj], coul: [...weights.coul] };
+    sim.topology._setWeights('createSystem special', weights);
     const weighted = (build.bonded || molecules.length > 0) && (molecules.length > 0 || [...weights.lj, ...weights.coul].some(w => w !== 1));
     const pairForces = addPair(sim, pair, pairSpec, species, pairs, neighbor, weighted, build);
     defineSpecies(sim.topology, pairSpec, input.forceField);

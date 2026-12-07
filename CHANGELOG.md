@@ -17,7 +17,7 @@
 - A species defined with `topology.defineSpecies` in a `createSystem` system pairs as if it had been in `forceField`: the pair style makes its forces again and they take the new type tables (`adoptTypes`); a species the style cannot take throws.
 - Bond and angle style `check(coeffs, where)`, run on `forceField` types and on `defineBondType` and `defineAngleType`.
 - `topology.setSpecies` sets the atom's drawn radius as `createSystem` does; `setCharge` refuses a nonzero charge under a pair style without Coulomb; terms of a kind whose `createSystem` force keeps its own list (`force.topology` is not the topology) cannot be added or removed during a run.
-- `topology.weights` is checked and frozen when assigned, which advances `specialVersion`.
+- `topology.weights` is checked and frozen when assigned, which starts a new epoch; refused inside a transaction.
 - Topology queries `level(i, j)` (without compiling `special()`), `speciesOf(i)`, `rigidAtoms`, `typeNames(kind)`, `typeIndex(kind, name)` and `coefficientNames(kind)`, which the bonded forces, SHAKE and the pair forces now read.
 - `TermTable` takes any arity of at least 2, matching a term in order or reversed.
 - `RigidBodySet({ name })`, set by `createSystem` to the template's name, which errors about a body name with its set.

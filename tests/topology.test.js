@@ -121,6 +121,12 @@ test('a transaction rolls back exactly, also after a command threw', () => {
     top.removeBond(0, 1);
     assert.equal(top.version, versions.version + 2);
     assert.deepEqual(top.terms('bond', 1), [{ type: 'AA', atoms: [1, 2] }]);
+    sim.computeForces();
+    const added = top.begin();
+    added.setCharge(0, 0.1);
+    sim.addForce(new HarmonicBondForce({ topology: top }));
+    added.rollback();
+    assert.equal(sim._forcesStale, true, 'a force added during the transaction still needs the forces computed');
 });
 
 test('bond types and species convert coefficients from the units style', () => {
@@ -240,7 +246,13 @@ test('bonded exclusions in lj/sf/coul/dsf match the input-built system', () => {
     // Weights are checked when set, frozen, and checked again by the force that needs 0 or 1.
     assert.throws(() => { a.topology.weights = { lj: [0, 0, 2], coul: [0, 0, 0] }; }, /^RangeError: topology\.weights lj: special weights must be three numbers from 0 to 1/);
     assert.throws(() => { a.topology.weights.lj[0] = 1; }, TypeError);
+    const tx = a.topology.begin();
+    assert.throws(() => { a.topology.weights = { lj: [0, 0, 1], coul: [0, 0, 1] }; }, /^RangeError: topology\.weights: a transaction is open/);
+    tx.rollback();
+    a.computeForces();
+    const epoch = a.ledger.epoch;
     a.topology.weights = { lj: [0, 0, 0.5], coul: [0, 0, 0.5] };
+    assert.deepEqual([a.ledger.epoch, a._forcesStale], [epoch + 1, true], 'a weight change is a new epoch and stales the forces');
     assert.throws(() => a.energy(), /^RangeError: PackedPairForce: special lj weights must be 0 or 1/);
 });
 
@@ -489,4 +501,9 @@ test('a constrained bond added in an energy commit under Nose-Hoover chains keep
     sim.topology.edit(tx => tx.addBond('C', 0, 1), { energy: true });
     for (let k = 0; k < 5; k++) sim.step();
     assert.ok(Math.abs(sim.energy().conserved - before) < 1e-4, `conserved ${sim.energy().conserved}, before ${before}`);
+    // A plain commit starts a new epoch whose baseline already holds the reservoir at the new degrees of freedom.
+    sim.topology.removeBond(0, 1);
+    const start = sim.energy().conserved;
+    for (let k = 0; k < 5; k++) sim.step();
+    assert.ok(Math.abs(sim.energy().conserved - start) < 1e-4, `conserved ${sim.energy().conserved}, epoch start ${start}`);
 });

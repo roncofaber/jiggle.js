@@ -47,6 +47,7 @@ export class Simulation {
         this.zeroCOMVelocity = false; // subtract COM drift every step (only meaningful without periodic boundaries)
         this._forcesStale    = true;
         this._forceEvaluations = 0;
+        this._staleMarks     = 0;
         this._userSets       = [];
         this._atoms          = null;
         this._topologyStale  = true;
@@ -142,7 +143,7 @@ export class Simulation {
         this._refuseInTransaction('addParticle');
         this.store.add(descriptor);
         this.topology._syncIds();
-        this._forcesStale = true;
+        this._markForcesStale();
         this._topologyStale = true;
         return this;
     }
@@ -176,7 +177,7 @@ export class Simulation {
         for (const g of this.groups.values()) g.onRemove(index, last);
         this.store.remove(index);
         this.topology._renumber(last, index, id);
-        this._forcesStale = true;
+        this._markForcesStale();
         this._topologyStale = true;
         return this;
     }
@@ -186,7 +187,7 @@ export class Simulation {
     addSet(set) {
         this._userSets.push(set);
         this._topologyStale = true;
-        this._forcesStale = true;
+        this._markForcesStale();
         return this;
     }
 
@@ -215,6 +216,13 @@ export class Simulation {
         this.groups.set(name, new Group(name, indices));
         this.topologyVersion++;
         return this;
+    }
+
+    // Forces must be computed again before the next kick; counted, so that a topology rollback keeps a mark made while
+    // its transaction was open.
+    _markForcesStale() {
+        this._forcesStale = true;
+        this._staleMarks++;
     }
 
     // Also advances topologyVersion at once, so that what is compiled from the atoms (a renderer's marks) follows an
@@ -293,13 +301,13 @@ export class Simulation {
     addForce(force) {
         force.attach?.(this);
         this.forces.push(force);
-        this._forcesStale = true;
+        this._markForcesStale();
         return this;
     }
 
     removeForce(force) {
         this.forces = this.forces.filter(f => f !== force);
-        this._forcesStale = true;
+        this._markForcesStale();
         return this;
     }
 

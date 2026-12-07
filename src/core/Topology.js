@@ -34,15 +34,26 @@ export class Topology {
         this._rigidAtoms    = 0;
         this._snapshot      = null;
         this._compiled      = { version: -1, count: -1 };
-        this.weights        = { lj: [0, 0, 0], coul: [0, 0, 0] };
+        this._setWeights('topology.weights', { lj: [0, 0, 0], coul: [0, 0, 0] });
     }
 
     // The special weights { lj, coul } of levels 1 to 3, checked and frozen when set; a change advances specialVersion,
     // so that the forces that cache them (PackedPairForce) read them again.
     get weights() { return this._weights; }
 
+    // A change during a run is a discrete change of the Hamiltonian: a new epoch, as LAMMPS allows special_bonds only
+    // between runs, and not part of a transaction, which could not undo it.
     set weights(w) {
-        const where = 'topology.weights';
+        const where = 'topology.weights', sim = this.sim;
+        if (this._tx) throw new RangeError(`${where}: a transaction is open; change the special weights outside it`);
+        this._setWeights(where, w);
+        sim.markTopologyStale();
+        sim._markForcesStale();
+        sim.ledger.bump();
+    }
+
+    // The builders' path (the constructor, createSystem), before the run starts.
+    _setWeights(where, w) {
         if (!w || typeof w !== 'object') throw new RangeError(`${where}: must be { lj, coul }`);
         rejectUnknown(where, w, ['lj', 'coul']);
         const next = Object.freeze({
@@ -354,7 +365,7 @@ class Transaction {
         this._solvers = sim.forces.filter(f => typeof f.resolve === 'function' && f.enabled !== false);
         this._electrodes = this._solvers.map(s => ({ charge: Float64Array.from(s.gold, i => charge[i]), field: s.field?.field }));
         this._states = energy ? this._solvers.map(s => s.saveState?.() ?? null) : null;
-        this._forces = { stale: sim._forcesStale, evaluations: sim._forceEvaluations };
+        this._forces = { stale: sim._forcesStale, evaluations: sim._forceEvaluations, marks: sim._staleMarks };
         this._before = energy ? this._energy(true) : null;
     }
 
@@ -584,7 +595,13 @@ class Transaction {
             }
         }
         this._close();
-        if (!this._before) { if (this._undo.length) this._top._committed(); return; }
+        if (!this._before) {
+            if (!this._undo.length) return;
+            // The new epoch starts from the reservoirs at the new degrees of freedom.
+            for (const t of this._top.sim.thermostats) t.followDof?.(this._top.sim);
+            this._top._committed();
+            return;
+        }
         if (this._undo.length) this._top._committed({ epoch: false });
         const sim = this._top.sim;
         for (const t of sim.thermostats) t.followDof?.(sim);
@@ -619,9 +636,11 @@ class Transaction {
         this._close();
         for (let k = this._undo.length - 1; k >= 0; k--) this._undo[k]();
         const top = this._top, sim = top.sim, invalidated = this._restoreElectrodes();
-        // The forces of the state before begin() still hold unless they were evaluated since. Caches built while the
-        // transaction was open saw its edits. No new epoch: the state is the one before begin().
-        sim._forcesStale = this._forces.stale || invalidated || sim._forceEvaluations !== this._forces.evaluations;
+        // The forces of the state before begin() still hold unless they were evaluated since or something else (a force
+        // added) marked them stale. Caches built while the transaction was open saw its edits. No new epoch: the state is
+        // the one before begin().
+        const f = this._forces;
+        sim._forcesStale = f.stale || invalidated || sim._forceEvaluations !== f.evaluations || sim._staleMarks !== f.marks;
         if (!this._undo.length) return;
         top.version++;
         if (this._atomsChanged) top.speciesVersion++;

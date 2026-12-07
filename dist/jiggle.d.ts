@@ -1261,7 +1261,7 @@ export interface TopologyEnergyTransaction extends TopologyTransaction {
 export class Topology {
     readonly sim: Simulation;
     tables: { bond: TermTable; angle: TermTable };
-    /** Weights of the 1-2, 1-3 and 1-4 pairs, as LAMMPS special_bonds; assigning checks and freezes them and advances specialVersion. */
+    /** Weights of the 1-2, 1-3 and 1-4 pairs, as LAMMPS special_bonds; assigning checks and freezes them, advances specialVersion and starts a new ledger epoch, and throws while a transaction is open. */
     get weights(): { readonly lj: readonly number[]; readonly coul: readonly number[] };
     set weights(w: { lj: number[]; coul: number[] });
     /** Advances once per committed or rolled-back transaction. */

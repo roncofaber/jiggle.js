@@ -189,7 +189,7 @@ Built with an explicit list, a bonded force keeps a private table, and its field
 | `topology.tables.bond`, `.angle` | `TermTable`s |
 | `topology.coefficients(kind)` | One `Float64Array` row of coefficients per type, in internal units, in the order of the style's `coeffs` |
 | `topology.special()` | The `SpecialPairs` snapshot with `level(i, j)`: 1 to 3 along the bonds (all bond types, shaken ones too, through rigid bodies), 4 within one rigid body, 0 otherwise; `null` with no bonds and no bodies. Recompiled when `specialVersion` or the atom count changes |
-| `topology.weights` | `{ lj, coul }`, three weights each for levels 1 to 3 (the `special` input); level 4 is always left out. Assigning a new one checks and freezes it and advances `specialVersion` |
+| `topology.weights` | `{ lj, coul }`, three weights each for levels 1 to 3 (the `special` input); level 4 is always left out. Assigning a new one checks and freezes it, advances `specialVersion` and starts a new ledger epoch; refused while a transaction is open |
 | `topology.version`, `specialVersion`, `speciesVersion` | Counters to watch in a cache: `version` once per committed or rolled-back transaction, `specialVersion` when special levels change, `speciesVersion` on `defineSpecies`, `setSpecies` and `setCharge`; the last two at the command, inside a transaction too |
 | `topology.indexOf(id)` | The index of the atom with that `store.id`, -1 if it was removed |
 | `topology.defineStyle(kind, spec)` | Sets the bond, angle or pair style the types and species are checked against; createSystem does it, and a hand-built system does it before `defineBondType` or `defineSpecies` |
