@@ -652,7 +652,7 @@ class Transaction {
     }
 
     _project() {
-        const sim = this._top.sim, holonomic = sim.constraints.filter(c => c.holonomic);
+        const sim = this._top.sim, holonomic = sim._holonomic();
         if (!holonomic.length) return;
         const store = sim.store, keys = ['x', 'y', 'vx', 'vy'], kept = keys.map(k => store[k].slice(0, store.count));
         const put = () => keys.forEach((k, n) => store[k].set(kept[n]));

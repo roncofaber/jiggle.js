@@ -5,6 +5,25 @@ import { wrapCoordinate } from '../boundary/wrap.js';
 const grow = (a, n) => { const b = new a.constructor(n); b.set(a); return b; };
 const BODY_FIELDS = ['x', 'y', 'theta', 'vx', 'vy', 'omega', 'fx', 'fy', 'torque', 'cos', 'sin', 'mass', 'inertia', 'imageX', 'imageY'];
 
+// afterDrift's loop: compiled as a method, V8 kept boxing one double per body (18 KB per hero step).
+function placeMembers(set, store, H, wrapY) {
+    const { x: bx, y: by, theta, cos, sin, dx, dy, members, imageY: bodyImageY } = set, t = set.template.length, n = set.count;
+    const { x, y, imageY } = store;
+    for (let b = 0; b < n; b++) {
+        const c = Math.cos(theta[b]), s = Math.sin(theta[b]);
+        cos[b] = c; sin[b] = s;
+        const X = bx[b], Y = by[b], iy = bodyImageY[b], base = b * t;
+        for (let p = 0; p < t; p++) {
+            const i = members[base + p];
+            x[i] = X + c * dx[p] - s * dy[p];
+            const v = Y + s * dx[p] + c * dy[p];
+            if (!wrapY || (v >= 0 && v < H)) { y[i] = v; imageY[i] = iy; continue; }
+            y[i] = wrapCoordinate(v, H);
+            imageY[i] = iy + Math.round((v - y[i]) / H);
+        }
+    }
+}
+
 // Planar rigid bodies, as HOOMD's central-particle bodies: each body is a centre (x, y), an angle theta and their
 // velocities, with members stored as fixed atoms (store.body = the body index) at body-frame offsets (dx, dy) from the
 // centre of mass. Members feel the forces; the set sums them into a force and torque on each body, integrates the
@@ -205,21 +224,7 @@ export class RigidBodySet extends IntegrableSet {
     // periodic in y, and a member wrapped apart from its body counts that wrap in its imageY; x never wraps (it stays
     // continuous with the body, whose imageX the members share).
     afterDrift(sim) {
-        const { x: bx, y: by, theta, cos, sin, dx, dy, members, imageY: bodyImageY } = this, t = this.template.length;
-        const { x, y, imageY } = sim.store, H = sim.height, wrapY = sim.boundary.periodicY;
-        for (let b = 0; b < this.count; b++) {
-            const c = Math.cos(theta[b]), s = Math.sin(theta[b]);
-            cos[b] = c; sin[b] = s;
-            const X = bx[b], Y = by[b], iy = bodyImageY[b], base = b * t;
-            for (let p = 0; p < t; p++) {
-                const i = members[base + p];
-                x[i] = X + c * dx[p] - s * dy[p];
-                const v = Y + s * dx[p] + c * dy[p];
-                if (!wrapY || (v >= 0 && v < H)) { y[i] = v; imageY[i] = iy; continue; }
-                y[i] = wrapCoordinate(v, H);
-                imageY[i] = iy + Math.round((v - y[i]) / H);
-            }
-        }
+        placeMembers(this, sim.store, sim.height, sim.boundary.periodicY);
     }
 
     gatherForces(sim) {

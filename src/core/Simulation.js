@@ -12,6 +12,7 @@ import { AtomSet }           from '../integrate/AtomSet.js';
 import { BAOABIntegrator }   from '../integrate/BAOABIntegrator.js';
 import { LangevinThermostat } from '../thermostat/LangevinThermostat.js';
 
+const NONE = Object.freeze([]);
 const SIM_OPTIONS = ['count', 'width', 'height', 'boundary', 'maxSpeed', 'dt', 'rng', 'units', 'integrator'];
 const MIXTURE_OPTIONS = ['width', 'height', 'boundary', 'dt', 'maxSpeed', 'rng'];
 const MIXTURE_GROUP = ['species', 'count', 'radius', 'radiusMin', 'radiusMax', 'radiusSampler', 'mass'];
@@ -238,8 +239,9 @@ export class Simulation {
     // boundary removes atoms.
     refresh() {
         const store = this.store;
+        const user = this._userSets;
         let sets = 0;
-        for (const s of this._userSets) sets += s.version;
+        for (let k = 0; k < user.length; k++) sets += user[k].version;
         if (!this._topologyStale && this._seen.count === store.count && this._seen.vx === store.vx && this._seen.sets === sets) return;
         const owned = new Uint8Array(store.count);
         for (const set of this._userSets) for (let i = 0; i < store.count; i++) if (set.owns(i)) owned[i] = 1;
@@ -261,12 +263,14 @@ export class Simulation {
 
     computeForces(context = {}) {
         this.store.resetForces();
-        for (const force of this.forces) {
+        const { forces, sets } = this, post = this.hooks.postForce;
+        for (let k = 0; k < forces.length; k++) {
+            const force = forces[k];
             if (force.enabled === false || force.isLangevin) continue;
             force.apply(this.store, this, context);
         }
-        for (const hook of this.hooks.postForce) hook(this);
-        for (const set of this.sets) set.gatherForces(this);
+        for (let k = 0; k < post.length; k++) post[k](this);
+        for (let k = 0; k < sets.length; k++) sets[k].gatherForces(this);
         this._forcesStale = false;
         this._forceEvaluations++;
     }
@@ -404,8 +408,11 @@ export class Simulation {
 
     // Removes the velocity components the holonomic constraints forbid; thermostats call it after acting.
     projectVelocities() {
-        jointly(this.constraints.filter(c => c.holonomic), c => c.velocities(this));
+        const holonomic = this._holonomic();
+        if (holonomic.length) jointly(holonomic, c => c.velocities(this));
     }
+
+    _holonomic() { return this.constraints.length ? this.constraints.filter(c => c.holonomic) : NONE; }
 
     // Instantaneous temperature from 2D equipartition, KE = dof kBT / 2, in the units style (K for real).
     // KE is in amu·(Å/fs)²; kB in those units = KB * FORCE_CONV.

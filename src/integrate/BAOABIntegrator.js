@@ -15,31 +15,36 @@ export class BAOABIntegrator extends Integrator {
     step(sim) {
         sim.refresh();
         if (sim._forcesStale) sim.computeForces();
-        const h = 0.5 * sim.dt, holonomic = sim.constraints.filter(c => c.holonomic);
+        const h = 0.5 * sim.dt, holonomic = sim._holonomic();
         this.kick(sim, h, holonomic);
         this.drift(sim, h, holonomic);
         this.thermostats(sim);
         this.drift(sim, h, holonomic);
-        for (const set of sim.sets) set.wrap(sim);
+        let sets = sim.sets;
+        for (let k = 0; k < sets.length; k++) sets[k].wrap(sim);
         if (sim.boundary.filterParticles) {
             sim.boundary.filterParticles(sim.store, sim);
             sim.refresh();
+            sets = sim.sets;
         }
-        for (const c of sim.constraints) if (!c.holonomic) c.adjust(sim);
-        for (const set of sim.sets) set.afterDrift(sim);
-        for (const f of sim.forces) if (f.enabled !== false && f.move) f.move(sim);
+        const { constraints, forces } = sim;
+        for (let k = 0; k < constraints.length; k++) if (!constraints[k].holonomic) constraints[k].adjust(sim);
+        for (let k = 0; k < sets.length; k++) sets[k].afterDrift(sim);
+        for (let k = 0; k < forces.length; k++) { const f = forces[k]; if (f.enabled !== false && f.move) f.move(sim); }
         sim.computeForces();
         this.kick(sim, h, holonomic);
-        for (const set of sim.sets) set.guard(sim);
-        for (const set of sim.sets) set.afterKick(sim);
+        for (let k = 0; k < sets.length; k++) sets[k].guard(sim);
+        for (let k = 0; k < sets.length; k++) sets[k].afterKick(sim);
         if (sim.zeroCOMVelocity) sim.removeDrift();
-        for (const hook of sim.hooks.endOfStep) hook(sim);
+        const end = sim.hooks.endOfStep;
+        for (let k = 0; k < end.length; k++) end[k](sim);
         sim.timeFs += sim.dt;
     }
 
     kick(sim, h, holonomic) {
-        for (const set of sim.sets) set.kick(h, sim);
-        jointly(holonomic, c => c.velocities(sim));
+        const sets = sim.sets;
+        for (let k = 0; k < sets.length; k++) sets[k].kick(h, sim);
+        if (holonomic.length) jointly(holonomic, c => c.velocities(sim));
     }
 
     drift(sim, h, holonomic) {
@@ -51,13 +56,15 @@ export class BAOABIntegrator extends Integrator {
             this._ref.y.set(y.subarray(0, count));
             ref = this._ref;
         }
-        for (const set of sim.sets) set.drift(h, sim);
-        jointly(holonomic, c => c.positions(sim, ref, h));
+        const sets = sim.sets;
+        for (let k = 0; k < sets.length; k++) sets[k].drift(h, sim);
+        if (holonomic.length) jointly(holonomic, c => c.positions(sim, ref, h));
     }
 
     thermostats(sim) {
-        for (const t of sim.thermostats) t.run(sim);
+        const { thermostats, forces } = sim;
+        for (let k = 0; k < thermostats.length; k++) thermostats[k].run(sim);
         // Forces that act on velocities rather than add forces (FlockForce) run in the same slot
-        for (const f of sim.forces) if (f.enabled !== false && f.isLangevin) f.apply(sim.store, sim);
+        for (let k = 0; k < forces.length; k++) { const f = forces[k]; if (f.enabled !== false && f.isLangevin) f.apply(sim.store, sim); }
     }
 }
