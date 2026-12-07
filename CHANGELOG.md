@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.23.0]
 
 ### Changed
 - Breaking: thermostats are components added with `sim.addThermostat`, not forces: `ThermalForce`, `BerendsenForce`, `AndersenForce` and `NoseHooverForce` are removed in favour of `LangevinThermostat`, `BerendsenThermostat`, `AndersenThermostat` and `NoseHooverChainThermostat`; `isLangevin` now only marks velocity-acting effects (`FlockForce`).

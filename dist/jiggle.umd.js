@@ -24,6 +24,10 @@
             this.mass    = new Float64Array(capacity);
             this.charge  = new Float64Array(capacity);
             this.fixed   = new Uint8Array(capacity);
+            this.imageX  = new Int32Array(capacity);   // box lengths each atom has wrapped through, as LAMMPS image flags
+            this.imageY  = new Int32Array(capacity);
+            this.body    = new Int32Array(capacity).fill(-1);   // the rigid body an atom belongs to, -1 for none
+            this.kinematic = new Uint8Array(capacity);          // moved by code (KinematicSite), never integrated
             this.species = new Array(capacity).fill('');
             this.properties = {};
             this._props     = [];
@@ -55,6 +59,10 @@
             this.mass    = grow(this.mass);
             this.charge  = grow(this.charge);
             this.fixed   = grow(this.fixed);
+            this.imageX  = grow(this.imageX);
+            this.imageY  = grow(this.imageY);
+            this.body    = grow(this.body);
+            this.kinematic = grow(this.kinematic);
             for (const { name } of this._props) this.properties[name] = grow(this.properties[name]);
             this.species.length = cap2;
             this.species.fill('', this._cap);
@@ -75,6 +83,10 @@
             this.mass[i]    = mass;
             this.charge[i]  = charge;
             this.fixed[i]   = fixed;
+            this.imageX[i]  = 0;
+            this.imageY[i]  = 0;
+            this.body[i]    = -1;
+            this.kinematic[i] = 0;
             this.species[i] = species;
             for (const { name, value } of this._props) this.properties[name][i] = descriptor[name] ?? value;
             return i;
@@ -94,6 +106,10 @@
             this.mass[i]    = this.mass[last];
             this.charge[i]  = this.charge[last];
             this.fixed[i]   = this.fixed[last];
+            this.imageX[i]  = this.imageX[last];
+            this.imageY[i]  = this.imageY[last];
+            this.body[i]    = this.body[last];
+            this.kinematic[i] = this.kinematic[last];
             this.species[i] = this.species[last];
             for (const { name } of this._props) this.properties[name][i] = this.properties[name][last];
         }
@@ -113,9 +129,23 @@
             this._mi = new Float64Array(2);
         }
 
+        // Whether (x, y) is a position applyPosition leaves alone.
+        contains(x, y, sim) { return x >= 0 && x < sim.width && y >= 0 && y < sim.height; }
+
         applyPosition(store, i, sim) {
-            store.x[i] = ((store.x[i] % sim.width)  + sim.width)  % sim.width;
-            store.y[i] = ((store.y[i] % sim.height) + sim.height) % sim.height;
+            const x = store.x[i], y = store.y[i];
+            store.x[i] = ((x % sim.width)  + sim.width)  % sim.width;
+            store.y[i] = ((y % sim.height) + sim.height) % sim.height;
+            if (store.x[i] !== x) store.imageX[i] += Math.round((x - store.x[i]) / sim.width);
+            if (store.y[i] !== y) store.imageY[i] += Math.round((y - store.y[i]) / sim.height);
+        }
+
+        // A body centre: null when inside, else the folded point and the box lengths crossed.
+        wrapPoint(x, y, vx, vy, sim) {
+            const W = sim.width, H = sim.height;
+            if ((x >= 0 && x < W && y >= 0 && y < H) || !Number.isFinite(x + y)) return null;
+            const jumpX = Math.floor(x / W), y1 = ((y % H) + H) % H;
+            return { x: x - W * jumpX, y: y1, vx, vy, jumpX, jumpY: Math.round((y - y1) / H) };
         }
 
         // Returns a reused Float64Array - read immediately, do not store the reference.
@@ -250,15 +280,317 @@
         return positions;
     }
 
-    const SIM_OPTIONS = ['count', 'width', 'height', 'boundary', 'maxSpeed', 'dt', 'rng', 'units'];
+    // A named, ordered set of atom indices, as a LAMMPS group or a GROMACS index group. Thermostats, constraints and
+    // computes are scoped by group; removing an atom drops it and renames the last atom, which the store moved into its slot.
+    class Group {
+        constructor(name, indices) {
+            if (typeof name !== 'string' || !name) throw new RangeError('Group: name must be a non-empty string');
+            this.name = name;
+            this.indices = Int32Array.from(indices);
+            this._set = new Set(this.indices);
+        }
+
+        has(i) { return this._set.has(i); }
+
+        get size() { return this.indices.length; }
+
+        onRemove(index, last) {
+            const kept = [];
+            for (const i of this.indices) {
+                if (i === index) continue;
+                kept.push(i === last ? index : i);
+            }
+            this.indices = Int32Array.from(kept);
+            this._set = new Set(this.indices);
+        }
+    }
+
+    // What every constraint shares. A holonomic constraint fixes a function of positions: the integrator calls
+    // positions(sim, reference, h) after each drift of length h, with the positions before the drift, and velocities(sim)
+    // after each kick and each thermostat. A non-holonomic one (holonomic = false) is applied once a step by adjust(sim),
+    // after the drifts and before the forces. dof(group) is the number of degrees of freedom it removes among the atoms
+    // of group (all atoms when group is null).
+    class Constraint {
+        holonomic = true;
+
+        positions(sim, reference, h) {}
+
+        velocities(sim) {}
+
+        adjust(sim) {}
+
+        dof(group = null) { return 0; }
+
+        assertRemovable(index) {}
+
+        onRemove(index, last, store) {}
+    }
+
+    // The energy that crosses the system's boundary, so that kinetic + potential - heat - work + reservoir stays constant
+    // up to integration error: heat the thermostats exchanged, work done by sites moved by code, and the energy stored in
+    // deterministic thermostat reservoirs (Nose-Hoover chains). epoch counts discrete external changes (settings, a site
+    // appearing or growing), across which the conserved energy jumps. All in kcal/mol.
+    class EnergyLedger {
+        constructor() {
+            this.work = 0;
+            this.epoch = 0;
+            this._retiredHeat = 0;
+        }
+
+        bump() { this.epoch++; }
+
+        retire(thermostat) { this._retiredHeat += thermostat.heat; }
+
+        heat(thermostats) {
+            let h = this._retiredHeat;
+            for (const t of thermostats) h += t.heat;
+            return h;
+        }
+
+        reservoir(thermostats) {
+            let r = 0;
+            for (const t of thermostats) r += t.reservoir();
+            return r;
+        }
+    }
+
+    // Degrees of freedom the integrator moves. The integrator calls, per step: kick, drift, (thermostats on channels),
+    // drift, wrap, afterDrift (write member positions), forces, gatherForces, kick, guard, afterKick (write member
+    // velocities). A set owns its atoms: owns(i) is true for each, and nothing else integrates them.
+    class IntegrableSet {
+        kick(h, sim) { throw new Error(`${this.constructor.name} must implement kick`); }
+
+        drift(h, sim) { throw new Error(`${this.constructor.name} must implement drift`); }
+
+        wrap(sim) {}
+
+        afterDrift(sim) {}
+
+        gatherForces(sim) {}
+
+        guard(sim) {}
+
+        afterKick(sim) {}
+
+        channels() { return []; }
+
+        kinetic() {
+            let k = 0;
+            for (const c of this.channels()) k += c.kinetic();
+            return k;
+        }
+
+        initVelocities(kBT, rng) {}
+
+        owns(i) { return false; }
+
+        onRemove(index, last) {}
+    }
+
+    // One kind of velocity a thermostat can act on: entry k has its velocity components v[c][slot[k]], inertia
+    // mass[slot[k]], position x[slot[k]], y[slot[k]], and belongs to atom atom[k] (for groups). Atom translation, body
+    // translation and body rotation are channels; thermostats see channels, never sets, so every thermostat drives every set.
+    class Channel {
+        constructor({ name, slot, atom = slot, v, mass, x, y }) {
+            this.name = name;
+            this.slot = slot;
+            this.atom = atom;
+            this.v = v;
+            this.mass = mass;
+            this.x = x;
+            this.y = y;
+        }
+
+        get count() { return this.slot.length; }
+
+        get dof() { return this.slot.length * this.v.length; }
+
+        // In amu Å²/fs², the integrator's internal units.
+        kinetic() {
+            const { slot, v, mass } = this;
+            let k = 0;
+            for (let e = 0; e < slot.length; e++) {
+                const j = slot[e];
+                let s = 0;
+                for (let c = 0; c < v.length; c++) s += v[c][j] * v[c][j];
+                k += 0.5 * mass[j] * s;
+            }
+            return k;
+        }
+
+        // The entries whose atom passes keep(atom), as a new channel over the same arrays.
+        subset(keep) {
+            const slot = [], atom = [];
+            for (let e = 0; e < this.slot.length; e++) if (keep(this.atom[e])) { slot.push(this.slot[e]); atom.push(this.atom[e]); }
+            return new Channel({ name: this.name, slot: Int32Array.from(slot), atom: Int32Array.from(atom), v: this.v, mass: this.mass, x: this.x, y: this.y });
+        }
+    }
+
+    // Free atoms, integrated as point masses. The simulation builds one from every atom that is not fixed and not owned
+    // by another set, and rebuilds it whenever the topology changes.
+    class AtomSet extends IntegrableSet {
+        constructor(store, indices) {
+            super();
+            this.store = store;
+            this.indices = Int32Array.from(indices);
+            this._channel = null;
+        }
+
+        kick(h, sim) {
+            const { vx, vy, fx, fy, mass } = this.store, idx = this.indices, k = h * sim._fconv;
+            for (let n = 0; n < idx.length; n++) {
+                const i = idx[n];
+                vx[i] += k * fx[i] / mass[i];
+                vy[i] += k * fy[i] / mass[i];
+            }
+        }
+
+        drift(h) {
+            const { x, y, vx, vy } = this.store, idx = this.indices;
+            for (let n = 0; n < idx.length; n++) {
+                const i = idx[n];
+                x[i] += h * vx[i];
+                y[i] += h * vy[i];
+            }
+        }
+
+        // Only atoms that left the box go through the boundary: folding an inside position is not exact in floating point.
+        wrap(sim) {
+            const store = this.store, { x, y } = store, idx = this.indices, boundary = sim.boundary;
+            for (let n = 0; n < idx.length; n++) {
+                const i = idx[n];
+                if (!boundary.contains(x[i], y[i], sim)) boundary.applyPosition(store, i, sim);
+            }
+        }
+
+        guard(sim) {
+            const { vx, vy, fx, fy } = this.store, idx = this.indices, v2max = sim.maxSpeed * sim.maxSpeed;
+            for (let n = 0; n < idx.length; n++) {
+                const i = idx[n];
+                if (!Number.isFinite(vx[i]) || !Number.isFinite(vy[i])) {
+                    vx[i] = vy[i] = fx[i] = fy[i] = 0;
+                    sim.stats.speedCaps++;
+                    continue;
+                }
+                const s2 = vx[i] * vx[i] + vy[i] * vy[i];
+                if (s2 > v2max) {
+                    const f = sim.maxSpeed / Math.sqrt(s2);
+                    vx[i] *= f; vy[i] *= f;
+                    sim.stats.speedCaps++;
+                }
+            }
+        }
+
+        channels() {
+            const s = this.store;
+            if (!this._channel || this._channel.mass !== s.mass) {
+                this._channel = new Channel({ name: 'atoms', slot: this.indices, v: [s.vx, s.vy], mass: s.mass, x: s.x, y: s.y });
+            }
+            return [this._channel];
+        }
+
+        kinetic() {
+            const { vx, vy, mass } = this.store, idx = this.indices;
+            let k = 0;
+            for (let n = 0; n < idx.length; n++) {
+                const i = idx[n];
+                k += 0.5 * mass[i] * (vx[i] * vx[i] + vy[i] * vy[i]);
+            }
+            return k;
+        }
+
+        initVelocities(kBT, rng) {
+            const { vx, vy, mass } = this.store, idx = this.indices;
+            for (let n = 0; n < idx.length; n++) {
+                const i = idx[n], s = Math.sqrt(kBT / mass[i]);
+                vx[i] = s * rng.gaussian();
+                vy[i] = s * rng.gaussian();
+            }
+        }
+
+        owns(i) { return this.indices.includes(i); }
+    }
+
+    // The scheme that advances a simulation by one dt. Subclasses implement step(sim); the simulation holds the parts
+    // (sets, forces, thermostats, constraints, hooks) and the integrator decides when each runs.
+    class Integrator {
+        step(sim) { throw new Error(`${this.constructor.name} must implement step`); }
+    }
+
+    // BAOAB (Leimkuhler and Matthews), with constraints as in their constrained scheme (Proc. R. Soc. A 472, 20160138,
+    // 2016): half kick, half drift, thermostats, half drift, forces, half kick, with holonomic constraints projecting the
+    // positions after each drift and the velocities after each kick and thermostat. Positions are then wrapped through the
+    // boundary; non-holonomic constraints (recentring) act after that, then rigid sets write their members' positions and
+    // kinematic sites move, before the forces. Rigid sets write their members' velocities after the last kick.
+    class BAOABIntegrator extends Integrator {
+        constructor() {
+            super();
+            this._ref = { x: null, y: null };
+        }
+
+        step(sim) {
+            sim.refresh();
+            if (sim._forcesStale) sim.computeForces();
+            const h = 0.5 * sim.dt, holonomic = sim.constraints.filter(c => c.holonomic);
+            this.kick(sim, h, holonomic);
+            this.drift(sim, h, holonomic);
+            this.thermostats(sim);
+            this.drift(sim, h, holonomic);
+            for (const set of sim.sets) set.wrap(sim);
+            if (sim.boundary.filterParticles) {
+                sim.boundary.filterParticles(sim.store, sim);
+                sim.refresh();
+            }
+            for (const c of sim.constraints) if (!c.holonomic) c.adjust(sim);
+            for (const set of sim.sets) set.afterDrift(sim);
+            for (const f of sim.forces) if (f.enabled !== false && f.move) f.move(sim);
+            sim.computeForces();
+            this.kick(sim, h, holonomic);
+            for (const set of sim.sets) set.guard(sim);
+            for (const set of sim.sets) set.afterKick(sim);
+            if (sim.zeroCOMVelocity) sim.removeDrift();
+            for (const hook of sim.hooks.endOfStep) hook(sim);
+            sim.timeFs += sim.dt;
+        }
+
+        kick(sim, h, holonomic) {
+            for (const set of sim.sets) set.kick(h, sim);
+            for (const c of holonomic) c.velocities(sim);
+        }
+
+        drift(sim, h, holonomic) {
+            let ref = null;
+            if (holonomic.length) {
+                const { x, y, count } = sim.store;
+                if (!this._ref.x || this._ref.x.length < count) this._ref = { x: new Float64Array(x.length), y: new Float64Array(y.length) };
+                this._ref.x.set(x.subarray(0, count));
+                this._ref.y.set(y.subarray(0, count));
+                ref = this._ref;
+            }
+            for (const set of sim.sets) set.drift(h, sim);
+            for (const c of holonomic) c.positions(sim, ref, h);
+        }
+
+        thermostats(sim) {
+            for (const t of sim.thermostats) t.run(sim);
+            // Forces that act on velocities rather than add forces (FlockForce) run in the same slot
+            for (const f of sim.forces) if (f.enabled !== false && f.isLangevin) f.apply(sim.store, sim);
+        }
+    }
+
+    const SIM_OPTIONS = ['count', 'width', 'height', 'boundary', 'maxSpeed', 'dt', 'rng', 'units', 'integrator'];
     const MIXTURE_OPTIONS = ['width', 'height', 'boundary', 'dt', 'maxSpeed', 'rng'];
     const MIXTURE_GROUP = ['species', 'count', 'radius', 'radiusMin', 'radiusMax', 'radiusSampler', 'mass'];
 
 
+    // The state of a simulation and the parts that act on it: the atoms (store), the boundary, forces, integrable sets,
+    // thermostats, constraints, groups, hooks and the energy ledger. The integrator (BAOAB by default) owns the order in
+    // which the parts run; step() delegates to it. Atoms that are fixed or owned by another set are not integrated; every
+    // other atom belongs to a default AtomSet, rebuilt whenever the topology changes.
     class Simulation {
         constructor(options = {}) {
             rejectUnknown('Simulation', options, SIM_OPTIONS);
-            const { count = 0, width = 800, height = 600, boundary = new PeriodicBoundary(), maxSpeed = 50, dt = 1, rng = createRng(), units = 'real' } = options;
+            const { count = 0, width = 800, height = 600, boundary = new PeriodicBoundary(), maxSpeed = 50, dt = 1, rng = createRng(), units = 'real', integrator = new BAOABIntegrator() } = options;
             this.units           = createUnits(units); // the style energy() and temperature() report in; everything else is internal real
             this.rng             = rng;
             this.width           = width;
@@ -269,8 +601,21 @@
             this._fconv          = FORCE_CONV;
             this.forces          = [];
             this.constraints     = [];
+            this.thermostats     = [];
+            this.groups          = new Map();
+            this.hooks           = { postForce: [], endOfStep: [] };
+            this.ledger          = new EnergyLedger();
+            this.integrator      = integrator;
+            this.timeFs          = 0;
+            this.stats           = { speedCaps: 0, omegaCaps: 0, bodyResets: 0 };
+            this.sets            = [];
+            this.topologyVersion = 0;
             this.zeroCOMVelocity = false; // subtract COM drift every step (only meaningful without periodic boundaries)
             this._forcesStale    = true;
+            this._userSets       = [];
+            this._atoms          = null;
+            this._topologyStale  = true;
+            this._seen           = { count: -1, vx: null };
             this.store           = new ParticleStore(Math.max(count, 32));
             for (let i = 0; i < count; i++) this.store.add(this._mkDesc());
         }
@@ -360,6 +705,18 @@
         addParticle(descriptor) {
             this.store.add(descriptor);
             this._forcesStale = true;
+            this._topologyStale = true;
+            return this;
+        }
+
+        // Fixes or frees atom i (or each of an array of indices); a fixed atom keeps zero velocity and is not integrated.
+        setFixed(indices, on = true) {
+            const { fixed, vx, vy } = this.store;
+            for (const i of typeof indices === 'number' ? [indices] : indices) {
+                fixed[i] = on ? 1 : 0;
+                if (on) { vx[i] = 0; vy[i] = 0; }
+            }
+            this._topologyStale = true;
             return this;
         }
 
@@ -367,16 +724,116 @@
         removeParticle(index) {
             const last = this.store.count - 1;
             // Forces first: a bonded force refuses by throwing, before any constraint has renumbered its indices.
-            for (const f of this.forces) f.onRemove?.(index, last, this.store);
+            for (const part of [...this.forces, ...this.constraints, ...this._userSets]) part.assertRemovable?.(index);
             for (const c of this.constraints) c.onRemove?.(index, last, this.store);
+            for (const f of this.forces) f.onRemove?.(index, last, this.store);
+            for (const set of this._userSets) set.onRemove(index, last, this.store);
+            for (const g of this.groups.values()) g.onRemove(index, last);
             this.store.remove(index);
             this._forcesStale = true;
+            this._topologyStale = true;
             return this;
+        }
+
+        // ── Integrable sets, thermostats, groups and hooks ─────────────────
+
+        addSet(set) {
+            this._userSets.push(set);
+            this._topologyStale = true;
+            this._forcesStale = true;
+            return this;
+        }
+
+        addRigidBodies(set) {
+            return this.addSet(set);
+        }
+
+        removeSet(set) {
+            this._userSets = this._userSets.filter(s => s !== set);
+            this._topologyStale = true;
+            return this;
+        }
+
+        addThermostat(thermostat) {
+            this.thermostats.push(thermostat);
+            return this;
+        }
+
+        removeThermostat(thermostat) {
+            if (this.thermostats.includes(thermostat)) this.ledger.retire(thermostat);
+            this.thermostats = this.thermostats.filter(t => t !== thermostat);
+            return this;
+        }
+
+        addGroup(name, indices) {
+            const group = new Group(name, indices);
+            this.groups.set(name, group);
+            this.topologyVersion++;
+            return group;
+        }
+
+        markTopologyStale() {
+            this._topologyStale = true;
+            return this;
+        }
+
+        // Rebuilds the default atom set when the topology changed: atoms added, removed or fixed, sets added, or the store
+        // grown, and places the members of every other set. Integrators call it at the start of a step and after a
+        // boundary removes atoms.
+        refresh() {
+            const store = this.store;
+            if (!this._topologyStale && this._seen.count === store.count && this._seen.vx === store.vx) return;
+            const owned = new Uint8Array(store.count);
+            for (const set of this._userSets) for (let i = 0; i < store.count; i++) if (set.owns(i)) owned[i] = 1;
+            const free = [];
+            for (let i = 0; i < store.count; i++) if (!store.fixed[i] && !store.kinematic[i] && !owned[i]) free.push(i);
+            this._atoms = new AtomSet(store, free);
+            this.sets = [this._atoms, ...this._userSets];
+            // Bodies added since the last refresh have their members placed
+            for (const set of this._userSets) { set.afterDrift(this); set.afterKick(this); }
+            this._topologyStale = false;
+            this._seen = { count: store.count, vx: store.vx };
+            this.topologyVersion++;
+        }
+
+        computeForces(context = {}) {
+            this.store.resetForces();
+            for (const force of this.forces) {
+                if (force.enabled === false || force.isLangevin) continue;
+                force.apply(this.store, this, context);
+            }
+            for (const hook of this.hooks.postForce) hook(this);
+            for (const set of this.sets) set.gatherForces(this);
+            this._forcesStale = false;
+        }
+
+        // Subtracts the centre-of-mass velocity and the rigid rotation about the centre of mass of the free atoms.
+        removeDrift() {
+            const { x, y, vx, vy, mass } = this.store, idx = this._atoms?.indices ?? [];
+            if (!idx.length) return;
+            let px = 0, py = 0, M = 0;
+            for (const i of idx) { px += mass[i] * vx[i]; py += mass[i] * vy[i]; M += mass[i]; }
+            const vcx = px / M, vcy = py / M;
+            for (const i of idx) { vx[i] -= vcx; vy[i] -= vcy; }
+            let comX = 0, comY = 0;
+            for (const i of idx) { comX += mass[i] * x[i]; comY += mass[i] * y[i]; }
+            comX /= M; comY /= M;
+            let L = 0, I = 0;
+            for (const i of idx) {
+                const rx = x[i] - comX, ry = y[i] - comY;
+                L += mass[i] * (rx * vy[i] - ry * vx[i]);
+                I += mass[i] * (rx * rx + ry * ry);
+            }
+            if (I > 1e-12) {
+                const omega = L / I;
+                for (const i of idx) { vx[i] += omega * (y[i] - comY); vy[i] -= omega * (x[i] - comX); }
+            }
         }
 
         // ── Force management ──────────────────────────────────────────────
 
         addForce(force) {
+            force.attach?.(this);
             this.forces.push(force);
             this._forcesStale = true;
             return this;
@@ -391,6 +848,7 @@
         // ── Constraint management ─────────────────────────────────────────
 
         addConstraint(constraint) {
+            if (!(constraint instanceof Constraint)) throw new TypeError('addConstraint: expects a Constraint (RattleConstraint, GroupRecenter or a subclass)');
             this.constraints.push(constraint);
             return this;
         }
@@ -406,17 +864,15 @@
 
         // In amu Å²/fs², the integrator's internal units; energy() gives kcal/mol.
         kineticEnergy() {
-            const { vx, vy, mass, fixed, count } = this.store;
+            this.refresh();
             let ke = 0;
-            for (let i = 0; i < count; i++) {
-                if (fixed[i]) continue;
-                ke += 0.5 * mass[i] * (vx[i] * vx[i] + vy[i] * vy[i]);
-            }
+            for (const set of this.sets) ke += set.kinetic();
             return ke;
         }
 
-        // Kinetic, potential and total energy in the units style (kcal/mol for real). The potential sums every enabled
-        // force that has a potentialEnergy(store, sim); thermostat reservoirs are not included.
+        // Kinetic, potential and total energy in the units style (kcal/mol for real), and the ledger: heat the thermostats
+        // exchanged, work done by sites moved by code, and conserved = kinetic + potential - heat - work + reservoir, which
+        // stays constant up to integration error while epoch stays the same. The potential sums every enabled force.
         energy() {
             const kinetic = this.kineticEnergy() / FORCE_CONV;
             let potential = 0;
@@ -427,17 +883,45 @@
                 else for (const v of Object.values(u)) if (typeof v === 'number') potential += v;
             }
             const e = v => this.units.toUser('energy', v);
-            return { kinetic: e(kinetic), potential: e(potential), total: e(kinetic + potential) };
+            const heat = this.ledger.heat(this.thermostats), work = this.ledger.work, reservoir = this.ledger.reservoir(this.thermostats);
+            return {
+                kinetic: e(kinetic), potential: e(potential), total: e(kinetic + potential),
+                heat: e(heat), work: e(work), conserved: e(kinetic + potential - heat - work + reservoir), epoch: this.ledger.epoch,
+            };
         }
 
         // Two per free particle, less the two of the total momentum, which is conserved only in a fully periodic
         // box with nothing pinned (forces that break it, such as a Langevin bath, are not detected).
-        degreesOfFreedom() {
-            const { fixed, count } = this.store;
+        // Of the whole system, or of a group (a name or a Group): the channels' degrees of freedom, less those the
+        // constraints remove and, for the whole system, the conserved momentum.
+        degreesOfFreedom(group = null) {
+            this.refresh();
+            const g = typeof group === 'string' ? this.groups.get(group) : group;
+            let dof = 0;
+            for (const set of this.sets) for (const c of set.channels()) dof += g ? c.subset(i => g.has(i)).dof : c.dof;
+            return dof - this.constraintDof(g) - (g ? 0 : this.momentumDof());
+        }
+
+        constraintDof(group = null) {
             let n = 0;
-            for (let i = 0; i < count; i++) if (!fixed[i]) n++;
-            const bc = this.boundary, momentum = !!(bc?.periodicX && bc?.periodicY) && n === count && n > 1;
-            return 2 * n - (momentum ? 2 : 0);
+            for (const c of this.constraints) n += c.dof?.(group) ?? 0;
+            return n;
+        }
+
+        // 2 when the total momentum is conserved: every atom free in a fully periodic box, no thermostat that kicks
+        // atoms independently or acts on part of them, and nothing recentred.
+        momentumDof() {
+            this.refresh();
+            const n = this._atoms.indices.length, bc = this.boundary;
+            const conserved = bc?.periodicX && bc?.periodicY && n === this.store.count && n > 1
+                && this.thermostats.every(t => t.enabled === false || (t.conservesMomentum && t.group === null))
+                && this.constraints.every(c => c.holonomic !== false);
+            return conserved ? 2 : 0;
+        }
+
+        // Removes the velocity components the holonomic constraints forbid; thermostats call it after acting.
+        projectVelocities() {
+            for (const c of this.constraints) if (c.holonomic) c.velocities(this);
         }
 
         // Instantaneous temperature from 2D equipartition, KE = dof kBT / 2, in the units style (K for real).
@@ -451,27 +935,20 @@
         // Each component drawn from N(0, √(kBT/m)).  COM velocity is zeroed afterward
         // so the system starts with no bulk drift.
         initVelocities(temperature, rng = this.rng) {
+            this.refresh();
             const { vx, vy, mass, fixed, count } = this.store;
             const kBT = KB * temperature * FORCE_CONV; // amu·(Å/fs)²
-            for (let i = 0; i < count; i++) {
-                if (fixed[i]) { vx[i] = 0; vy[i] = 0; continue; }
-                const sig = Math.sqrt(kBT / mass[i]);
-                vx[i] = sig * rng.gaussian();
-                vy[i] = sig * rng.gaussian();
-            }
-            // subtract COM velocity
+            for (let i = 0; i < count; i++) if (fixed[i] && !this._userSets.some(s => s.owns(i))) { vx[i] = 0; vy[i] = 0; }
+            for (const set of this.sets) set.initVelocities(kBT, rng);
+            // subtract the free atoms' COM velocity
+            const idx = this._atoms.indices;
             let px = 0, py = 0, M = 0;
-            for (let i = 0; i < count; i++) {
-                if (fixed[i]) continue;
-                px += mass[i] * vx[i]; py += mass[i] * vy[i]; M += mass[i];
-            }
+            for (const i of idx) { px += mass[i] * vx[i]; py += mass[i] * vy[i]; M += mass[i]; }
             if (M > 0) {
                 const vcx = px / M, vcy = py / M;
-                for (let i = 0; i < count; i++) {
-                    if (fixed[i]) continue;
-                    vx[i] -= vcx; vy[i] -= vcy;
-                }
+                for (const i of idx) { vx[i] -= vcx; vy[i] -= vcy; }
             }
+            this.projectVelocities();
             return this;
         }
 
@@ -487,129 +964,10 @@
             for (const c of this.constraints) c.onResize?.(sx, sy);
         }
 
-        // ── Step (BAOAB Langevin integrator) ─────────────────────────────
-        //
-        // B  v += ½ F/m            (half-kick, forces carried from previous step)
-        // A  x += ½ v              (half-drift)
-        // O  Ornstein-Uhlenbeck    (ThermalForce; isLangevin = true)
-        // A  x += ½ v  + boundary  (half-drift)
-        // [recompute conservative forces at new positions]
-        // B  v += ½ F/m            (half-kick)
-        //
-        // The first step, and the first after particles or forces change, evaluates the forces before the first B.
+        // ── Step ─────────────────────────────────────────────────────────
 
-        _computeForces(context) {
-            this.store.resetForces();
-            for (const force of this.forces) {
-                if (force.enabled === false || force.isLangevin) continue;
-                force.apply(this.store, this, context);
-            }
-            this._forcesStale = false;
-        }
-
-        step(context = {}) {
-            const store = this.store;
-            const { x, y, vx, vy, fx, fy, mass, fixed } = store;
-            const n     = store.count;
-            const dt    = this.dt;
-            const fconv = this._fconv;
-
-            if (this._forcesStale) this._computeForces(context);
-
-            // ── B: first half-kick ───────────────────────────────────────
-            for (let i = 0; i < n; i++) {
-                if (fixed[i]) { vx[i] = 0; vy[i] = 0; continue; }
-                vx[i] += 0.5 * dt * fconv * fx[i] / mass[i];
-                vy[i] += 0.5 * dt * fconv * fy[i] / mass[i];
-            }
-
-            // ── A: first half-drift ──────────────────────────────────────
-            for (let i = 0; i < n; i++) {
-                if (fixed[i]) continue;
-                x[i] += 0.5 * dt * vx[i];
-                y[i] += 0.5 * dt * vy[i];
-            }
-
-            // ── O: Langevin thermostat ───────────────────────────────────
-            for (const force of this.forces) {
-                if (force.enabled === false || !force.isLangevin) continue;
-                force.apply(store, this, context);
-            }
-
-            // ── A: second half-drift + boundary ──────────────────────────
-            for (let i = 0; i < n; i++) {
-                if (fixed[i]) continue;
-                x[i] += 0.5 * dt * vx[i];
-                y[i] += 0.5 * dt * vy[i];
-                this.boundary.applyPosition(store, i, this);
-            }
-
-            if (this.boundary.filterParticles) {
-                this.boundary.filterParticles(store, this);
-            }
-
-            // ── Recompute conservative forces at new positions ────────────
-            this._computeForces(context);
-
-            // ── B: second half-kick + guards ─────────────────────────────
-            const maxSpeed2 = this.maxSpeed * this.maxSpeed;
-            const n2 = store.count; // may differ after filterParticles
-            let nFree = 0;
-            for (let i = 0; i < n2; i++) {
-                if (fixed[i]) { vx[i] = 0; vy[i] = 0; continue; }
-                nFree++;
-                vx[i] += 0.5 * dt * fconv * fx[i] / mass[i];
-                vy[i] += 0.5 * dt * fconv * fy[i] / mass[i];
-
-                if (!isFinite(vx[i]) || !isFinite(vy[i])) { vx[i] = 0; vy[i] = 0; }
-
-                const s2 = vx[i] * vx[i] + vy[i] * vy[i];
-                if (s2 > maxSpeed2) {
-                    const inv = this.maxSpeed / Math.sqrt(s2);
-                    vx[i] *= inv; vy[i] *= inv;
-                }
-            }
-
-            // ── COM velocity + angular momentum removal ───────────────────
-            if (this.zeroCOMVelocity && nFree > 0) {
-                // 1. Linear momentum: subtract COM velocity
-                let px = 0, py = 0, M = 0;
-                for (let i = 0; i < n2; i++) {
-                    if (fixed[i]) continue;
-                    px += mass[i] * vx[i]; py += mass[i] * vy[i]; M += mass[i];
-                }
-                const vcx = px / M, vcy = py / M;
-                for (let i = 0; i < n2; i++) {
-                    if (fixed[i]) continue;
-                    vx[i] -= vcx; vy[i] -= vcy;
-                }
-
-                // 2. Angular momentum: subtract rigid-body rotation about COM
-                let comX = 0, comY = 0;
-                for (let i = 0; i < n2; i++) {
-                    if (fixed[i]) continue;
-                    comX += mass[i] * x[i]; comY += mass[i] * y[i];
-                }
-                comX /= M; comY /= M;
-                let L = 0, I = 0;
-                for (let i = 0; i < n2; i++) {
-                    if (fixed[i]) continue;
-                    const rx = x[i] - comX, ry = y[i] - comY;
-                    L += mass[i] * (rx * vy[i] - ry * vx[i]);
-                    I += mass[i] * (rx * rx   + ry * ry);
-                }
-                if (I > 1e-12) {
-                    const omega = L / I;
-                    for (let i = 0; i < n2; i++) {
-                        if (fixed[i]) continue;
-                        const rx = x[i] - comX, ry = y[i] - comY;
-                        vx[i] += omega * ry;
-                        vy[i] -= omega * rx;
-                    }
-                }
-            }
-
-            for (const c of this.constraints) c.apply(this.store, this);
+        step() {
+            this.integrator.step(this);
         }
     }
 
@@ -653,15 +1011,19 @@
     }
 
     // The 1-2, 1-3 and 1-4 neighbours of every atom along the bond graph, as LAMMPS's special list: level(i, j) is 1, 2 or
-    // 3 for those pairs (the shortest bond path) and 0 for any other pair. Pair forces scale special pairs by weights.
+    // 3 for those pairs (the shortest bond path) and 0 for any other pair. Pairs inside one rigid molecule (rigid: lists of
+    // member indices) are level 4, which pair forces always leave out. Pair forces scale special pairs by weights.
     class SpecialPairs {
-        constructor(count, bonds) {
+        constructor(count, bonds, rigid = []) {
             const adj = Array.from({ length: count }, () => []);
             for (const [i, j] of bonds) { adj[i].push(j); adj[j].push(i); }
+            const molecule = new Map();
+            for (const members of rigid) for (const i of members) molecule.set(i, members);
             const start = new Int32Array(count + 1), partners = [], levels = [];
             for (let a = 0; a < count; a++) {
                 start[a] = partners.length;
                 const seen = new Map([[a, 0]]);
+                for (const b of molecule.get(a) ?? []) if (b !== a) { seen.set(b, 4); partners.push(b); levels.push(4); }
                 let front = [a];
                 for (let level = 1; level <= 3 && front.length; level++) {
                     const next = [];
@@ -696,10 +1058,25 @@
         }
     }
 
+    // What every force shares. A force adds to store.fx and store.fy in kcal/(mol Å) when the integrator calls apply, and
+    // may report its energy in kcal/mol; enabled = false skips it.
+    class Force {
+        enabled = true;
+
+        apply(store, sim) {}
+
+        potentialEnergy(store, sim) { return 0; }
+
+        // Throws if atom index cannot be removed; checked on every part before any is renumbered.
+        assertRemovable(index) {}
+
+        onRemove(index, last, store) {}
+    }
+
     // What the bonded forces share: atoms are referenced by index, so removing a particle (which swap-removes and
     // renumbers) would silently bond the wrong atoms.
-    class BondedForce {
-        onRemove() {
+    class BondedForce extends Force {
+        assertRemovable() {
             throw new RangeError(`${this.constructor.name}: cannot remove a particle from a simulation with bonded terms, which refer to atoms by index`);
         }
     }
@@ -714,6 +1091,9 @@
             this.resets = 0;
         }
 
+        // Whether (x, y) is a position applyPosition leaves alone.
+        contains(x, y, sim) { return x >= 0 && x <= sim.width && y >= 0 && y < sim.height; }
+
         applyPosition(store, i, sim) {
             const x = store.x[i];
             if (Number.isFinite(x)) {
@@ -727,12 +1107,25 @@
                 store.vx[i] = 0;
             }
             if (Number.isFinite(store.y[i])) {
-                store.y[i] = ((store.y[i] % sim.height) + sim.height) % sim.height;
+                const y = store.y[i];
+                store.y[i] = ((y % sim.height) + sim.height) % sim.height;
+                if (store.y[i] !== y) store.imageY[i] += Math.round((y - store.y[i]) / sim.height);
             } else {
                 this.resets++;
                 store.y[i] = sim.height / 2;
                 store.vy[i] = 0;
             }
+        }
+
+        // A body centre: null when inside, else x reflected off the walls (flipping vx) and y wrapped.
+        wrapPoint(x, y, vx, vy, sim) {
+            const W = sim.width, H = sim.height, period = 2 * W;
+            if (x >= 0 && x <= W && y >= 0 && y < H) return null;
+            const fold = ((x % period) + period) % period;
+            if (!Number.isFinite(fold)) return null;
+            const y1 = ((y % H) + H) % H;
+            return fold > W ? { x: period - fold, y: y1, vx: -vx, vy, jumpX: 0, jumpY: Math.round((y - y1) / H) }
+                : { x: fold, y: y1, vx, vy, jumpX: 0, jumpY: Math.round((y - y1) / H) };
         }
 
         // Returns a reused Float64Array - read immediately, do not store the reference.
@@ -748,11 +1141,24 @@
         periodicX = false;
         periodicY = false;
 
+        // Whether (x, y) is a position applyPosition leaves alone.
+        contains(x, y, sim) { return x >= 0 && x <= sim.width && y >= 0 && y <= sim.height; }
+
         applyPosition(store, i, sim) {
             while (store.x[i] < 0)           { store.x[i] = -store.x[i];                  store.vx[i] =  Math.abs(store.vx[i]); }
             while (store.x[i] > sim.width)   { store.x[i] = 2 * sim.width  - store.x[i]; store.vx[i] = -Math.abs(store.vx[i]); }
             while (store.y[i] < 0)           { store.y[i] = -store.y[i];                  store.vy[i] =  Math.abs(store.vy[i]); }
             while (store.y[i] > sim.height)  { store.y[i] = 2 * sim.height - store.y[i]; store.vy[i] = -Math.abs(store.vy[i]); }
+        }
+
+        wrapPoint(x, y, vx, vy, sim) {
+            if (x >= 0 && x <= sim.width && y >= 0 && y <= sim.height) return null;
+            const p = { x, y, vx, vy, jumpX: 0, jumpY: 0 };
+            while (p.x < 0)          { p.x = -p.x;                  p.vx =  Math.abs(p.vx); }
+            while (p.x > sim.width)  { p.x = 2 * sim.width - p.x;  p.vx = -Math.abs(p.vx); }
+            while (p.y < 0)          { p.y = -p.y;                  p.vy =  Math.abs(p.vy); }
+            while (p.y > sim.height) { p.y = 2 * sim.height - p.y; p.vy = -Math.abs(p.vy); }
+            return p;
         }
 
         minImage(dx, dy) { return [dx, dy]; }
@@ -978,8 +1384,9 @@
     // With indexed: true both also get the atoms' indices (entry, r2, i, j), so a style can read per-atom values
     // (store.properties), fetching the arrays in an apply/potentialEnergy override before calling super since growing
     // the store replaces them; the indices are opt-in because passing them slows the cell-list loop by a few percent.
-    class PairForce {
+    class PairForce extends Force {
         constructor({ species = {}, overrides = {}, mix, cutoff, entry, skin = 0, indexed = false }) {
+            super();
             if (!Number.isFinite(skin) || skin < 0) throw new RangeError('skin must be finite and non-negative');
             const names = Object.keys(species);
             const n     = names.length;
@@ -1025,11 +1432,11 @@
         // The largest pair cutoff.
         get maxCutoff() { return this._maxRc; }
 
-        // special: a SpecialPairs (or anything with level(i, j) giving 0 for ordinary pairs and 1 to 3 for 1-2, 1-3 and
-        // 1-4 pairs); lj: the factors of those three levels.
+        // special: a SpecialPairs (or anything with level(i, j) giving 0 for ordinary pairs, 1 to 3 for 1-2, 1-3 and 1-4
+        // pairs and 4 for pairs in one rigid molecule, which are left out); lj: the factors of the three bonded levels.
         setSpecial(special, { lj } = {}) {
             this._special = special;
-            this._weights = special ? [1, ...SpecialPairs.checkWeights(`${this.constructor.name}.setSpecial lj`, lj)] : null;
+            this._weights = special ? [1, ...SpecialPairs.checkWeights(`${this.constructor.name}.setSpecial lj`, lj), 0] : null;
             return this;
         }
 
@@ -1405,8 +1812,9 @@
     // image (needs rc below half of each periodic box length). exclude(i, j) marks pairs left out of the real-space
     // sum; with a kernel that has exclusion tables (EwaldKernel) they get its correction instead, which assumes
     // excluded pairs lie within rc of each other, as atoms of one molecule do.
-    class CoulombPairForce {
+    class CoulombPairForce extends Force {
         constructor({ kernel, exclude = null }) {
+            super();
             this.kernel = kernel;
             this.exclude = exclude;
             this._head = null;
@@ -1421,8 +1829,8 @@
         // with exclusion tables, corrected as an exclusion) only when its lj weight is 0 too.
         setSpecial(special, { coul, lj = coul } = {}) {
             this._special = special;
-            this._coul = special ? [1, ...SpecialPairs.checkWeights('CoulombPairForce.setSpecial coul', coul)] : null;
-            this._lj = special ? [1, ...SpecialPairs.checkWeights('CoulombPairForce.setSpecial lj', lj)] : null;
+            this._coul = special ? [1, ...SpecialPairs.checkWeights('CoulombPairForce.setSpecial coul', coul), 0] : null;
+            this._lj = special ? [1, ...SpecialPairs.checkWeights('CoulombPairForce.setSpecial lj', lj), 0] : null;
             return this;
         }
 
@@ -1491,91 +1899,256 @@
         }
     }
 
-    // Langevin thermostat - exact Ornstein-Uhlenbeck integrator for the O step of BAOAB.
-    // Stationary distribution: <v²> = kBT/m per component (equipartition). ✓
-    // FDT is enforced automatically: c2 is derived from c1 and temperature, not independent.
-    //
-    // Parameters:
-    //   temperature  - target temperature in Kelvin
-    //   gamma        - friction coefficient in 1/fs; typical range 0.001–0.1
-
-
-    class ThermalForce {
-        constructor({ temperature = 300, gamma = 0.01, rng = createRng() } = {}) {
-            this.rng         = rng;
-            this.temperature = temperature; // K
-            this.gamma       = gamma;       // 1/fs
-            this.isLangevin  = true;        // signals BAOAB integrator to place this in the O slot
+    // What every thermostat shares. It acts every `every` steps, with an effective time step of every * dt, on the
+    // channels of its group (all channels when group is null), and tallies the heat it exchanges with the bath in
+    // kcal/mol: the kinetic energy of its channels after apply, and after any constraint projection that follows, less
+    // the kinetic energy before; enabled = false skips it. Subclasses implement apply(channels, dt, sim); reservoir() is the energy a deterministic
+    // thermostat stores (Nose-Hoover chains), which joins the conserved quantity instead of the heat.
+    class Thermostat {
+        constructor({ temperature = 300, group = null, every = 1, rng = null } = {}) {
+            if (!Number.isFinite(temperature) || temperature < 0) throw new RangeError(`${this.constructor.name}: temperature must be finite and non-negative`);
+            if (!Number.isInteger(every) || every <= 0) throw new RangeError(`${this.constructor.name}: every must be a positive integer`);
+            this.temperature = temperature;
+            this.group = group;
+            this.every = every;
+            this.rng = rng;
+            this.enabled = true;
+            this.heat = 0;
+            this.tallies = true;
+            this.conservesMomentum = false;
+            this._count = 0;
+            this._cache = null;
         }
 
-        apply(store, sim) {
-            const { vx, vy, mass, fixed, count } = store;
-            const kBT  = KB * this.temperature;                        // kcal/mol
-            const c1   = Math.exp(-this.gamma * (sim?.dt ?? 1));
-            const c2sq = (1 - c1 * c1) * kBT * (sim?._fconv ?? FORCE_CONV); // Å²/fs² (mass-free)
-            for (let i = 0; i < count; i++) {
-                if (fixed[i]) continue;
-                const c2 = Math.sqrt(c2sq / mass[i]);
-                vx[i] = c1 * vx[i] + c2 * this.rng.gaussian();
-                vy[i] = c1 * vy[i] + c2 * this.rng.gaussian();
+        apply(channels, dt, sim) { throw new Error(`${this.constructor.name} must implement apply`); }
+
+        reservoir() { return 0; }
+
+        // The degrees of freedom of one of its channels. A thermostat that covers every free atom of a fully periodic box
+        // leaves out the two momentum degrees of freedom the integrator conserves, as Simulation.temperature() does.
+        dof(channel, sim) {
+            if (channel.name !== 'atoms') return channel.dof;
+            const group = typeof this.group === 'string' ? sim.groups.get(this.group) : this.group;
+            return channel.dof - sim.constraintDof(group) - (this.group === null ? sim.momentumDof() : 0);
+        }
+
+        // The channels this thermostat acts on, rebuilt when the simulation's topology changes.
+        channels(sim) {
+            if (this._cache?.version === sim.topologyVersion) return this._cache.channels;
+            const group = typeof this.group === 'string' ? sim.groups.get(this.group) : this.group;
+            if (this.group !== null && !group) throw new RangeError(`${this.constructor.name}: unknown group '${this.group}'`);
+            const all = sim.sets.flatMap(s => s.channels());
+            const channels = group ? all.map(c => c.subset(i => group.has(i))).filter(c => c.count) : all;
+            this._cache = { version: sim.topologyVersion, channels };
+            return channels;
+        }
+
+        run(sim) {
+            if (this.enabled === false) return;
+            if (++this._count % this.every !== 0) return;
+            this.rng ??= sim.rng;
+            const channels = this.channels(sim);
+            const k0 = this.tallies ? kineticOf(channels) : 0;
+            this.apply(channels, sim.dt * this.every, sim);
+            sim.projectVelocities?.();
+            if (this.tallies) this.heat += (kineticOf(channels) - k0) / FORCE_CONV;
+        }
+    }
+
+    function kineticOf(channels) {
+        let k = 0;
+        for (const c of channels) k += c.kinetic();
+        return k;
+    }
+
+    // Langevin dynamics: the exact Ornstein-Uhlenbeck update of every velocity component, v = c1 v + sqrt((1 - c1^2) kT / m) g
+    // with c1 = exp(-gamma dt), so the fluctuation-dissipation balance holds for any step. gamma is the friction in 1/fs.
+    // It acts on each degree of freedom on its own, so it removes heat where it is made.
+    class LangevinThermostat extends Thermostat {
+        constructor({ gamma = 0.01, ...options } = {}) {
+            super(options);
+            if (!Number.isFinite(gamma) || gamma < 0) throw new RangeError('LangevinThermostat: gamma must be finite and non-negative');
+            this.gamma = gamma;
+        }
+
+        apply(channels, dt) {
+            const c1 = Math.exp(-this.gamma * dt);
+            const kBT = KB * this.temperature;
+            const c2sq = (1 - c1 * c1) * kBT * FORCE_CONV;
+            const g = this.rng.gaussian;
+            for (const { slot, v, mass } of channels) {
+                const nc = v.length;
+                for (let e = 0; e < slot.length; e++) {
+                    const j = slot[e], c2 = Math.sqrt(c2sq / mass[j]);
+                    for (let c = 0; c < nc; c++) v[c][j] = c1 * v[c][j] + c2 * g();
+                }
             }
         }
     }
 
-    // Nosé-Hoover chain thermostat (Martyna, Tuckerman and Klein, Mol. Phys. 87, 1117, 1996): a chain of
-    // `chain` heat-bath variables, the first coupled to the kinetic energy and each next one to the one below,
-    // which makes the dynamics ergodic where a single Nosé-Hoover variable is not. Deterministic; samples the
-    // canonical ensemble. Masses Q1 = Nf kBT tau^2 and Qj = kBT tau^2, with Nf the simulation's degrees of
-    // freedom; tau (fs) sets the oscillation period, about 2 pi tau.
-    //
-    // The chain is propagated at the O slot of BAOAB over dt, split into nRespa sub-steps, each with the
-    // third-order Suzuki-Yoshida weights, so the velocities are scaled once per step by the accumulated factor.
-    // energy() is the chain's energy in kcal/mol: kinetic + potential + energy() is conserved.
+    // Marsaglia and Tsang (2000), shape a >= 1.
+    function randGamma(rng, a) {
+        const randG = rng.gaussian;
+        const d = a - 1 / 3, c = 1 / Math.sqrt(9 * d);
+        for (;;) {
+            let g, v;
+            do { g = randG(); v = 1 + c * g; } while (v <= 0);
+            v = v * v * v;
+            const u = rng.random();
+            if (u < 1 - 0.0331 * g * g * g * g) return d * v;
+            if (Math.log(u) < 0.5 * g * g + d * (1 - v + Math.log(v))) return d * v;
+        }
+    }
+
+    function sumSquaredGaussians(rng, n) {
+        if (n >= 2) return 2 * randGamma(rng, n / 2);
+        let sum = 0;
+        for (let k = 0; k < n; k++) { const g = rng.gaussian(); sum += g * g; }
+        return sum;
+    }
+
+    // Stochastic velocity rescaling (Bussi, Donadio and Parrinello, J. Chem. Phys. 126, 014101, 2007): the factor
+    // that takes kinetic energy K of nf degrees of freedom one step of length c = exp(-dt / tau) towards kT.
+    function rescaleFactor(rng, K, nf, kT, c) {
+        if (nf <= 0 || !(K > 0)) return 1;
+        const Kt = 0.5 * nf * kT, r = rng.gaussian();
+        const Knew = K + (1 - c) * (Kt * (sumSquaredGaussians(rng, nf - 1) + r * r) / nf - K) + 2 * r * Math.sqrt(K * Kt / nf * (1 - c) * c);
+        return Knew > 0 ? Math.sqrt(Knew / K) : 0;
+    }
+
+    // Stochastic velocity rescaling (Bussi, Donadio and Parrinello 2007): every velocity of a channel is scaled by one
+    // factor drawn so that the kinetic energy samples the canonical distribution, relaxing with time constant tau (fs).
+    // partition 'channel' draws one factor per channel; 'all' one for all its channels together. Global by design: heat
+    // made in one place is removed everywhere; RegionalCSVRThermostat removes it where it is made.
+    class CSVRThermostat extends Thermostat {
+        constructor({ tau = 100, partition = 'channel', ...options } = {}) {
+            super(options);
+            this.conservesMomentum = partition === 'all';
+            if (!(tau > 0)) throw new RangeError('CSVRThermostat: tau must be positive');
+            if (partition !== 'channel' && partition !== 'all') throw new RangeError(`CSVRThermostat: partition must be 'channel' or 'all', got ${partition}`);
+            this.tau = tau;
+            this.partition = partition;
+        }
+
+        apply(channels, dt, sim) {
+            const kBT = KB * this.temperature * FORCE_CONV, c = Math.exp(-dt / this.tau);
+            if (this.partition === 'all') {
+                let K = 0, dof = 0;
+                for (const ch of channels) { K += ch.kinetic(); dof += this.dof(ch, sim); }
+                const f = rescaleFactor(this.rng, K, dof, kBT, c);
+                for (const ch of channels) scale(ch, f);
+                return;
+            }
+            for (const ch of channels) scale(ch, rescaleFactor(this.rng, ch.kinetic(), this.dof(ch, sim), kBT, c));
+        }
+    }
+
+    function scale({ slot, v }, f, keep = null) {
+        if (f === 1) return;
+        for (let e = 0; e < slot.length; e++) {
+            if (keep && !keep[e]) continue;
+            for (const comp of v) comp[slot[e]] *= f;
+        }
+    }
+
+    // CSVR in slabs of width `region` (Å) along `axis`: each channel's entries are binned by position (a body's centre for
+    // its channels), adjacent bins are merged left to right until each holds at least minDof degrees of freedom, and each
+    // merged bin gets its own factor. Heat made in one slab is removed there, not from the whole box, while each slab
+    // still samples the canonical distribution. A slab with no entries is skipped.
+    class RegionalCSVRThermostat extends Thermostat {
+        constructor({ tau = 100, region = 20, axis = 'x', minDof = 10, ...options } = {}) {
+            super(options);
+            if (!(tau > 0)) throw new RangeError('RegionalCSVRThermostat: tau must be positive');
+            if (!(region > 0)) throw new RangeError('RegionalCSVRThermostat: region must be positive');
+            if (axis !== 'x' && axis !== 'y') throw new RangeError(`RegionalCSVRThermostat: axis must be 'x' or 'y', got ${axis}`);
+            if (!Number.isInteger(minDof) || minDof <= 0) throw new RangeError('RegionalCSVRThermostat: minDof must be a positive integer');
+            this.tau = tau;
+            this.region = region;
+            this.axis = axis;
+            this.minDof = minDof;
+        }
+
+        apply(channels, dt, sim) {
+            const kBT = KB * this.temperature * FORCE_CONV, c = Math.exp(-dt / this.tau);
+            const length = this.axis === 'x' ? sim.width : sim.height;
+            const nBins = Math.max(1, Math.ceil(length / this.region));
+            for (const ch of channels) {
+                const { slot, v, mass } = ch, pos = this.axis === 'x' ? ch.x : ch.y, nc = v.length;
+                const bin = new Int32Array(slot.length), K = new Float64Array(nBins), n = new Int32Array(nBins);
+                for (let e = 0; e < slot.length; e++) {
+                    const j = slot[e], b = Math.min(nBins - 1, Math.max(0, Math.floor(pos[j] / this.region)));
+                    bin[e] = b;
+                    n[b]++;
+                    let s = 0;
+                    for (let k = 0; k < nc; k++) s += v[k][j] * v[k][j];
+                    K[b] += 0.5 * mass[j] * s;
+                }
+                // merged[b] is the first bin of the group bin b belongs to
+                const merged = new Int32Array(nBins), factor = new Float64Array(nBins).fill(1);
+                let start = 0, dof = 0, last = -1;
+                for (let b = 0; b < nBins; b++) {
+                    dof += n[b] * nc;
+                    merged[b] = start;
+                    if (dof >= this.minDof) { last = start; start = b + 1; dof = 0; }
+                }
+                if (start < nBins && last >= 0) for (let b = start; b < nBins; b++) merged[b] = last;
+                const groupK = new Float64Array(nBins), groupDof = new Int32Array(nBins);
+                for (let b = 0; b < nBins; b++) { groupK[merged[b]] += K[b]; groupDof[merged[b]] += n[b] * nc; }
+                for (let b = 0; b < nBins; b++) {
+                    if (merged[b] === b && groupDof[b] > 0) factor[b] = rescaleFactor(this.rng, groupK[b], groupDof[b], kBT, c);
+                }
+                for (let e = 0; e < slot.length; e++) {
+                    const f = factor[merged[bin[e]]];
+                    if (f !== 1) for (let k = 0; k < nc; k++) v[k][slot[e]] *= f;
+                }
+            }
+        }
+    }
 
     const W1 = 1 / (2 - 2 ** (1 / 3));
     const YOSHIDA = [W1, 1 - 2 * W1, W1];
 
-    class NoseHooverForce {
-        constructor({ temperature = 300, tau = 100, chain = 3, nRespa = 4 } = {}) {
+    // Nose-Hoover chain (Martyna, Tuckerman and Klein, Mol. Phys. 87, 1117, 1996): `chain` heat-bath variables, the first
+    // coupled to the kinetic energy of its channels and each next one to the one below, which makes the dynamics ergodic
+    // where a single variable is not. Deterministic and canonical. Masses Q1 = Nf kBT tau^2 and Qj = kBT tau^2; tau (fs)
+    // sets the oscillation period, about 2 pi tau. The chain is propagated over the step in nRespa sub-steps with the
+    // third-order Suzuki-Yoshida weights, so the velocities are scaled once per step by the accumulated factor.
+    // The energy it exchanges is stored in the chain, reservoir(), rather than counted as heat.
+    class NoseHooverChainThermostat extends Thermostat {
+        constructor({ tau = 100, chain = 3, nRespa = 4, ...options } = {}) {
+            super(options);
+            this.conservesMomentum = true;
+            if (!(tau > 0)) throw new RangeError('NoseHooverChainThermostat: tau must be positive');
             if (!Number.isInteger(nRespa) || nRespa <= 0) throw new RangeError('nRespa must be a positive integer');
             if (!Number.isInteger(chain) || chain <= 0) throw new RangeError('chain must be a positive integer');
-            this.temperature = temperature; // K
-            this.tau         = tau;         // fs
-            this.nRespa      = nRespa;
-            this.eta         = new Float64Array(chain); // chain positions
-            this.vEta        = new Float64Array(chain); // chain velocities, 1/fs
-            this._G          = new Float64Array(chain);
-            this._Q          = new Float64Array(chain);
-            this._nf         = 0;
-            this._kT         = 0;
-            this.isLangevin  = true;
-            this.enabled     = false;
+            this.tau = tau;
+            this.nRespa = nRespa;
+            this.tallies = false;
+            this.eta = new Float64Array(chain);
+            this.vEta = new Float64Array(chain);
+            this._G = new Float64Array(chain);
+            this._Q = new Float64Array(chain);
+            this._nf = 0;
+            this._kT = 0;
         }
 
-        energy() {
+        reservoir() {
             const { eta, vEta, _Q: Q, _nf: nf, _kT: kT } = this;
             let e = nf * kT * eta[0];
             for (let j = 0; j < eta.length; j++) e += 0.5 * Q[j] * vEta[j] * vEta[j] + (j ? kT * eta[j] : 0);
             return e / FORCE_CONV;
         }
 
-        apply(store, sim) {
-            const { vx, vy, mass, fixed, count } = store;
-            const dt = sim?.dt ?? 1;
-            let nFree = 0, ke2 = 0;
-            for (let i = 0; i < count; i++) {
-                if (fixed[i]) continue;
-                nFree++;
-                ke2 += mass[i] * (vx[i] * vx[i] + vy[i] * vy[i]);
-            }
-            const nf = sim?.degreesOfFreedom ? sim.degreesOfFreedom() : 2 * nFree;
-            const kT = KB * this.temperature * FORCE_CONV; // amu Å²/fs²
-            if (nf === 0) return;
+        apply(channels, dt, sim) {
+            let ke2 = 0, nf = 0;
+            for (const ch of channels) { ke2 += 2 * ch.kinetic(); nf += this.dof(ch, sim); }
+            if (nf <= 0) return;
+            const kT = KB * this.temperature * FORCE_CONV;
             const { eta, vEta: v, _G: G, _Q: Q } = this, M = eta.length;
 
-            // T = 0 has no thermostat mass: freeze the particles and reset the chain.
+            // T = 0 has no thermostat mass: stop the channels and reset the chain
             if (kT < 1e-30) {
-                for (let i = 0; i < count; i++) if (!fixed[i]) { vx[i] = 0; vy[i] = 0; }
+                for (const { slot, v: vel } of channels) for (let e = 0; e < slot.length; e++) for (const comp of vel) comp[slot[e]] = 0;
                 eta.fill(0); v.fill(0);
                 return;
             }
@@ -1610,82 +2183,50 @@
                     v[M - 1] += G[M - 1] * h / 2;
                 }
             }
-            for (let i = 0; i < count; i++) {
-                if (fixed[i]) continue;
-                vx[i] *= scale; vy[i] *= scale;
-            }
+            for (const { slot, v: vel } of channels) for (let e = 0; e < slot.length; e++) for (const comp of vel) comp[slot[e]] *= scale;
         }
     }
 
-    // Berendsen thermostat - exponential velocity rescaling toward T_target.
-    // Not a true canonical ensemble (kinetic energy fluctuations are suppressed),
-    // but smooth and widely used for equilibration. Coupling time tau controls
-    // how aggressively the thermostat drives the system toward T_target.
-    //
-    // Parameters:
-    //   temperature  - target temperature in Kelvin
-    //   tau          - coupling time in fs; larger = weaker coupling
-
-    class BerendsenForce {
-        constructor({ temperature = 300, tau = 100 } = {}) {
-            this.temperature = temperature; // K
-            this.tau         = tau;         // fs
-            this.isLangevin  = true;
-            this.enabled     = false;
+    // Berendsen weak coupling: all its channels' velocities scaled together so the kinetic energy relaxes exponentially
+    // towards its target with time constant tau (fs). Smooth and robust for equilibration, but it suppresses the
+    // kinetic-energy fluctuations, so it does not sample the canonical ensemble; CSVRThermostat does.
+    class BerendsenThermostat extends Thermostat {
+        constructor({ tau = 100, ...options } = {}) {
+            super(options);
+            this.conservesMomentum = true;
+            if (!(tau > 0)) throw new RangeError('BerendsenThermostat: tau must be positive');
+            this.tau = tau;
         }
 
-        apply(store, sim) {
-            const { vx, vy, mass, fixed, count } = store;
-            const dt = sim?.dt ?? 1;
-            let KE = 0;
-            for (let i = 0; i < count; i++) {
-                if (fixed[i]) continue;
-                KE += 0.5 * mass[i] * (vx[i] * vx[i] + vy[i] * vy[i]);
-            }
-            if (KE < 1e-30) return;
-            // The same degrees of freedom Simulation.temperature() divides by, so the thermostat holds the reported temperature.
-            const KE_target = 0.5 * sim.degreesOfFreedom() * KB * this.temperature * FORCE_CONV; // [amu·(Å/fs)²]
-            // Exact solution of dT/dt = (T_target − T)/τ - always real and positive,
-            // unlike the Euler form (1 + dt/τ·(KE_target/KE − 1)) which can go negative.
+        apply(channels, dt, sim) {
+            let K = 0, dof = 0;
+            for (const ch of channels) { K += ch.kinetic(); dof += this.dof(ch, sim); }
+            if (K < 1e-30) return;
+            const target = 0.5 * dof * KB * this.temperature * FORCE_CONV;
+            // The exact solution of dK/dt = (target - K) / tau, always real and positive
             const decay = Math.exp(-dt / this.tau);
-            const lam   = Math.sqrt(decay + (1 - decay) * (KE_target / KE));
-            for (let i = 0; i < count; i++) {
-                if (fixed[i]) continue;
-                vx[i] *= lam; vy[i] *= lam;
-            }
+            const lam = Math.sqrt(decay + (1 - decay) * (target / K));
+            for (const { slot, v } of channels) for (let e = 0; e < slot.length; e++) for (const comp of v) comp[slot[e]] *= lam;
         }
     }
 
-    // Andersen thermostat - stochastic collision model.
-    // At rate nu (1/fs), each particle's velocity is redrawn from Maxwell-Boltzmann
-    // at T_target. Produces the correct canonical ensemble but disrupts velocity
-    // autocorrelation (not suitable for transport property measurements).
-    //
-    // Parameters:
-    //   temperature  - target temperature in Kelvin
-    //   nu           - collision frequency in 1/fs; higher = tighter temperature control
-
-
-    class AndersenForce {
-        constructor({ temperature = 300, nu = 0.01, rng = createRng() } = {}) {
-            this.rng         = rng;
-            this.temperature = temperature; // K
-            this.nu          = nu;          // 1/fs
-            this.isLangevin  = true;
-            this.enabled     = false;
+    // Andersen collisions: each entry of its channels has its velocity redrawn from the Maxwell-Boltzmann distribution
+    // with probability nu dt per step (nu in 1/fs). Canonical, but it destroys velocity correlations, so it does not suit
+    // transport properties.
+    class AndersenThermostat extends Thermostat {
+        constructor({ nu = 0.01, ...options } = {}) {
+            super(options);
+            if (!(nu >= 0)) throw new RangeError('AndersenThermostat: nu must be non-negative');
+            this.nu = nu;
         }
 
-        apply(store, sim) {
-            const { vx, vy, mass, fixed, count } = store;
-            const dt     = sim?.dt ?? 1;
-            const kBT_fc = KB * this.temperature * FORCE_CONV; // [amu·Å²/fs²]
-            const p      = Math.min(1, this.nu * dt);
-            for (let i = 0; i < count; i++) {
-                if (fixed[i]) continue;
-                if (this.rng.random() < p) {
-                    const sig = Math.sqrt(kBT_fc / mass[i]);
-                    vx[i] = sig * this.rng.gaussian();
-                    vy[i] = sig * this.rng.gaussian();
+        apply(channels, dt) {
+            const kBT = KB * this.temperature * FORCE_CONV, p = Math.min(1, this.nu * dt), rng = this.rng;
+            for (const { slot, v, mass } of channels) {
+                for (let e = 0; e < slot.length; e++) {
+                    if (rng.random() >= p) continue;
+                    const j = slot[e], sig = Math.sqrt(kBT / mass[j]);
+                    for (const comp of v) comp[j] = sig * rng.gaussian();
                 }
             }
         }
@@ -1894,18 +2435,23 @@
         })),
     });
 
+    // Every thermostat style also takes an optional group (a name from the input's groups) and every (act every n steps).
     const thermostat = (keys, build) => ({
-        keys,
+        keys: { ...keys, group: null, every: null },
         make(params, context) {
             for (const k of Object.keys(keys)) positive(`fix '${context.style}' ${k}`, params[k]);
-            return build(params, context);
+            const { group = null, every = 1 } = params;
+            if (group !== null && !context.sim.groups.has(group)) throw new RangeError(`createSystem fix '${context.style}': unknown group '${group}'`);
+            return build(params, { ...context, scope: { group, every, rng: context.rng } });
         },
     });
 
-    registerFixStyle('langevin', thermostat({ temperature: 'temperature', damp: 'time' }, (f, { rng }) => new ThermalForce({ temperature: f.temperature, gamma: 1 / f.damp, rng })));
-    registerFixStyle('nvt', thermostat({ temperature: 'temperature', damp: 'time' }, f => new NoseHooverForce({ temperature: f.temperature, tau: f.damp })));
-    registerFixStyle('temp/berendsen', thermostat({ temperature: 'temperature', damp: 'time' }, f => new BerendsenForce({ temperature: f.temperature, tau: f.damp })));
-    registerFixStyle('andersen', thermostat({ temperature: 'temperature', nu: 'frequency' }, (f, { rng }) => new AndersenForce({ temperature: f.temperature, nu: f.nu, rng })));
+    registerFixStyle('langevin', thermostat({ temperature: 'temperature', damp: 'time' }, (f, { scope }) => new LangevinThermostat({ temperature: f.temperature, gamma: 1 / f.damp, ...scope })));
+    registerFixStyle('nvt', thermostat({ temperature: 'temperature', damp: 'time' }, (f, { scope }) => new NoseHooverChainThermostat({ temperature: f.temperature, tau: f.damp, ...scope })));
+    registerFixStyle('temp/berendsen', thermostat({ temperature: 'temperature', damp: 'time' }, (f, { scope }) => new BerendsenThermostat({ temperature: f.temperature, tau: f.damp, ...scope })));
+    registerFixStyle('temp/csvr', thermostat({ temperature: 'temperature', damp: 'time' }, (f, { scope }) => new CSVRThermostat({ temperature: f.temperature, tau: f.damp, ...scope })));
+    registerFixStyle('temp/csvr/regional', thermostat({ temperature: 'temperature', damp: 'time', region: 'length' }, (f, { scope }) => new RegionalCSVRThermostat({ temperature: f.temperature, tau: f.damp, region: f.region, ...scope })));
+    registerFixStyle('andersen', thermostat({ temperature: 'temperature', nu: 'frequency' }, (f, { scope }) => new AndersenThermostat({ temperature: f.temperature, nu: f.nu, ...scope })));
 
     const eachType = (types, kind, check) => { for (const [name, c] of Object.entries(types)) check(`forceField.${kind} '${name}'`, c); };
 
@@ -1935,6 +2481,307 @@
             return new HarmonicAngleForce({ angles: angles.map(a => ({ ...a, theta0: a.theta0 * Math.PI / 180 })) });
         },
     });
+
+    // Velocity Verlet: BAOAB without the thermostat slot, so microcanonical (NVE) dynamics have an honest name.
+    class VelocityVerletIntegrator extends BAOABIntegrator {
+        thermostats() {}
+    }
+
+    // Fixed distances between atom pairs, [[i, j, length], ...] in Å. Positions by SHAKE (Ryckaert, Ciccotti and
+    // Berendsen 1977) against the bond vectors before the drift, which also corrects the velocities by the displacement
+    // over h; velocities by RATTLE (Andersen 1983), removing each pair's relative velocity along its bond. Iterates until
+    // every length is within tolerance (relative) and every stretching rate below tolerance (1/fs), and throws past
+    // maxIter. Fixed atoms do not move.
+    class RattleConstraint extends Constraint {
+        constructor({ pairs, tolerance = 1e-10, maxIter = 500 }) {
+            super();
+            if (!Array.isArray(pairs)) throw new RangeError('RattleConstraint: pairs must be [[i, j, length], ...]');
+            for (const p of pairs) {
+                if (!Array.isArray(p) || p.length !== 3 || !Number.isInteger(p[0]) || !Number.isInteger(p[1]) || p[0] === p[1] || !(p[2] > 0)) {
+                    throw new RangeError(`RattleConstraint: each pair must be [i, j, length] with i != j and length > 0, got ${JSON.stringify(p)}`);
+                }
+            }
+            if (!(tolerance > 0)) throw new RangeError('RattleConstraint: tolerance must be positive');
+            if (!Number.isInteger(maxIter) || maxIter <= 0) throw new RangeError('RattleConstraint: maxIter must be a positive integer');
+            this.pairs = pairs.map(p => [...p]);
+            this.tolerance = tolerance;
+            this.maxIter = maxIter;
+        }
+
+        dof(group = null) {
+            if (!group) return this.pairs.length;
+            let n = 0;
+            for (const [i, j] of this.pairs) if (group.has(i) && group.has(j)) n++;
+            return n;
+        }
+
+        positions(sim, reference, h) {
+            const { x, y, vx, vy, mass, fixed } = sim.store, bc = sim.boundary, tol2 = 2 * this.tolerance;
+            for (let iter = 0; iter < this.maxIter; iter++) {
+                let done = true;
+                for (const [i, j, d] of this.pairs) {
+                    const wi = fixed[i] ? 0 : 1 / mass[i], wj = fixed[j] ? 0 : 1 / mass[j];
+                    if (wi + wj === 0) continue;
+                    const [dx, dy] = bc.minImage(x[i] - x[j], y[i] - y[j], sim);
+                    const d2 = d * d, diff = d2 - (dx * dx + dy * dy);
+                    if (Math.abs(diff) <= tol2 * d2) continue;
+                    done = false;
+                    const [rx, ry] = bc.minImage(reference.x[i] - reference.x[j], reference.y[i] - reference.y[j], sim);
+                    const dot = rx * dx + ry * dy;
+                    if (!(Math.abs(dot) > 1e-12 * d2)) throw new Error(`RattleConstraint: bond ${i}-${j} turned perpendicular to itself in one step; reduce the time step`);
+                    const g = diff / (2 * dot * (wi + wj));
+                    x[i] += g * wi * rx; y[i] += g * wi * ry;
+                    x[j] -= g * wj * rx; y[j] -= g * wj * ry;
+                    vx[i] += g * wi * rx / h; vy[i] += g * wi * ry / h;
+                    vx[j] -= g * wj * rx / h; vy[j] -= g * wj * ry / h;
+                }
+                if (done) return;
+            }
+            throw new Error(`RattleConstraint did not converge in ${this.maxIter} iterations; reduce the time step or loosen the tolerance`);
+        }
+
+        velocities(sim) {
+            const { x, y, vx, vy, mass, fixed } = sim.store, bc = sim.boundary;
+            for (let iter = 0; iter < this.maxIter; iter++) {
+                let done = true;
+                for (const [i, j, d] of this.pairs) {
+                    const wi = fixed[i] ? 0 : 1 / mass[i], wj = fixed[j] ? 0 : 1 / mass[j];
+                    if (wi + wj === 0) continue;
+                    const [dx, dy] = bc.minImage(x[i] - x[j], y[i] - y[j], sim);
+                    const dvx = vx[i] - vx[j], dvy = vy[i] - vy[j];
+                    const dot = dx * dvx + dy * dvy, d2 = dx * dx + dy * dy;
+                    if (Math.abs(dot) <= this.tolerance * d2) continue;
+                    done = false;
+                    const k = dot / (d2 * (wi + wj));
+                    vx[i] -= k * wi * dx; vy[i] -= k * wi * dy;
+                    vx[j] += k * wj * dx; vy[j] += k * wj * dy;
+                }
+                if (done) return;
+            }
+            throw new Error(`RattleConstraint did not converge in ${this.maxIter} iterations; reduce the time step or loosen the tolerance`);
+        }
+
+        assertRemovable(index) {
+            if (this.pairs.some(([i, j]) => i === index || j === index)) {
+                throw new RangeError(`RattleConstraint: cannot remove atom ${index}, which is constrained`);
+            }
+        }
+
+        onRemove(index, last) {
+            for (const p of this.pairs) {
+                if (p[0] === last) p[0] = index;
+                if (p[1] === last) p[1] = index;
+            }
+        }
+    }
+
+    // v folded into [0, L): unchanged when already inside, and 0 if rounding lands on L
+    function wrapCoordinate(v, L) {
+        if (v >= 0 && v < L) return v;
+        const r = v % L + (v < 0 ? L : 0);
+        return r < L || r !== r ? r : 0;
+    }
+
+    const grow = (a, n) => { const b = new a.constructor(n); b.set(a); return b; };
+
+    // Planar rigid bodies, as HOOMD's central-particle bodies: each body is a centre (x, y), an angle theta and their
+    // velocities, with members stored as fixed atoms (store.body = the body index) at body-frame offsets (dx, dy) from the
+    // centre of mass. Members feel the forces; the set sums them into a force and torque on each body, integrates the
+    // body (a free rotor drifts exactly in 2D), and writes the members' positions and velocities back. Every body shares
+    // one template; mass and inertia default to the template's sums. Channels: 'translation' (2 per body) and 'rotation'
+    // (1 per body), each tagged with the body's first member for groups.
+    class RigidBodySet extends IntegrableSet {
+        constructor({ template, mass = null, inertia = null, maxOmega = Infinity }) {
+            super();
+            if (!Array.isArray(template) || !template.length) throw new RangeError('RigidBodySet: template must list the members');
+            for (const m of template) {
+                if (!(m.mass > 0) || !Number.isFinite(m.dx) || !Number.isFinite(m.dy)) throw new RangeError('RigidBodySet: each member needs a positive mass and finite dx, dy');
+            }
+            let M = 0, mx = 0, my = 0, I = 0, reach = 0;
+            for (const m of template) { M += m.mass; mx += m.mass * m.dx; my += m.mass * m.dy; I += m.mass * (m.dx * m.dx + m.dy * m.dy); reach = Math.max(reach, Math.hypot(m.dx, m.dy)); }
+            if (Math.hypot(mx, my) > 1e-9 * M * Math.max(reach, 1)) throw new RangeError('RigidBodySet: template offsets must be measured from the centre of mass');
+            this.template = template.map(m => ({ ...m }));
+            this.bodyMass = mass ?? M;
+            this.bodyInertia = inertia ?? I;
+            if (!(this.bodyInertia > 0) && template.length > 1) throw new RangeError('RigidBodySet: inertia must be positive');
+            this.maxOmega = maxOmega;
+            this.dx = Float64Array.from(template, m => m.dx);
+            this.dy = Float64Array.from(template, m => m.dy);
+            this.count = 0;
+            this._alloc(16);
+            this._owned = new Set();
+            this._channels = null;
+        }
+
+        _alloc(n) {
+            const t = this.template.length;
+            if (!this.x) {
+                for (const k of ['x', 'y', 'theta', 'vx', 'vy', 'omega', 'fx', 'fy', 'torque', 'cos', 'sin', 'mass', 'inertia']) this[k] = new Float64Array(n);
+                this.imageX = new Int32Array(n); this.imageY = new Int32Array(n);
+                this.members = new Int32Array(n * t);
+                return;
+            }
+            for (const k of ['x', 'y', 'theta', 'vx', 'vy', 'omega', 'fx', 'fy', 'torque', 'cos', 'sin', 'mass', 'inertia', 'imageX', 'imageY']) this[k] = grow(this[k], n);
+            this.members = grow(this.members, n * t);
+        }
+
+        // Adds a body at pose { x, y, theta, vx, vy, omega }, creating its members in the store in template order, or, with
+        // members, adopting those store atoms (in template order). Returns the body index.
+        add(store, { x, y, theta = 0, vx = 0, vy = 0, omega = 0 }, members = null) {
+            const t = this.template.length, b = this.count;
+            if (members && members.length !== t) throw new RangeError(`RigidBodySet: a body needs ${t} members`);
+            if (b >= this.x.length) this._alloc(2 * this.x.length);
+            this.count = b + 1;
+            this.x[b] = x; this.y[b] = y; this.theta[b] = theta;
+            this.vx[b] = vx; this.vy[b] = vy; this.omega[b] = omega;
+            this.mass[b] = this.bodyMass; this.inertia[b] = this.bodyInertia;
+            this.imageX[b] = 0; this.imageY[b] = 0;
+            for (let p = 0; p < t; p++) {
+                const m = this.template[p];
+                const i = members ? members[p] : store.add({ x, y, species: m.species, mass: m.mass, charge: m.charge ?? 0, radius: m.radius ?? 1, fixed: true });
+                store.fixed[i] = 1;
+                store.body[i] = b;
+                this.members[b * t + p] = i;
+                this._owned.add(i);
+            }
+            this._channels = null;
+            this._store = store;
+            return b;
+        }
+
+        owns(i) { return this._owned.has(i); }
+
+        assertRemovable(index) {
+            if (this._owned.has(index)) throw new RangeError(`RigidBodySet: cannot remove atom ${index}, which belongs to a rigid body`);
+        }
+
+        onRemove(index, last) {
+            if (!this._owned.has(last)) return;
+            const n = this.count * this.template.length;
+            for (let k = 0; k < n; k++) if (this.members[k] === last) this.members[k] = index;
+            this._owned.delete(last);
+            this._owned.add(index);
+            this._channels = null;
+        }
+
+        kick(h, sim) {
+            const k = h * sim._fconv, { vx, vy, omega, fx, fy, torque, mass, inertia } = this;
+            for (let b = 0; b < this.count; b++) {
+                vx[b] += k * fx[b] / mass[b]; vy[b] += k * fy[b] / mass[b]; omega[b] += k * torque[b] / inertia[b];
+            }
+        }
+
+        drift(h) {
+            const { x, y, theta, vx, vy, omega } = this;
+            for (let b = 0; b < this.count; b++) { x[b] += h * vx[b]; y[b] += h * vy[b]; theta[b] += h * omega[b]; }
+        }
+
+        wrap(sim) {
+            const { x, y, vx, vy, imageX, imageY, members } = this, t = this.template.length, store = sim.store, bc = sim.boundary;
+            for (let b = 0; b < this.count; b++) {
+                const w = bc.wrapPoint(x[b], y[b], vx[b], vy[b], sim);
+                if (!w) continue;
+                x[b] = w.x; y[b] = w.y; vx[b] = w.vx; vy[b] = w.vy;
+                if (!w.jumpX && !w.jumpY) continue;
+                imageX[b] += w.jumpX; imageY[b] += w.jumpY;
+                for (let p = 0; p < t; p++) { const i = members[b * t + p]; store.imageX[i] += w.jumpX; store.imageY[i] += w.jumpY; }
+            }
+        }
+
+        // Member positions: x = X + c dx - s dy and y = Y + s dx + c dy, left to right; y is wrapped when the boundary is
+        // periodic in y, x never (it stays continuous with the body, whose image flags the members share).
+        afterDrift(sim) {
+            const { x: bx, y: by, theta, cos, sin, dx, dy, members } = this, t = this.template.length;
+            const { x, y } = sim.store, H = sim.height, wrapY = sim.boundary.periodicY;
+            for (let b = 0; b < this.count; b++) {
+                const c = Math.cos(theta[b]), s = Math.sin(theta[b]);
+                cos[b] = c; sin[b] = s;
+                const X = bx[b], Y = by[b];
+                for (let p = 0; p < t; p++) {
+                    const i = members[b * t + p];
+                    x[i] = X + c * dx[p] - s * dy[p];
+                    const v = Y + s * dx[p] + c * dy[p];
+                    y[i] = !wrapY || (v >= 0 && v < H) ? v : wrapCoordinate(v, H);
+                }
+            }
+        }
+
+        gatherForces(sim) {
+            const { fx: Fx, fy: Fy, torque, cos, sin, dx, dy, members } = this, t = this.template.length, { fx, fy } = sim.store;
+            for (let b = 0; b < this.count; b++) {
+                const c = cos[b], s = sin[b], base = b * t;
+                let i = members[base];
+                let sx = fx[i], sy = fy[i];
+                for (let p = 1; p < t; p++) { i = members[base + p]; sx += fx[i]; sy += fy[i]; }
+                Fx[b] = sx; Fy[b] = sy;
+                let tq = 0;
+                for (let p = 0; p < t; p++) {
+                    i = members[base + p];
+                    const rx = c * dx[p] - s * dy[p], ry = s * dx[p] + c * dy[p];
+                    tq += rx * fy[i];
+                    tq -= ry * fx[i];
+                }
+                torque[b] = tq;
+            }
+        }
+
+        guard(sim) {
+            const { x, y, theta, vx, vy, omega, fx, fy, torque } = this, max = sim.maxSpeed, mv2 = max * max, stats = sim.stats;
+            for (let b = 0; b < this.count; b++) {
+                if (!Number.isFinite(vx[b] + vy[b] + omega[b] + x[b] + y[b] + theta[b])) {
+                    stats.bodyResets++;
+                    vx[b] = vy[b] = omega[b] = 0;
+                    fx[b] = fy[b] = torque[b] = 0;
+                    if (!Number.isFinite(x[b] + y[b] + theta[b])) { x[b] = sim.width / 2; y[b] = sim.height / 2; theta[b] = 0; }
+                }
+                const s2 = vx[b] * vx[b] + vy[b] * vy[b];
+                if (s2 > mv2) { const f = max / Math.sqrt(s2); vx[b] *= f; vy[b] *= f; stats.speedCaps++; }
+                if (Math.abs(omega[b]) > this.maxOmega) { omega[b] = Math.sign(omega[b]) * this.maxOmega; stats.omegaCaps++; }
+            }
+        }
+
+        // Member velocities v = V + omega x r
+        afterKick(sim) {
+            const { vx: bvx, vy: bvy, omega, cos, sin, dx, dy, members } = this, t = this.template.length, { vx, vy } = sim.store;
+            for (let b = 0; b < this.count; b++) {
+                const c = cos[b], s = sin[b], w = omega[b], vX = bvx[b], vY = bvy[b];
+                for (let p = 0; p < t; p++) {
+                    const i = members[b * t + p];
+                    const rx = c * dx[p] - s * dy[p], ry = s * dx[p] + c * dy[p];
+                    vx[i] = vX - w * ry;
+                    vy[i] = vY + w * rx;
+                }
+            }
+        }
+
+        channels() {
+            if (this._channels && this._channels[0].v[0] === this.vx && this._channels[0].count === this.count) return this._channels;
+            const n = this.count, t = this.template.length;
+            const slot = Int32Array.from({ length: n }, (_, b) => b), atom = Int32Array.from({ length: n }, (_, b) => this.members[b * t]);
+            this._channels = [
+                new Channel({ name: 'translation', slot, atom, v: [this.vx, this.vy], mass: this.mass, x: this.x, y: this.y }),
+                new Channel({ name: 'rotation', slot, atom, v: [this.omega], mass: this.inertia, x: this.x, y: this.y }),
+            ];
+            return this._channels;
+        }
+
+        kinetic() {
+            const { vx, vy, omega, mass, inertia } = this;
+            let k = 0;
+            for (let b = 0; b < this.count; b++) k += 0.5 * mass[b] * (vx[b] * vx[b] + vy[b] * vy[b]) + 0.5 * inertia[b] * omega[b] * omega[b];
+            return k;
+        }
+
+        initVelocities(kBT, rng) {
+            const { vx, vy, omega, mass, inertia } = this;
+            for (let b = 0; b < this.count; b++) {
+                const sv = Math.sqrt(kBT / mass[b]);
+                vx[b] = sv * rng.gaussian();
+                vy[b] = sv * rng.gaussian();
+                omega[b] = Math.sqrt(kBT / inertia[b]) * rng.gaussian();
+            }
+        }
+    }
 
     // The bonded terms of a createSystem input: a style per kind (bond, angle), coefficients per type in
     // forceField.bonds / forceField.angles, and lists of [type, atom indices] (an angle's vertex in the middle).
@@ -1996,9 +2843,10 @@
         return { lj: read('lj'), coul: read('coul') };
     }
 
-    const specialPairs = (count, bonds) => (bonds?.entries.length ? new SpecialPairs(count, bonds.entries.map(b => [b.i, b.j])) : null);
+    const specialPairs = (count, bonds, rigid = []) => (bonds?.entries.length || rigid.length ? new SpecialPairs(count, (bonds?.entries ?? []).map(b => [b.i, b.j]), rigid) : null);
 
-    const TOP$1 = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'bond', 'angle', 'bonds', 'angles', 'special', 'neighbor', 'velocity', 'fixes', 'seed', 'properties'];
+    const TOP$1 = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'bond', 'angle', 'bonds', 'angles', 'special', 'neighbor', 'velocity', 'fixes', 'seed', 'properties', 'integrator', 'groups', 'constraints', 'rigid'];
+    const INTEGRATORS = { baoab: BAOABIntegrator, verlet: VelocityVerletIntegrator };
     const BASE_SPECIES = { mass: 'mass', q: 'charge' };
     const ATOM_FIELDS = { x: 'length', y: 'length', vx: 'velocity', vy: 'velocity' };
     const BOUNDARIES = { 'p p': PeriodicBoundary, 'f p': SlabBoundary, 'f f': ReflectiveBoundary };
@@ -2083,7 +2931,7 @@
         for (const [name, n] of entries) for (let i = 0; i < n; i++, k++) add(name, positions[k][0], positions[k][1]);
     }
 
-    function addPair(sim, pair, spec, species, pairs, neighbor, special, weights) {
+    function addPair(sim, pair, spec, species, pairs, neighbor, special, weights, rigid = false) {
         const charged = Object.values(species).some(sp => sp.q);
         const coulombStyles = () => pairStyleNames(s => s.coulomb).join(', ');
         if (spec === null) {
@@ -2103,7 +2951,7 @@
             throw new RangeError(`createSystem: ${name} plus neighbor skin (${len(reach)}) must be less than half the periodic box length (${len(half)})`);
         };
         const forces = [spec.make(params, { sim, species, pairs, neighbor, checkCutoff })].flat().filter(Boolean);
-        if (special && [...weights.lj, ...weights.coul].some(w => w !== 1)) {
+        if (special && (rigid || [...weights.lj, ...weights.coul].some(w => w !== 1))) {
             for (const force of forces) {
                 if (typeof force.setSpecial !== 'function') throw new RangeError(`createSystem: pair style '${style}' made a force without setSpecial, so it cannot weight bonded pairs`);
                 force.setSpecial(special, weights);
@@ -2123,8 +2971,9 @@
 
     // Converts every dimensioned number of an input from its units style to the internal real units, once, using the
     // dimensions the pair and fix styles declare; anything else passes through for the checks below to judge.
+    const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
+
     function toInternal(input, u, pairSpec, termSpecs) {
-        const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
         const map = (o, dims) => isObj(o) ? Object.fromEntries(Object.entries(o).map(([k, v]) => [k, dims[k] && typeof v === 'number' ? u.toInternal(dims[k], v) : v])) : o;
         const { forceField, atoms, box, timestep, pair, neighbor, velocity, fixes, bond, angle } = input;
         const coeffs = pairSpec?.species ?? {}, speciesDims = { ...BASE_SPECIES, ...coeffs };
@@ -2149,6 +2998,11 @@
             neighbor: map(neighbor, { skin: 'length' }),
             velocity: map(velocity, { temperature: 'temperature' }),
             fixes: Array.isArray(fixes) ? fixes.map(f => map(f, fixStyle(f?.style)?.keys ?? {})) : fixes,
+            rigid: isObj(input.rigid) ? {
+                ...input.rigid,
+                templates: isObj(input.rigid.templates) ? Object.fromEntries(Object.entries(input.rigid.templates).map(([k, t]) => [k, Array.isArray(t) ? t.map(m => map(m, { dx: 'length', dy: 'length' })) : t])) : input.rigid.templates,
+                molecules: Array.isArray(input.rigid.molecules) ? input.rigid.molecules.map(m => map(m, { x: 'length', y: 'length' })) : input.rigid.molecules,
+            } : input.rigid,
         };
     }
 
@@ -2160,7 +3014,7 @@
         const pairSpec = findPairStyle(input.pair);
         const termSpecs = { bond: findTermStyle('bond', input.bond, input.bonds), angle: findTermStyle('angle', input.angle, input.angles) };
         const {
-            units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed, bond, angle, bonds, angles, special, properties,
+            units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed, bond, angle, bonds, angles, special, properties, integrator = 'baoab', groups = {}, constraints = [], rigid,
         } = toInternal(input, u, pairSpec, termSpecs);
         if (!box || typeof box !== 'object') throw new RangeError('createSystem: box { width, height } is required');
         rejectUnknown('createSystem box', box, ['width', 'height']);
@@ -2173,19 +3027,32 @@
 
         const { species, pairs } = readForceField(forceField, pairSpec?.species ?? {});
         const rng = createRng(seed);
-        const sim = new Simulation({ width: box.width, height: box.height, boundary: makeBoundary(boundary), rng, units, ...(timestep !== undefined && { dt: timestep }) });
+        const Integrator = INTEGRATORS[integrator];
+        if (!Integrator) throw new RangeError(`createSystem: unknown integrator '${integrator}'; known: ${Object.keys(INTEGRATORS).join(', ')}`);
+        const sim = new Simulation({ width: box.width, height: box.height, boundary: makeBoundary(boundary), rng, units, integrator: new Integrator(), ...(timestep !== undefined && { dt: timestep }) });
         placeAtoms(sim, atoms, species, box, rng, addProperties(sim.store, properties));
         if ((bonds?.length || angles?.length) && !Array.isArray(atoms)) throw new RangeError('createSystem: bonds and angles need explicit atoms (an array), whose order gives the indices');
         const terms = {
             bond: readTerms('bond', termSpecs.bond, bond, forceField.bonds ?? undefined, bonds, sim.store.count),
             angle: readTerms('angle', termSpecs.angle, angle, forceField.angles ?? undefined, angles, sim.store.count),
         };
+        const molecules = addRigid(sim, rigid, species);
         const weights = readSpecial(special);
-        addPair(sim, pair, pairSpec, species, pairs, neighbor, specialPairs(sim.store.count, terms.bond), weights);
+        addPair(sim, pair, pairSpec, species, pairs, neighbor, specialPairs(sim.store.count, terms.bond, molecules), weights, molecules.length > 0);
+        const shaken = readShake(constraints, terms.bond);
         for (const [kind, t] of Object.entries(terms)) {
             if (!t) continue;
-            const force = termSpecs[kind].make(t.params, { sim, types: t.types, [TERMS[kind].list]: t.entries });
+            const entries = kind === 'bond' ? t.entries.filter(b => !shaken.types.has(b.type)) : t.entries;
+            const force = termSpecs[kind].make(t.params, { sim, types: t.types, [TERMS[kind].list]: entries });
             if (force) sim.addForce(force);
+        }
+
+        if (!groups || typeof groups !== 'object' || Array.isArray(groups)) throw new RangeError('createSystem: groups must be { name: [atom indices] }');
+        for (const [name, indices] of Object.entries(groups)) {
+            if (!Array.isArray(indices) || !indices.every(i => Number.isInteger(i) && i >= 0 && i < sim.store.count)) {
+                throw new RangeError(`createSystem: group '${name}' must list atom indices from 0 to ${sim.store.count - 1}`);
+            }
+            sim.addGroup(name, indices);
         }
 
         for (const fix of fixes) {
@@ -2194,13 +3061,81 @@
             if (!spec) throw new RangeError(`createSystem: unknown fix style '${fix?.style}'; known: ${fixStyleNames().join(', ')}`);
             const { style, ...params } = fix;
             rejectUnknown(`createSystem fix '${style}'`, params, Object.keys(spec.keys));
-            const force = spec.make(params, { sim, rng, style });
-            force.enabled = true;
-            sim.addForce(force);
+            const part = spec.make(params, { sim, rng, style });
+            if (part instanceof Thermostat) { sim.addThermostat(part); continue; }
+            part.enabled = true;
+            sim.addForce(part);
         }
+
+        for (const c of shaken.constraints) sim.addConstraint(c);
 
         if (velocity) setTemperature(sim, velocity);
         return sim;
+    }
+
+    // rigid: { templates: { name: [{ species, dx, dy }] }, molecules: [{ template, x, y, theta }] }: each molecule is a
+    // rigid body of its template's members, appended after the atoms; offsets are taken from the template's centre of mass.
+    // Returns the member index lists, whose pairs the pair force leaves out.
+    function addRigid(sim, rigid, species) {
+        if (rigid === undefined) return [];
+        if (!isObj(rigid)) throw new RangeError('createSystem: rigid must be { templates, molecules }');
+        rejectUnknown('createSystem rigid', rigid, ['templates', 'molecules']);
+        const { templates, molecules = [] } = rigid;
+        if (!isObj(templates)) throw new RangeError('createSystem rigid: templates must be { name: [{ species, dx, dy }] }');
+        if (!Array.isArray(molecules)) throw new RangeError('createSystem rigid: molecules must be an array');
+        const sets = {};
+        for (const [name, members] of Object.entries(templates)) {
+            if (!Array.isArray(members) || !members.length) throw new RangeError(`createSystem rigid: template '${name}' must list its members`);
+            let M = 0, cx = 0, cy = 0;
+            for (const m of members) {
+                rejectUnknown(`createSystem rigid template '${name}' member`, m, ['species', 'dx', 'dy']);
+                if (!(m.species in species)) throw new RangeError(`createSystem rigid: template '${name}' species '${m.species}' is not in forceField`);
+                if (!Number.isFinite(m.dx) || !Number.isFinite(m.dy)) throw new RangeError(`createSystem rigid: template '${name}' members need finite dx and dy`);
+                const mass = species[m.species].mass;
+                M += mass; cx += mass * m.dx; cy += mass * m.dy;
+            }
+            cx /= M; cy /= M;
+            sets[name] = new RigidBodySet({
+                template: members.map(m => {
+                    const sp = species[m.species];
+                    return { species: m.species, mass: sp.mass, charge: sp.q ?? 0, radius: Number.isFinite(sp.sigma) ? sp.sigma / 2 : DEFAULT_RADIUS, dx: m.dx - cx, dy: m.dy - cy };
+                }),
+            });
+        }
+        const lists = [];
+        for (const mol of molecules) {
+            if (!isObj(mol)) throw new RangeError('createSystem rigid: each molecule must be { template, x, y, theta }');
+            rejectUnknown('createSystem rigid molecule', mol, ['template', 'x', 'y', 'theta']);
+            const set = sets[mol.template];
+            if (!set) throw new RangeError(`createSystem rigid: unknown template '${mol.template}'; known: ${Object.keys(sets).join(', ')}`);
+            if (!Number.isFinite(mol.x) || !Number.isFinite(mol.y) || !Number.isFinite(mol.theta ?? 0)) throw new RangeError('createSystem rigid: molecules need finite x, y and theta');
+            const b = set.add(sim.store, { x: mol.x, y: mol.y, theta: mol.theta ?? 0 });
+            const t = set.template.length;
+            lists.push(Array.from(set.members.subarray(b * t, b * t + t)));
+        }
+        for (const set of Object.values(sets)) if (set.count) sim.addRigidBodies(set);
+        return lists;
+    }
+
+    // constraints: [{ style: 'shake', bonds: [type, ...], tolerance?, maxIter? }]: the bonds of those types become fixed
+    // distances at their r0, held by SHAKE and RATTLE, and leave the bond force; they still count as bonds for the special
+    // pair weights.
+    function readShake(constraints, bonds) {
+        if (!Array.isArray(constraints)) throw new RangeError('createSystem: constraints must be an array');
+        const types = new Set(), out = [];
+        for (const c of constraints) {
+            if (!c || c.style !== 'shake') throw new RangeError(`createSystem: unknown constraint style '${c?.style}'; known: shake`);
+            rejectUnknown("createSystem constraint 'shake'", c, ['style', 'bonds', 'tolerance', 'maxIter']);
+            if (!Array.isArray(c.bonds) || !c.bonds.length) throw new RangeError("createSystem constraint 'shake': bonds must list bond types");
+            for (const type of c.bonds) {
+                if (!bonds || !(type in bonds.types)) throw new RangeError(`createSystem constraint 'shake': bond type '${type}' is not in forceField.bonds`);
+                if (!(bonds.types[type].r0 > 0)) throw new RangeError(`createSystem constraint 'shake': bond type '${type}' needs a positive r0`);
+                types.add(type);
+            }
+            const pairs = bonds.entries.filter(b => c.bonds.includes(b.type)).map(b => [b.i, b.j, b.r0]);
+            if (pairs.length) out.push(new RattleConstraint({ pairs, ...(c.tolerance !== undefined && { tolerance: c.tolerance }), ...(c.maxIter !== undefined && { maxIter: c.maxIter }) }));
+        }
+        return { types, constraints: out };
     }
 
     // A lattice model at a temperature, advanced in sweeps. Internally real units like Simulation: rawEnergy and the
@@ -2823,8 +3758,9 @@
     // With a boundary periodic in x, x is handled like y (unwrapped, per-pair shift). With a kernel that has
     // exclusion tables (EwaldKernel), same-molecule pairs get its correction every step, since the reciprocal
     // sum includes them.
-    class PackedPairForce {
+    class PackedPairForce extends Force {
         constructor({ kernel, ljCutoff, skin = 2.0, shellEvery = 1, ljType, ljTypes, ljPairs = [], molId, alwaysCharged, anchored }) {
+            super();
             this.k = kernel;
             this.rcC = kernel.rc;
             this.rcL = ljCutoff;
@@ -3182,8 +4118,9 @@
 
     // 2D screened Coulomb: U = C qi qj K0(r/lambda), shifted-force at rc.
     // Force/r is tabulated against r^2, so the pair loop has no sqrt or Bessel call.
-    class ScreenedCoulomb2DForce {
+    class ScreenedCoulomb2DForce extends Force {
         constructor({ coupling, lambda, rcMult = 4, rMin = 1.5, tableSize = 4096 }) {
+            super();
             this.C      = coupling;
             this.lambda = lambda;
             this.rc     = rcMult * lambda;
@@ -3458,8 +4395,9 @@
     // Reciprocal, self and background terms of the quasi-2D Ewald sum by direct summation over k-vectors, the
     // reference solver (cost N times the number of k-vectors). The real-space part is a pair force with the same
     // EwaldKernel. kernel.probe ({ x, y, q }), if set, is a charge outside the store; its force is added to probe.fx, probe.fy.
-    class EwaldForce {
+    class EwaldForce extends Force {
         constructor({ kernel, accuracy = kernel.accuracy ?? 1e-5 }) {
+            super();
             if (!Number.isFinite(accuracy) || accuracy <= 0 || accuracy >= 1) throw new RangeError('accuracy must be in (0, 1)');
             this.kernel = kernel;
             this.accuracy = accuracy;
@@ -3622,8 +4560,9 @@
     // same weights to interpolate the mesh field back, so total momentum is conserved. Accuracy is the RMS force
     // error relative to the force between two unit charges 1 A apart, as LAMMPS: by default the mesh is the coarsest
     // power-of-two mesh, refined along the coarser spacing, whose Hockney-Eastwood error estimate meets it.
-    class PPPMForce {
+    class PPPMForce extends Force {
         constructor({ kernel, accuracy = 1e-5, order = 5, mesh = null }) {
+            super();
             if (!Number.isFinite(accuracy) || accuracy <= 0 || accuracy >= 1) throw new RangeError('accuracy must be in (0, 1)');
             if (!Number.isInteger(order) || order < 2 || order > 7) throw new RangeError('order must be an integer from 2 to 7');
             if (mesh !== null && !(Array.isArray(mesh) && mesh.length === 2)) throw new RangeError('mesh must be [mx, my] or null');
@@ -3846,6 +4785,108 @@
         }
     }
 
+    // Holds the centre of mass of a group of atoms where it was at its first application, and its momentum at zero: once
+    // a step, after the drifts and before the forces, the group is shifted back and its mean velocity removed. Non-holonomic, so it acts
+    // once rather than in every drift; it removes the group's two centre-of-mass degrees of freedom.
+    class GroupRecenter extends Constraint {
+        holonomic = false;
+
+        constructor({ indices }) {
+            super();
+            this.indices = indices;
+            this.x0      = null;
+            this.y0      = null;
+            this.yu      = null;
+            this.M       = 0;
+        }
+
+        _init(store) {
+            const n = this.indices.length;
+            this.x0 = new Float64Array(n);
+            this.y0 = new Float64Array(n);
+            this.yu = new Float64Array(n);
+            this.M  = 0;
+            for (let k = 0; k < n; k++) {
+                const i = this.indices[k];
+                this.x0[k] = store.x[i];
+                this.y0[k] = store.y[i];
+                this.yu[k] = store.y[i];
+                if (!store.fixed[i]) this.M += store.mass[i];
+            }
+        }
+
+        _measure(store, sim) {
+            let dx = 0, dy = 0, px = 0, py = 0;
+            this.M = 0;
+            for (let k = 0; k < this.indices.length; k++) {
+                const i = this.indices[k];
+                if (store.fixed[i]) continue;
+                const m = store.mass[i];
+                let ddy = store.y[i] - this.yu[k];
+                if (sim.boundary.isPeriodic) ddy = sim.boundary.minImage(0, ddy, sim)[1];
+                this.yu[k] += ddy;
+                this.M += m;
+                dx += m * (store.x[i] - this.x0[k]);
+                dy += m * (this.yu[k] - this.y0[k]);
+                px += m * store.vx[i];
+                py += m * store.vy[i];
+            }
+            if (this.M === 0) return [0, 0, 0, 0];
+            return [dx / this.M, dy / this.M, px / this.M, py / this.M];
+        }
+
+        dof(group = null) {
+            return !group || this.indices.every(i => group.has(i)) ? 2 : 0;
+        }
+
+        adjust(sim) {
+            this.apply(sim.store, sim);
+        }
+
+        apply(store, sim) {
+            if (!this.x0) this._init(store);
+            const [dx, dy, vcx, vcy] = this._measure(store, sim);
+            for (let k = 0; k < this.indices.length; k++) {
+                const i = this.indices[k];
+                if (store.fixed[i]) continue;
+                store.x[i] -= dx;
+                store.y[i] -= dy;
+                if (sim.boundary.isPeriodic) sim.boundary.applyPosition(store, i, sim);
+                this.yu[k] -= dy;
+                store.vx[i] -= vcx;
+                store.vy[i] -= vcy;
+            }
+        }
+
+        onRemove(i, last, store) {
+            const kept = [];
+            for (let k = 0; k < this.indices.length; k++) {
+                if (this.indices[k] !== i) kept.push(k);
+            }
+            this.indices = kept.map(k => this.indices[k] === last ? i : this.indices[k]);
+            if (this.x0) {
+                this.x0 = Float64Array.from(kept, k => this.x0[k]);
+                this.y0 = Float64Array.from(kept, k => this.y0[k]);
+                this.yu = Float64Array.from(kept, k => this.yu[k]);
+            }
+        }
+
+        onResize(sx, sy) {
+            if (!this.x0) return;
+            for (let k = 0; k < this.indices.length; k++) {
+                this.x0[k] *= sx;
+                this.y0[k] *= sy;
+                this.yu[k] *= sy;
+            }
+        }
+
+        offset(store, sim) {
+            if (!this.x0) this._init(store);
+            const [dx, dy] = this._measure(store, sim);
+            return Math.hypot(dx, dy);
+        }
+    }
+
     const MODES = ['potential', 'charge', 'thermo'];
 
     // A_ii = e(selfRadius = 1 A) keeps A positive definite and sets the capacitance.
@@ -3857,14 +4898,15 @@
     // With a k-space solver (EwaldForce or PPPMForce, box periodic in x and y) the matrix is dense: A_ij is the full periodic
     // pair potential, its reciprocal part read from a table, and the electrolyte potential comes from the solver. With a
     // FiniteFieldForce as well, the gold is one conductor (the halves meet through the x boundary): every site obeys
-    // phi_i - E x_i = psi with x unwrapped by field.shift, the field E takes the place of psi_L - psi_R as the macro
+    // phi_i - E x_i = psi with x unwrapped by the image flags, the field E takes the place of psi_L - psi_R as the macro
     // variable (LAMMPS fix electrode ffield), and the potential difference is E times the box width. Mode 'charge' is
     // not offered under the field: solving E for a fixed left charge lets the field source do work E dM (in this planar
     // geometry the total dipole M does not follow W Q), and holding M instead does not hold the electrode charge.
-    class ConstantPotential {
+    class ConstantPotential extends Force {
         constructor({ coulomb, left, right, potential = 0, every = 1, tolerance = 1e-6,
                       maxIterations = 200, selfRadius = 1.0, sites = 'surface', planeLeft, planeRight, invertEvery = 0,
                       mode = 'potential', charge = 0, temperature = 300, thermoTau = 100, rng = createRng(), kspace = null, field = null }) {
+            super();
             if (!MODES.includes(mode)) throw new RangeError(`Unknown constant-potential mode: ${mode}`);
             if (!Number.isFinite(charge)) throw new RangeError('charge must be finite');
             if (!Number.isFinite(thermoTau) || thermoTau <= 0) throw new RangeError('thermoTau must be finite and positive');
@@ -3998,7 +5040,7 @@
                 throw new Error('ConstantPotential needs a boundary that is not periodic in x');
             }
             if (lr) this._setupLR(store, sim);
-            const m = this._selectSites(store);
+            const m = this._selectSites(store, sim);
             const { charge } = store;
             for (let a = 0; a < this.n; a++) if (!this._mask[a]) charge[this.gold[a]] = 0;
             if (m === 0) {
@@ -4082,11 +5124,11 @@
             this._stale = false;
         }
 
-        _selectSites(store) {
+        _selectSites(store, sim) {
             const { n, gold, nLeft, _mask: mask, _actA: actA, active } = this;
-            const { x } = store, sh = this.field?.shift;
+            const { x, imageX } = store, W = this.field ? sim.width : 0;
             const xt = this._xt;
-            for (let a = 0; a < n; a++) xt[a] = x[gold[a]] + (sh ? sh[gold[a]] : 0);
+            for (let a = 0; a < n; a++) xt[a] = this.field ? x[gold[a]] + imageX[gold[a]] * W : x[gold[a]];
             let comL = 0, comR = 0;
             if (this.sites === 'surface') {
                 for (let a = 0; a < nLeft; a++) comL += xt[a];
@@ -4446,16 +5488,17 @@
 
     // Uniform electric field along +x (kcal/(mol A e)) on every charge, as LAMMPS fix efield; with a box periodic
     // in x it applies a potential drop field * width across the cell (finite-field method, Dufils et al., PRL 123,
-    // 195501, 2019). The energy -field * sum q (x + shift) uses shift to unwrap bodies that straddle the x boundary
-    // (the scene's left gold half gets +width), so the sawtooth of -field * x lies where no charge crosses.
+    // 195501, 2019). The energy -field * sum q x uses each charge's unwrapped x, x + imageX * width, so the sawtooth of
+    // -field * x lies where no charge crosses (a scene can start atoms one image on to place it).
     // probe ({ x, y, q }), if given, is a charge outside the store; its force is added to probe.fx.
-    class FiniteFieldForce {
-        constructor({ field = 0, shift = null, probe = null } = {}) {
+    class FiniteFieldForce extends Force {
+        constructor({ field = 0, probe = null } = {}) {
+            super();
             if (!Number.isFinite(field)) throw new RangeError('field must be finite');
             this.field = field;
-            this.shift = shift;
             this.probe = probe;
         }
+
 
         apply(store) {
             const E = this.field;
@@ -4466,101 +5509,210 @@
             if (p && p.q) p.fx = (p.fx ?? 0) + p.q * E;
         }
 
-        energy(store) {
-            const { x, charge, count } = store, shift = this.shift;
+        energy(store, sim) {
+            const { x, imageX, charge, count } = store, W = sim.width;
             let m = 0;
-            for (let i = 0; i < count; i++) if (charge[i] !== 0) m += charge[i] * (x[i] + (shift ? shift[i] : 0));
+            for (let i = 0; i < count; i++) if (charge[i] !== 0) m += charge[i] * (x[i] + imageX[i] * W);
             const p = this.probe;
             if (p && p.q) m += p.q * p.x;
             return -this.field * m;
         }
     }
 
-    class GroupRecenter {
-        constructor({ indices }) {
-            this.indices = indices;
-            this.x0      = null;
-            this.y0      = null;
-            this.yu      = null;
-            this.M       = 0;
+    // A site moved by code rather than by the dynamics, as LAMMPS fix move: a stored atom (index) that is never integrated,
+    // pushing every atom within cutoff with a shifted-force Lennard-Jones term (its sigma and epsilon mixed with each atom's
+    // type: types[ljType[i]], -1 for none) and, with a kernel and a charge, a tabulated Coulomb term. setTarget(point,
+    // steps) places it (the first time) or glides it there over steps; it grows from nothing over growSteps on placement.
+    // The work it does while moving (the trapezoid of its force before and after each move times the displacement) goes to
+    // sim.ledger.work; placing, growing and removing it are discrete changes, which bump the ledger's epoch. fx, fy is
+    // the total force it exerts on the atoms, less extraForce (another solver's push on it, such as k-space, accumulated
+    // since the last apply, which the site takes and clears). onActivate
+    // and onDeactivate run when it is placed and removed. Below minR2 (Å²) the Lennard-Jones term is held at its value
+    // there, so a site dropped onto an atom does not blow it away.
+    class KinematicSite extends Force {
+        constructor({ index, cutoff, sigma, epsilon, types = [], ljType, mix = ljMix, kernel = null, charge = 0, growSteps = 0,
+                      minR2 = 3, extraForce = null, onActivate = null, onDeactivate = null }) {
+            super();
+            if (!Number.isInteger(index) || index < 0) throw new RangeError('KinematicSite: index must be an atom index');
+            if (!(cutoff > 0)) throw new RangeError('KinematicSite: cutoff must be positive');
+            if (!Number.isInteger(growSteps) || growSteps < 0) throw new RangeError('KinematicSite: growSteps must be a non-negative integer');
+            if (!Number.isFinite(charge)) throw new RangeError('KinematicSite: charge must be finite');
+            for (const t of types) {
+                if (0.5 * (t.sigma + sigma) * 2 ** (1 / 6) >= cutoff) throw new RangeError('KinematicSite: sigma puts the repulsive core beyond the cutoff');
+            }
+            Object.assign(this, { index, cutoff, sigma, epsilon, types, ljType, mix, kernel, growSteps, minR2, extraForce, onActivate, onDeactivate });
+            this.rc2 = cutoff * cutoff;
+            this.a12 = new Float64Array(types.length);
+            this.a6 = new Float64Array(types.length);
+            this.fc = new Float64Array(types.length);
+            this.active = false;
+            this.fx = 0;
+            this.fy = 0;
+            this.probe = { x: 0, y: 0, q: 0, fx: 0, fy: 0 };
+            this._charge = charge;
+            this._scale = 1;
+            this._grow = 1;
+            this._target = { x: 0, y: 0, left: 0, dx: 0, dy: 0 };
+            this._pending = null;
+            this._sim = null;
+            this._setScale(1);
         }
 
-        _init(store) {
-            const n = this.indices.length;
-            this.x0 = new Float64Array(n);
-            this.y0 = new Float64Array(n);
-            this.yu = new Float64Array(n);
-            this.M  = 0;
-            for (let k = 0; k < n; k++) {
-                const i = this.indices[k];
-                this.x0[k] = store.x[i];
-                this.y0[k] = store.y[i];
-                this.yu[k] = store.y[i];
-                if (!store.fixed[i]) this.M += store.mass[i];
-            }
+        attach(sim) {
+            this._sim = sim;
+            sim.store.kinematic[this.index] = 1;
+            sim.store.fixed[this.index] = 1;
+            sim.markTopologyStale();
         }
 
-        _measure(store, sim) {
-            let dx = 0, dy = 0, px = 0, py = 0;
-            this.M = 0;
-            for (let k = 0; k < this.indices.length; k++) {
-                const i = this.indices[k];
-                if (store.fixed[i]) continue;
-                const m = store.mass[i];
-                let ddy = store.y[i] - this.yu[k];
-                if (sim.boundary.isPeriodic) ddy = sim.boundary.minImage(0, ddy, sim)[1];
-                this.yu[k] += ddy;
-                this.M += m;
-                dx += m * (store.x[i] - this.x0[k]);
-                dy += m * (this.yu[k] - this.y0[k]);
-                px += m * store.vx[i];
-                py += m * store.vy[i];
+        get scale() { return this._scale; }
+
+        get charge() { return this._charge; }
+
+        setCharge(q) {
+            if (!Number.isFinite(q)) throw new RangeError('KinematicSite: charge must be finite');
+            this._bump();
+            this._charge = q;
+            this.probe.q = q * this._scale;
+        }
+
+        _bump() { this._sim?.ledger.bump(); }
+
+        _setScale(s) {
+            this._scale = s;
+            const sig = this.sigma * s, rc2 = this.rc2;
+            for (let t = 0; t < this.types.length; t++) {
+                const m = this.mix(this.types[t], { sigma: sig, epsilon: this.epsilon });
+                const s6 = m.sigma ** 6;
+                this.a12[t] = 48 * m.epsilon * s6 * s6;
+                this.a6[t] = 24 * m.epsilon * s6;
+                this.fc[t] = this.a12[t] / rc2 ** 7 - this.a6[t] / rc2 ** 4;
             }
-            if (this.M === 0) return [0, 0, 0, 0];
-            return [dx / this.M, dy / this.M, px / this.M, py / this.M];
+            this.probe.q = this._charge * s;
+        }
+
+        // Places the site at point, or glides it there over steps if it is already placed; null removes it.
+        setTarget(point, steps = 1) {
+            const sim = this._sim, store = sim.store, i = this.index, c = this._target;
+            if (point === null || point === undefined) {
+                if (!this.active) return;
+                this.active = false;
+                this.fx = this.fy = 0;
+                this.onDeactivate?.(this);
+                this._bump();
+                return;
+            }
+            for (const k of ['x', 'y']) if (!Number.isFinite(point[k])) throw new RangeError(`KinematicSite: target ${k} must be finite`);
+            if (!Number.isInteger(steps) || steps <= 0) throw new RangeError('KinematicSite: steps must be a positive integer');
+            const W = sim.width, H = sim.height;
+            c.x = Math.min(W, Math.max(0, point.x));
+            c.y = ((point.y % H) + H) % H;
+            if (this.active) {
+                let dy = c.y - store.y[i];
+                dy -= H * Math.round(dy / H);
+                c.left = steps; c.dx = (c.x - store.x[i]) / steps; c.dy = dy / steps;
+                return;
+            }
+            this.active = true;
+            c.left = 0;
+            store.x[i] = c.x; store.y[i] = c.y;
+            this._grow = 0;
+            this._setScale(this.growSteps > 0 ? 0 : 1);
+            if (this.growSteps === 0) this._grow = 1;
+            this.probe.x = c.x; this.probe.y = c.y;
+            this.onActivate?.(this);
+            this.fx = this.fy = 0;
+            this._bump();
+        }
+
+        // Called by the integrator after the drifts, before the forces
+        move(sim) {
+            if (!this.active) return;
+            const c = this._target, store = sim.store, i = this.index, H = sim.height;
+            if (c.left > 0) {
+                c.left--;
+                const x0 = store.x[i], y0 = store.y[i];
+                store.x[i] = c.left === 0 ? c.x : store.x[i] + c.dx;
+                store.y[i] = c.left === 0 ? c.y : wrapCoordinate(store.y[i] + c.dy, H);
+                let dy = store.y[i] - y0;
+                dy -= H * Math.round(dy / H);
+                this._pending = { dx: store.x[i] - x0, dy, fx: this.fx, fy: this.fy };
+            }
+            if (this._grow < this.growSteps) { this._setScale(++this._grow / this.growSteps); this._bump(); }
+            this.probe.x = store.x[i]; this.probe.y = store.y[i];
         }
 
         apply(store, sim) {
-            if (!this.x0) this._init(store);
-            const [dx, dy, vcx, vcy] = this._measure(store, sim);
-            for (let k = 0; k < this.indices.length; k++) {
-                const i = this.indices[k];
-                if (store.fixed[i]) continue;
-                store.x[i] -= dx;
-                store.y[i] -= dy;
-                if (sim.boundary.isPeriodic) sim.boundary.applyPosition(store, i, sim);
-                this.yu[k] -= dy;
-                store.vx[i] -= vcx;
-                store.vy[i] -= vcy;
+            if (!this.active) return;
+            const { x, y, fx, fy, charge } = store, me = this.index, px = x[me], py = y[me], q = this.probe.q;
+            const { a12, a6, fc, ljType, rc2, minR2 } = this, W = sim.width, H = sim.height;
+            const wrapX = sim.boundary.periodicX, wrapY = sim.boundary.periodicY;
+            const tab = this.kernel?.table, tn = this.kernel?.n, tscale = tn / rc2;
+            let sx = 0, sy = 0;
+            for (let i = 0; i < store.count; i++) {
+                if (i === me) continue;
+                let dx = x[i] - px;
+                if (wrapX) dx -= W * Math.round(dx / W);
+                if (dx * dx >= rc2) continue;
+                let dy = y[i] - py;
+                if (wrapY) dy -= H * Math.round(dy / H);
+                const d2 = dx * dx + dy * dy;
+                if (d2 >= rc2) continue;
+                let f = 0;
+                const t = ljType[i];
+                if (t >= 0) {
+                    const r2 = d2 < minR2 ? minR2 : d2, r2i = 1 / r2, r6i = r2i * r2i * r2i;
+                    f += r2i * (a12[t] * r6i * r6i - a6[t] * r6i) - fc[t];
+                }
+                if (tab && charge[i] !== 0) {
+                    const u = d2 * tscale, k = u | 0;
+                    f += q * charge[i] * (tab[k] + (tab[k + 1] - tab[k]) * (u - k));
+                }
+                fx[i] += f * dx; fy[i] += f * dy;
+                sx += f * dx; sy += f * dy;
+            }
+            this.fx = sx; this.fy = sy;
+            const extra = this.extraForce;
+            if (extra) { this.fx -= extra.fx; this.fy -= extra.fy; extra.fx = 0; extra.fy = 0; }
+            const p = this._pending;
+            if (p) {
+                sim.ledger.work += 0.5 * ((p.fx + this.fx) * p.dx + (p.fy + this.fy) * p.dy);
+                this._pending = null;
             }
         }
 
-        onRemove(i, last, store) {
-            const kept = [];
-            for (let k = 0; k < this.indices.length; k++) {
-                if (this.indices[k] !== i) kept.push(k);
+        potentialEnergy(store, sim) {
+            if (!this.active) return 0;
+            const { x, y, charge } = store, me = this.index, px = x[me], py = y[me], q = this.probe.q;
+            const { a12, a6, fc, ljType, rc2, minR2 } = this, rc6 = rc2 ** 3, W = sim.width, H = sim.height;
+            const wrapX = sim.boundary.periodicX, wrapY = sim.boundary.periodicY;
+            let e = 0;
+            for (let i = 0; i < store.count; i++) {
+                if (i === me) continue;
+                let dx = x[i] - px;
+                if (wrapX) dx -= W * Math.round(dx / W);
+                if (dx * dx >= rc2) continue;
+                let dy = y[i] - py;
+                if (wrapY) dy -= H * Math.round(dy / H);
+                const d2 = dx * dx + dy * dy;
+                if (d2 >= rc2) continue;
+                const t = ljType[i];
+                if (t >= 0) {
+                    const r2 = d2 < minR2 ? minR2 : d2, i6 = 1 / (r2 * r2 * r2);
+                    e += a12[t] / 12 * (i6 * i6 - 1 / (rc6 * rc6)) - a6[t] / 6 * (i6 - 1 / rc6) + fc[t] * (r2 - rc2) / 2;
+                    if (d2 < minR2) e += (i6 / r2 * (a12[t] * i6 - a6[t]) - fc[t]) * (minR2 - d2) / 2;
+                }
+                if (this.kernel && charge[i] !== 0) e += q * charge[i] * this.kernel.energyR2(d2);
             }
-            this.indices = kept.map(k => this.indices[k] === last ? i : this.indices[k]);
-            if (this.x0) {
-                this.x0 = Float64Array.from(kept, k => this.x0[k]);
-                this.y0 = Float64Array.from(kept, k => this.y0[k]);
-                this.yu = Float64Array.from(kept, k => this.yu[k]);
-            }
+            return e;
         }
 
-        onResize(sx, sy) {
-            if (!this.x0) return;
-            for (let k = 0; k < this.indices.length; k++) {
-                this.x0[k] *= sx;
-                this.y0[k] *= sy;
-                this.yu[k] *= sy;
-            }
+        assertRemovable(index) {
+            if (index === this.index) throw new RangeError('KinematicSite: cannot remove the site atom');
         }
 
-        offset(store, sim) {
-            if (!this.x0) this._init(store);
-            const [dx, dy] = this._measure(store, sim);
-            return Math.hypot(dx, dy);
+        onRemove(index, last) {
+            if (this.index === last) this.index = index;
         }
     }
 
@@ -4568,8 +5720,9 @@
     // Internally scales to kcal/(mol·Å) via FORCE_CONV so the BAOAB integrator
     // produces the correct acceleration regardless of particle mass.
 
-    class GravityForce {
+    class GravityForce extends Force {
         constructor({ gx = 0, gy = 0 } = {}) {
+            super();
             this.gx = gx; // Å/fs²
             this.gy = gy; // Å/fs²
         }
@@ -4589,8 +5742,9 @@
     // The drag is an exact exponential relaxation (like the OU thermostat), so it
     // is stable at any strength, and a stationary cursor damps local motion the
     // way a finger in water does.
-    class MouseForce {
+    class MouseForce extends Force {
         constructor({ dist = 120, strength = 0.06, drag = 0, dragMax = 0.1, dragThreshold = 0.05 } = {}) {
+            super();
             this.dist     = dist;
             this.strength = strength;
             this.drag     = drag;           // relaxation rate in 1/fs; 0 disables stirring
@@ -4664,8 +5818,9 @@
 
     // LJ interaction between the cursor (virtual particle) and all real particles.
     // Particles within sigma*cutoffMult are attracted; those closer than ~1.12*sigma are repelled.
-    class MouseLJForce {
+    class MouseLJForce extends Force {
         constructor({ epsilon = 0.002, sigma = 50, cutoffMult = 2.5 } = {}) {
+            super();
             this.epsilon    = epsilon;
             this.sigma      = sigma;
             this.cutoffMult = cutoffMult;
@@ -4996,7 +6151,13 @@
             this.onRemove = onRemove;
         }
 
+        // Whether (x, y) is a position applyPosition leaves alone.
+        contains(x, y, sim) { return true; }
+
         applyPosition() {}
+
+        // Bodies are not removed; their members are, which a rigid set refuses.
+        wrapPoint() { return null; }
 
         minImage(dx, dy) { return [dx, dy]; }
 
@@ -5073,36 +6234,6 @@
         const offset = nl && nr ? -0.5 * (left / nl + right / nr) : 0;
         for (let i = 0; i < nb; i++) phi[i] += offset;
         return phi;
-    }
-
-    // Marsaglia and Tsang (2000), shape a >= 1.
-    function randGamma(rng, a) {
-        const randG = rng.gaussian;
-        const d = a - 1 / 3, c = 1 / Math.sqrt(9 * d);
-        for (;;) {
-            let g, v;
-            do { g = randG(); v = 1 + c * g; } while (v <= 0);
-            v = v * v * v;
-            const u = rng.random();
-            if (u < 1 - 0.0331 * g * g * g * g) return d * v;
-            if (Math.log(u) < 0.5 * g * g + d * (1 - v + Math.log(v))) return d * v;
-        }
-    }
-
-    function sumSquaredGaussians(rng, n) {
-        if (n >= 2) return 2 * randGamma(rng, n / 2);
-        let sum = 0;
-        for (let k = 0; k < n; k++) { const g = rng.gaussian(); sum += g * g; }
-        return sum;
-    }
-
-    // Stochastic velocity rescaling (Bussi, Donadio and Parrinello, J. Chem. Phys. 126, 014101, 2007): the factor
-    // that takes kinetic energy K of nf degrees of freedom one step of length c = exp(-dt / tau) towards kT.
-    function rescaleFactor(rng, K, nf, kT, c) {
-        if (nf <= 0 || !(K > 0)) return 1;
-        const Kt = 0.5 * nf * kT, r = rng.gaussian();
-        const Knew = K + (1 - c) * (Kt * (sumSquaredGaussians(rng, nf - 1) + r * r) / nf - K) + 2 * r * Math.sqrt(K * Kt / nf * (1 - c) * c);
-        return Knew > 0 ? Math.sqrt(Knew / K) : 0;
     }
 
     const goldCache = new Map();
@@ -5359,7 +6490,8 @@
                 oneOf('electrode mode', mode, ELECTRODE_MODES);
                 for (const constraint of constraints) sim.removeConstraint(constraint);
                 constraints = [];
-                for (const i of gold) { store.fixed[i] = 0; if (anchored) anchored[i] = 0; }
+                sim.setFixed(gold, false);
+                if (anchored) for (const i of gold) anchored[i] = 0;
                 if (mode === 'recenter') {
                     for (const indices of [electrodes.left, electrodes.right]) {
                         const constraint = new GroupRecenter({ indices });
@@ -5369,7 +6501,7 @@
                     return;
                 }
                 for (const i of mode === 'frozen' ? gold : back) {
-                    store.fixed[i] = 1; store.vx[i] = 0; store.vy[i] = 0;
+                    sim.setFixed(i, true);
                     if (anchored) anchored[i] = 1;
                 }
             },
@@ -5423,8 +6555,9 @@
         'forceField', 'coulomb', 'accuracy', 'pppmOrder', 'pppmMesh', 'coulombCutoff', 'coulombAlpha', 'ljCutoff', 'skin', 'shellEvery',
         'thermostatEvery', 'auLayers', 'latticeA', 'electrodeMode', 'charge', 'chargeMode', 'potential', 'electrodeCharge', 'thermoTau',
         'cpmEvery', 'cpmSites', 'cpmInvertEvery', 'ionBin', 'waterBin', 'window', 'selfRadius', 'cursorSigma', 'cursorEpsilon',
-        'cursorCharge', 'cursorCutoff', 'cursorGrowSteps', 'start', 'healSteps', 'seed',
+        'cursorCharge', 'cursorCutoff', 'cursorGrowSteps', 'start', 'healSteps', 'seed', 'region',
     ];
+    const THERMOSTATS = ['csvr', 'langevin', 'csvr/regional', 'nose-hoover'];
     const LJ_INDEX = { Au: 0, Na: 1, Cl: 2, O: 3 };
     const FF_FIELDS = { Au: ['epsilon', 'sigma', 'mass'], Na: ['epsilon', 'sigma', 'mass', 'q'], Cl: ['epsilon', 'sigma', 'mass', 'q'], water: ['qO', 'epsilon', 'sigma'] };
 
@@ -5451,7 +6584,7 @@
         ionBin = 1.0, waterBin = 0.5, window = 900,
         selfRadius = 1.0,
         cursorSigma = 4.0, cursorEpsilon = 3.0, cursorCharge = 1, cursorCutoff = 8, cursorGrowSteps = 40,
-        start = null, healSteps = null, seed,
+        start = null, healSteps = null, seed, region = 20,
         ...rest
     } = {}) {
         for (const k of ['ionScale', 'waterScale', 'ionMassScale', 'auIon']) {
@@ -5462,14 +6595,15 @@
         const LJ_TYPES = [ff.Au, ff.Na, ff.Cl, { epsilon: ff.water.epsilon, sigma: ff.water.sigma }];
         const charges = { Na: ff.Na.q, Cl: ff.Cl.q, O: ff.water.qO };
         const rng = createRng(seed);
-        const randG = rng.gaussian;
         for (const [name, v] of Object.entries({ width, height, dt, coulombCutoff, ljCutoff, maxSpeed, cursorSigma, cursorCutoff })) positive$1(name, v);
         positiveInt('auLayers', auLayers);
         if (latticeA === null) latticeA = relaxGoldSlab({ auLayers: 2 * auLayers, ljCutoff, gold: ff.Au }).spacing;
         positive$1('latticeA', latticeA);
         for (const [name, v] of Object.entries({ coulombAlpha, temperature, cursorEpsilon, gamma, ionGamma, waterDensity, pairsPerWater, skin })) nonNegative$1(name, v);
         for (const [name, v] of Object.entries({ shellEvery, thermostatEvery })) positiveInt(name, v);
-        oneOf('thermostat', thermostatKind, ['csvr', 'langevin']);
+        const custom = thermostatKind instanceof Thermostat || (Array.isArray(thermostatKind) && thermostatKind.length && thermostatKind.every(t => t instanceof Thermostat));
+        if (!custom) oneOf('thermostat', thermostatKind, THERMOSTATS);
+        positive$1('region', region);
         positive$1('tau', tau);
         checkElectrodeOptions({ auLayers, electrodeMode, charge, chargeMode, chargeModes: ['uniform', 'potential', 'charge', 'thermo'], potential, cpmEvery, cpmSites });
         oneOf('coulomb solver', coulombKind, ['dsf', 'ewald', 'pppm']);
@@ -5504,7 +6638,7 @@
 
         // Long range: the box is periodic in x as well, the gold halves meet through the x boundary, and the voltage is a
         // uniform field across the cell (finite-field method).
-        const sim = new Simulation({ count: 0, width, height, boundary: longRange ? new PeriodicBoundary() : new SlabBoundary(), dt, maxSpeed });
+        const sim = new Simulation({ count: 0, width, height, boundary: longRange ? new PeriodicBoundary() : new SlabBoundary(), dt, maxSpeed, rng });
         const store = sim.store;
         const { electrodes, surfL, surfR, backL, backR } = addElectrodes(store, {
             auLayers, nRows, ySp, gold: ff.Au, charge: 0,
@@ -5565,15 +6699,21 @@
         for (let i = 0; i < nAu; i++) alwaysCharged[i] = 1;
         const anchored = new Uint8Array(total);
 
+        const water = new RigidBodySet({
+            template: [
+                { species: 'O', mass: mO, charge: qO, radius: ff.water.sigma / 2, dx: offX[0], dy: offY[0] },
+                { species: 'H', mass: mH, charge: qH, radius: 0.5, dx: offX[1], dy: offY[1] },
+                { species: 'H', mass: mH, charge: qH, radius: 0.5, dx: offX[2], dy: offY[2] },
+            ],
+            mass: M, inertia: Iz, maxOmega: 0.3,
+        });
+        waterPos.forEach((p, b) => water.add(store, { x: p.x, y: p.y, theta: p.theta ?? rng.random() * 2 * Math.PI }, [oIndex[b], hIndex[2 * b], hIndex[2 * b + 1]]));
+        sim.addRigidBodies(water);
         const body = {
             count: nW, mass: M, inertia: Iz, o: oIndex, h: hIndex,
-            x: new Float64Array(nW), y: new Float64Array(nW), theta: new Float64Array(nW),
-            vx: new Float64Array(nW), vy: new Float64Array(nW), omega: new Float64Array(nW),
+            x: water.x.subarray(0, nW), y: water.y.subarray(0, nW), theta: water.theta.subarray(0, nW),
+            vx: water.vx.subarray(0, nW), vy: water.vy.subarray(0, nW), omega: water.omega.subarray(0, nW),
         };
-        const { x: bx, y: by, theta: th, vx: bvx, vy: bvy, omega: om } = body;
-        const cb = new Float64Array(nW), sb = new Float64Array(nW);
-        const bfx = new Float64Array(nW), bfy = new Float64Array(nW), btau = new Float64Array(nW);
-        waterPos.forEach((p, b) => { bx[b] = p.x; by[b] = p.y; th[b] = p.theta ?? rng.random() * 2 * Math.PI; });
 
         if (cursorCutoff > height / 2) throw new RangeError('cursorCutoff must not exceed height / 2');
         for (const t of LJ_TYPES) {
@@ -5585,15 +6725,13 @@
         const kspace = !longRange ? null : coulombKind === 'ewald'
             ? new EwaldForce({ kernel: coulomb, accuracy })
             : new PPPMForce({ kernel: coulomb, accuracy, order: pppmOrder, mesh: pppmMesh });
-        // x + fieldShift is each charge's x unwrapped: the left gold half sits one box width on, so the field's sawtooth
-        // lies inside the gold; wrap() moves the shift with any charge that crosses x = 0, keeping the field energy continuous.
-        const fieldShift = longRange ? new Float64Array(total) : null;
-        if (fieldShift) for (const i of electrodes.left) fieldShift[i] = width;
-        const field = longRange ? new FiniteFieldForce({ shift: fieldShift }) : null;
+        // The left gold half sits one box width on (image flag 1), so the field's sawtooth lies inside the gold; image
+        // flags then keep every charge's x unwrapped and the field energy continuous.
+        if (longRange) for (const i of electrodes.left) store.imageX[i] = 1;
+        const field = longRange ? new FiniteFieldForce() : null;
         const pairs = new PackedPairForce({
             kernel: coulomb, ljCutoff, skin, shellEvery, ljType, ljTypes: LJ_TYPES, ljPairs, molId, alwaysCharged, anchored,
         });
-        const thermostat = new ThermalForce({ temperature, gamma: ionGamma, rng });
         const meanX = list => list.reduce((t, i) => t + store.x[i], 0) / list.length;
         const cpm = chargeMode !== 'uniform'
             ? new ConstantPotential({
@@ -5623,17 +6761,15 @@
 
         const ionSlots = Int32Array.from({ length: nIon }, (_, k) => nAu + k);
         const ionsOf = sp => ionSlots.filter(i => store.species[i] === sp);
-        const indices = { Au: Int32Array.from([...electrodes.left, ...electrodes.right]), Na: ionsOf('Na'), Cl: ionsOf('Cl'), O: oIndex, H: hIndex };
-        const stats = { bodyResets: 0, speedCaps: 0, omegaCaps: 0 };
-        // heat: energy the thermostats put in; work: energy the moving cursor put in; epoch: counts discrete external changes
-        // (settings, cursor on, off or growing, relax), across which the conserved energy jumps.
-        const account = { heat: 0, work: 0, epoch: 0 };
-        const bump = () => { account.epoch++; };
-        const state = { gamma, maxOmega: 0.3, thermostat: thermostatKind };
-        let thermoCount = 0, timeFs = 0;
-        const { x, y, vx, vy, fx, fy, mass, fixed } = store;
+        const gold = Int32Array.from([...electrodes.left, ...electrodes.right]);
+        const indices = { Au: gold, Na: ionsOf('Na'), Cl: ionsOf('Cl'), O: oIndex, H: hIndex };
+        const stats = sim.stats;
+        // The ledger's heat is the energy the thermostats put in, its work the energy the moving cursor put in, and its
+        // epoch counts discrete external changes (settings, cursor on, off or growing, relax), across which the conserved
+        // energy jumps.
+        const bump = () => sim.ledger.bump();
+        const { x, y, vx, vy, mass, fixed } = store;
 
-        // The water slab steps itself (advance), so it applies modes.constraints there rather than through sim.step.
         const modes = electrodeModes({ sim, store, electrodes, back: [...backL, ...backR], anchored });
         const setElectrodeMode = mode => {
             bump();
@@ -5643,386 +6779,109 @@
             pairs.invalidate();
         };
 
-        // The water geometry is symmetric: offY[0] = 0, offX[2] = offX[1], offY[2] = -offY[1].
-        const oOff = offX[0], hOffX = offX[1], hOffY = offY[1];
-        const wrapY = v => {
-            if (v >= 0 && v < height) return v;
-            const r = v % height + (v < 0 ? height : 0);
-            return r < height || r !== r ? r : 0;
-        };
+        // The cursor is a kinematic site; under long range it is also a charge the k-space solver and the field see
+        // (its probe), whose push from them is taken off the cursor's own force.
+        const site = new KinematicSite({
+            index: cur, cutoff: cursorCutoff, sigma: cursorSigma, epsilon: cursorEpsilon, types: LJ_TYPES, ljType, kernel: cursorKernel,
+            charge: cursorCharge, growSteps: cursorGrowSteps, minR2: 3,
+            onActivate: s => { coulomb.probe = s.probe; if (field) field.probe = s.probe; cpm?.invalidate(); },
+            onDeactivate: () => { coulomb.probe = null; if (field) field.probe = null; cpm?.invalidate(); },
+        });
+        if (kspace) site.extraForce = site.probe;
 
-        const syncSites = () => {
-            for (let b = 0; b < nW; b++) {
-                const c = Math.cos(th[b]), s = Math.sin(th[b]);
-                cb[b] = c; sb[b] = s;
-                const X = bx[b], Y = by[b], ax = c * hOffX, ay = s * hOffX, ex = s * hOffY, ey = c * hOffY;
-                let i = oIndex[b];
-                x[i] = X + c * oOff; y[i] = wrapY(Y + s * oOff);
-                i = hIndex[2 * b];
-                x[i] = X + ax - ex; y[i] = wrapY(Y + ay + ey);
-                i = hIndex[2 * b + 1];
-                x[i] = X + ax + ex; y[i] = wrapY(Y + ay - ey);
-            }
-        };
-
-        const gatherForces = () => {
-            for (let b = 0; b < nW; b++) {
-                const c = cb[b], s = sb[b];
-                const o = oIndex[b], h1 = hIndex[2 * b], h2 = hIndex[2 * b + 1];
-                const ax = c * hOffX, ay = s * hOffX, ex = s * hOffY, ey = c * hOffY;
-                bfx[b] = fx[o] + fx[h1] + fx[h2];
-                bfy[b] = fy[o] + fy[h1] + fy[h2];
-                btau[b] = c * oOff * fy[o] - s * oOff * fx[o]
-                    + (ax - ex) * fy[h1] - (ay + ey) * fx[h1]
-                    + (ax + ex) * fy[h2] - (ay - ey) * fx[h2];
-            }
-        };
-
+        // Forces in the order the water slab has always applied them, then setBias's function
+        if (cpm) sim.addForce(cpm);
+        sim.addForce(pairs);
+        if (kspace) sim.addForce(kspace).addForce(field);
+        sim.addForce(site);
         let bias = null;
-        const computeForces = () => {
-            store.resetForces();
-            if (cpm) cpm.apply(store, sim);
-            pairs.apply(store, sim);
-            if (kspace) {
-                probe.fx = 0; probe.fy = 0;
-                kspace.apply(store, sim);
-                field.apply(store);
-            }
-            if (cursorState.on) {
-                cursorForces();
-                if (kspace) { cursorState.fx -= probe.fx; cursorState.fy -= probe.fy; }
-            }
-            if (bias) bias(store, sim);
-            gatherForces();
-        };
+        sim.hooks.postForce.push(() => { if (bias) bias(store, sim); });
 
-        const kick = h => {
-            const k = h * FORCE_CONV;
-            for (let i = 0; i < nPoint; i++) {
-                if (fixed[i]) continue;
-                vx[i] += k * fx[i] / mass[i];
-                vy[i] += k * fy[i] / mass[i];
-            }
-            for (let b = 0; b < nW; b++) {
-                bvx[b] += k * bfx[b] / M; bvy[b] += k * bfy[b] / M; om[b] += k * btau[b] / Iz;
-            }
-        };
-
-        const drift = h => {
-            for (let i = 0; i < nPoint; i++) {
-                if (fixed[i]) continue;
-                x[i] += h * vx[i]; y[i] += h * vy[i];
-            }
-            for (let b = 0; b < nW; b++) { bx[b] += h * bvx[b]; by[b] += h * bvy[b]; th[b] += h * om[b]; }
-        };
-
-        const guards = () => {
-            const mv2 = sim.maxSpeed * sim.maxSpeed;
-            for (let b = 0; b < nW; b++) {
-                if (!Number.isFinite(bvx[b] + bvy[b] + om[b] + bx[b] + by[b] + th[b])) {
-                    stats.bodyResets++;
-                    bvx[b] = bvy[b] = om[b] = 0;
-                    bfx[b] = bfy[b] = btau[b] = 0;
-                    if (!Number.isFinite(bx[b] + by[b] + th[b])) { bx[b] = width / 2; by[b] = height / 2; th[b] = 0; }
-                }
-                const s2 = bvx[b] * bvx[b] + bvy[b] * bvy[b];
-                if (s2 > mv2) { const f = sim.maxSpeed / Math.sqrt(s2); bvx[b] *= f; bvy[b] *= f; stats.speedCaps++; }
-                if (Math.abs(om[b]) > state.maxOmega) { om[b] = Math.sign(om[b]) * state.maxOmega; stats.omegaCaps++; }
-            }
-            for (let i = 0; i < nPoint; i++) {
-                if (fixed[i]) continue;
-                if (!Number.isFinite(vx[i] + vy[i])) { vx[i] = vy[i] = fx[i] = fy[i] = 0; stats.speedCaps++; continue; }
-                const s2 = vx[i] * vx[i] + vy[i] * vy[i];
-                if (s2 > mv2) { const f = sim.maxSpeed / Math.sqrt(s2); vx[i] *= f; vy[i] *= f; stats.speedCaps++; }
-            }
-        };
-
-        const thermalizeVelocities = () => {
-            const dtT = sim.dt * thermostatEvery, kBT = KB * thermostat.temperature * FORCE_CONV;
-            if (state.thermostat === 'langevin') {
-                thermostat.apply(store, { dt: dtT, _fconv: FORCE_CONV });
-                const c1 = Math.exp(-state.gamma * dtT), g = 1 - c1 * c1;
-                const sv = Math.sqrt(g * kBT / M), sw = Math.sqrt(g * kBT / Iz);
-                for (let b = 0; b < nW; b++) {
-                    bvx[b] = c1 * bvx[b] + sv * randG();
-                    bvy[b] = c1 * bvy[b] + sv * randG();
-                    om[b] = c1 * om[b] + sw * randG();
-                }
-                return;
-            }
-            const c = Math.exp(-dtT / tau);
-            let kt = 0, kr = 0;
-            for (let b = 0; b < nW; b++) { kt += bvx[b] * bvx[b] + bvy[b] * bvy[b]; kr += om[b] * om[b]; }
-            const at = rescaleFactor(rng, 0.5 * M * kt, 2 * nW, kBT, c), ar = rescaleFactor(rng, 0.5 * Iz * kr, nW, kBT, c);
-            for (let b = 0; b < nW; b++) { bvx[b] *= at; bvy[b] *= at; om[b] *= ar; }
-            for (const [lo, hi] of [[0, nAu], [nAu, nPoint]]) {
-                let k = 0, n = 0;
-                for (let i = lo; i < hi; i++) {
-                    if (fixed[i]) continue;
-                    k += mass[i] * (vx[i] * vx[i] + vy[i] * vy[i]);
-                    n++;
-                }
-                const a = rescaleFactor(rng, 0.5 * k, 2 * n, kBT, c);
-                for (let i = lo; i < hi; i++) if (!fixed[i]) { vx[i] *= a; vy[i] *= a; }
-            }
-        };
-
-        const wrap = () => {
-            const W = width, H = height, period = 2 * W;
-            if (longRange) {
-                for (let b = 0; b < nW; b++) {
-                    const X = bx[b], Y = by[b];
-                    if (X >= 0 && X < W && Y >= 0 && Y < H) continue;
-                    if (!Number.isFinite(X + Y)) continue;
-                    const jump = W * Math.floor(X / W);
-                    bx[b] = X - jump;
-                    if (jump) for (const i of [oIndex[b], hIndex[2 * b], hIndex[2 * b + 1]]) fieldShift[i] += jump;
-                    by[b] = ((Y % H) + H) % H;
-                }
-                for (let i = 0; i < nPoint; i++) {
-                    const xx = x[i], yy = y[i];
-                    // The cursor stays where it is put, in [0, W], so its field energy never jumps.
-                    if (i === cur || (xx >= 0 && xx < W && yy >= 0 && yy < H)) continue;
-                    sim.boundary.applyPosition(store, i, sim);
-                    fieldShift[i] += xx - x[i];
-                }
-                return;
-            }
-            for (let b = 0; b < nW; b++) {
-                const X = bx[b], Y = by[b];
-                if (X >= 0 && X <= W && Y >= 0 && Y < H) continue;
-                const fold = ((X % period) + period) % period;
-                if (Number.isFinite(fold)) {
-                    if (fold > W) { bx[b] = period - fold; bvx[b] = -bvx[b]; } else bx[b] = fold;
-                    by[b] = ((Y % H) + H) % H;
-                }
-            }
-            for (let i = 0; i < nPoint; i++) {
-                const xx = x[i], yy = y[i];
-                if (!(xx >= 0 && xx <= W && yy >= 0 && yy < H)) sim.boundary.applyPosition(store, i, sim);
-            }
-        };
-
-        const siteVelocities = () => {
-            for (let b = 0; b < nW; b++) {
-                const c = cb[b], s = sb[b], w = om[b], vX = bvx[b], vY = bvy[b];
-                const ax = c * hOffX, ay = s * hOffX, ex = s * hOffY, ey = c * hOffY;
-                let i = oIndex[b];
-                vx[i] = vX - w * s * oOff; vy[i] = vY + w * c * oOff;
-                i = hIndex[2 * b];
-                vx[i] = vX - w * (ay + ey); vy[i] = vY + w * (ax - ex);
-                i = hIndex[2 * b + 1];
-                vx[i] = vX - w * (ay - ey); vy[i] = vY + w * (ax + ex);
-            }
-        };
-
-        const thermalize = () => {
-            const k0 = kinetic().total;
-            thermalizeVelocities();
-            account.heat += kinetic().total - k0;
-        };
-
-        const advance = () => {
-            const h = 0.5 * sim.dt;
-            kick(h);
-            drift(h);
-            if (++thermoCount % thermostatEvery === 0) thermalize();
-            drift(h);
-            wrap();
-            for (const c of modes.constraints) c.apply(store, sim);
-            syncSites();
-            const fpx = cursorState.fx, fpy = cursorState.fy, moved = moveCursor();
-            computeForces();
-            if (moved) account.work += 0.5 * ((fpx + cursorState.fx) * moved.dx + (fpy + cursorState.fy) * moved.dy);
-            kick(h);
-            guards();
-            siteVelocities();
-        };
+        const fluid = [...ionSlots, ...oIndex];
+        sim.addGroup('gold', gold);
+        sim.addGroup('fluid', fluid);
+        sim.addGroup('waters', oIndex);
+        sim.addGroup('ionsAndGold', [...gold, ...ionSlots]);
+        const scope = { temperature, every: thermostatEvery, rng };
+        const thermostats = custom ? [thermostatKind].flat() : {
+            csvr: () => [new CSVRThermostat({ ...scope, tau, group: 'gold' }), new CSVRThermostat({ ...scope, tau, group: 'fluid' })],
+            langevin: () => [new LangevinThermostat({ ...scope, gamma, group: 'waters' }), new LangevinThermostat({ ...scope, gamma: ionGamma, group: 'ionsAndGold' })],
+            'csvr/regional': () => [new RegionalCSVRThermostat({ ...scope, tau, region })],
+            'nose-hoover': () => [new NoseHooverChainThermostat({ ...scope, tau })],
+        }[thermostatKind]();
+        for (const t of thermostats) sim.addThermostat(t);
 
         const { setCharge, setPotential, setElectrodeCharge, setCpmSites } = electrodeCharges({ sim, store, cpm, surfL, surfR, onChange: bump });
+        let currentTemperature = temperature;
         const setTemperature = T => {
             if (!Number.isFinite(T) || T < 0) throw new RangeError('temperature must be finite and non-negative');
-            thermostat.temperature = T;
+            currentTemperature = T;
+            for (const t of sim.thermostats) t.temperature = T;
             if (cpm) cpm.temperature = T;
         };
-        const cursorRc2 = cursorCutoff * cursorCutoff;
-        const cA12 = new Float64Array(4), cA6 = new Float64Array(4), cFc = new Float64Array(4);
-        const cursorState = { on: false, grow: 1, scale: 1, q: cursorCharge, tx: 0, ty: 0, left: 0, dx: 0, dy: 0, fx: 0, fy: 0 };
-        const probe = { x: 0, y: 0, q: 0 };
-
-        const setCursorScale = s => {
-            cursorState.scale = s;
-            const sig = cursorSigma * s;
-            for (let t = 0; t < 4; t++) {
-                const m = ljMix(LJ_TYPES[t], { sigma: sig, epsilon: cursorEpsilon });
-                const s6 = m.sigma ** 6;
-                cA12[t] = 48 * m.epsilon * s6 * s6;
-                cA6[t] = 24 * m.epsilon * s6;
-                cFc[t] = cA12[t] / cursorRc2 ** 7 - cA6[t] / cursorRc2 ** 4;
-            }
-            probe.q = cursorState.q * s;
-        };
         const setCursorCharge = q => {
-            bump();
             if (!Number.isFinite(q)) throw new RangeError('cursor charge must be finite');
-            cursorState.q = q;
-            probe.q = q * cursorState.scale;
+            site.setCharge(q);
             if (cpm) cpm.invalidate();
         };
-
-        const cursorForces = () => {
-            const px = x[cur], py = y[cur], q = probe.q;
-            let sx = 0, sy = 0;
-            const tab = cursorKernel.table, tn = cursorKernel.n, scale = tn / cursorRc2;
-            for (let i = 0; i < total; i++) {
-                if (i === cur) continue;
-                let dx = x[i] - px;
-                if (longRange) dx -= width * Math.round(dx / width);
-                if (dx * dx >= cursorRc2) continue;
-                let dy = y[i] - py;
-                dy -= height * Math.round(dy / height);
-                const d2 = dx * dx + dy * dy;
-                if (d2 >= cursorRc2) continue;
-                let f = 0;
-                const t = ljType[i];
-                if (t >= 0) {
-                    const r2 = d2 < 3 ? 3 : d2, r2i = 1 / r2, r6i = r2i * r2i * r2i;
-                    f += r2i * (cA12[t] * r6i * r6i - cA6[t] * r6i) - cFc[t];
-                }
-                if (store.charge[i] !== 0) {
-                    const u = d2 * scale, k = u | 0;
-                    f += q * store.charge[i] * (tab[k] + (tab[k + 1] - tab[k]) * (u - k));
-                }
-                fx[i] += f * dx; fy[i] += f * dy;
-                sx += f * dx; sy += f * dy;
-            }
-            cursorState.fx = sx; cursorState.fy = sy;
-        };
-
-        const moveCursor = () => {
-            const c = cursorState;
-            if (!c.on) return null;
-            let moved = null;
-            if (c.left > 0) {
-                c.left--;
-                const x0 = x[cur], y0 = y[cur];
-                x[cur] = c.left === 0 ? c.tx : x[cur] + c.dx;
-                y[cur] = c.left === 0 ? c.ty : wrapY(y[cur] + c.dy);
-                let dy = y[cur] - y0;
-                dy -= height * Math.round(dy / height);
-                moved = { dx: x[cur] - x0, dy };
-            }
-            if (c.grow < cursorGrowSteps) { setCursorScale(++c.grow / cursorGrowSteps); bump(); }
-            probe.x = x[cur]; probe.y = y[cur];
-            return moved;
-        };
-
         const setProbe = (p, steps = 1) => {
-            const c = cursorState;
-            if (p === null || p === undefined) {
-                if (!c.on) return;
-                c.on = false;
-                coulomb.probe = null;
-                if (field) field.probe = null;
-                c.fx = c.fy = 0;
-                bump();
-            } else {
+            if (p !== null && p !== undefined) {
                 for (const k of ['x', 'y']) if (!Number.isFinite(p[k])) throw new RangeError(`probe ${k} must be finite`);
                 positiveInt('steps', steps);
-                c.tx = Math.min(width, Math.max(0, p.x));
-                c.ty = ((p.y % height) + height) % height;
-                if (c.on) {
-                    let dy = c.ty - y[cur];
-                    dy -= height * Math.round(dy / height);
-                    c.left = steps; c.dx = (c.tx - x[cur]) / steps; c.dy = dy / steps;
-                    return;
-                }
-                c.on = true;
-                c.left = 0;
-                x[cur] = c.tx; y[cur] = c.ty;
-                c.grow = 0;
-                setCursorScale(cursorGrowSteps > 0 ? 0 : 1);
-                if (cursorGrowSteps === 0) c.grow = 1;
-                probe.x = c.tx; probe.y = c.ty;
-                coulomb.probe = probe;
-                if (field) field.probe = probe;
-                c.fx = c.fy = 0;
-                bump();
             }
-            if (cpm) cpm.invalidate();
-        };
-
-        const probeEnergy = () => {
-            if (!cursorState.on) return 0;
-            const px = x[cur], py = y[cur], q = probe.q, rc6 = cursorRc2 ** 3;
-            let e = 0;
-            for (let i = 0; i < total; i++) {
-                if (i === cur) continue;
-                let dx = x[i] - px;
-                if (longRange) dx -= width * Math.round(dx / width);
-                if (dx * dx >= cursorRc2) continue;
-                let dy = y[i] - py;
-                dy -= height * Math.round(dy / height);
-                const d2 = dx * dx + dy * dy;
-                if (d2 >= cursorRc2) continue;
-                const t = ljType[i];
-                if (t >= 0) {
-                    const r2 = d2 < 3 ? 3 : d2, i6 = 1 / (r2 * r2 * r2);
-                    e += cA12[t] / 12 * (i6 * i6 - 1 / (rc6 * rc6)) - cA6[t] / 6 * (i6 - 1 / rc6) + cFc[t] * (r2 - cursorRc2) / 2;
-                    if (d2 < 3) e += (i6 / r2 * (cA12[t] * i6 - cA6[t]) - cFc[t]) * (3 - d2) / 2;
-                }
-                if (store.charge[i] !== 0) e += q * store.charge[i] * cursorKernel.energyR2(d2);
-            }
-            return e;
+            site.setTarget(p, steps);
         };
 
         // Pair energy, the electrode self and potentiostat terms, and the cursor's interaction with every site.
         const potentialEnergy = () => {
             const e = pairs.potentialEnergy(store, sim);
-            let u = e.coulomb + e.lj + (cpm ? cpm.energy(store) : 0) + probeEnergy();
+            let u = e.coulomb + e.lj + (cpm ? cpm.energy(store) : 0) + site.potentialEnergy(store, sim);
             if (kspace) {
                 const k = kspace.potentialEnergy(store, sim);
-                u += k.reciprocal + k.self + k.background + field.energy(store);
+                u += k.reciprocal + k.self + k.background + field.energy(store, sim);
             }
             return u;
         };
 
+        // Free atoms in index order, then each water's vx, vy and omega; no centre-of-mass correction
         const initVelocities = () => {
-            const kBT = KB * temperature * FORCE_CONV;
-            for (let i = 0; i < nPoint; i++) {
-                if (fixed[i]) continue;
-                const s = Math.sqrt(kBT / mass[i]);
-                vx[i] = s * randG(); vy[i] = s * randG();
-            }
-            for (let b = 0; b < nW; b++) {
-                bvx[b] = Math.sqrt(kBT / M) * randG();
-                bvy[b] = Math.sqrt(kBT / M) * randG();
-                om[b] = Math.sqrt(kBT / Iz) * randG();
-            }
+            sim.refresh();
+            const kBT = KB * currentTemperature * FORCE_CONV;
+            for (const set of sim.sets) set.initVelocities(kBT, rng);
         };
 
         setElectrodeMode(electrodeMode);
         if (!cpm) setCharge(charge);
         initVelocities();
-        syncSites();
+        water.afterDrift(sim);
         if (cpm) cpm.update(store, sim);
-        computeForces();
-        siteVelocities();
+        sim.computeForces();
+        water.afterKick(sim);
 
+        // Relaxes with a strong Langevin thermostat on everything, a short step and tight speed caps, restoring the
+        // thermostats, step, caps and clock afterwards.
         const relax = (steps = 3000) => {
             bump();
-            relaxWith([
-                [sim, 'dt', 0.5], [state, 'thermostat', 'langevin'], [state, 'gamma', 0.1], [thermostat, 'gamma', 0.1],
-                [sim, 'maxSpeed', 0.02], [state, 'maxOmega', 0.1],
-            ], steps, advance);
+            const saved = { thermostats: sim.thermostats, dt: sim.dt, maxSpeed: sim.maxSpeed, maxOmega: water.maxOmega, timeFs: sim.timeFs };
+            const strong = new LangevinThermostat({ temperature: currentTemperature, gamma: 0.1, every: thermostatEvery, rng });
+            sim.thermostats = [strong];
+            sim.dt = 0.5;
+            sim.maxSpeed = 0.02;
+            water.maxOmega = 0.1;
+            try {
+                for (let k = 0; k < steps; k++) sim.step();
+            } finally {
+                sim.thermostats = saved.thermostats;
+                sim.ledger.retire(strong);
+                sim.dt = saved.dt;
+                sim.maxSpeed = saved.maxSpeed;
+                water.maxOmega = saved.maxOmega;
+                sim.timeFs = saved.timeFs;
+            }
             stats.speedCaps = stats.omegaCaps = stats.bodyResets = 0;
         };
 
-        const step = () => {
-            advance();
-            timeFs += sim.dt;
-        };
-        sim.step = step;
+        const step = () => sim.step();
 
         if (start) {
             const cropped = width < start.width || height < start.height;
@@ -6030,7 +6889,7 @@
             if (steps > 0) {
                 relax(steps);
                 initVelocities();
-                siteVelocities();
+                water.afterKick(sim);
             }
         }
 
@@ -6041,6 +6900,7 @@
                 const e = 0.5 * mass[i] * (vx[i] * vx[i] + vy[i] * vy[i]);
                 if (i < nAu) { gold += e; nGold++; } else ions += e;
             }
+            const { vx: bvx, vy: bvy, omega: om } = water;
             for (let b = 0; b < nW; b++) {
                 trans += 0.5 * M * (bvx[b] * bvx[b] + bvy[b] * bvy[b]);
                 rot += 0.5 * Iz * om[b] * om[b];
@@ -6054,11 +6914,17 @@
         });
 
         return {
-            sim, store, coulomb, pairs, cpm, thermostat, profiles, stats, state, forceField: ff,
+            sim, store, coulomb, pairs, cpm, thermostat: sim.thermostats[0], profiles, stats, forceField: ff,
+            state: {
+                get thermostat() { return custom ? 'custom' : thermostatKind; },
+                get gamma() { return gamma; },
+                get maxOmega() { return water.maxOmega; },
+                set maxOmega(v) { water.maxOmega = v; },
+            },
             water: body, electrodes, cursor: {
                 index: cur, sigma: cursorSigma,
-                get active() { return cursorState.on; },
-                get charge() { return cursorState.q; },
+                get active() { return site.active; },
+                get charge() { return site.charge; },
                 get x() { return x[cur]; },
                 get y() { return y[cur]; },
             }, surfXL, surfXR, nAu, nIon, nWater: nW, indices,
@@ -6122,7 +6988,7 @@
                 for (let k = 0; k < n; k++) mean += chargeSamples[k];
                 mean /= n;
                 for (let k = 0; k < n; k++) sq += (chargeSamples[k] - mean) ** 2;
-                return sq / n / (KB * thermostat.temperature);
+                return sq / n / (KB * currentTemperature);
             },
             kinetic,
             temperatures() {
@@ -6136,10 +7002,11 @@
             // The conserved energy is kinetic + potential - heat - work; it is defined for the 'uniform', 'potential' and
             // 'charge' modes with charges solved every step, and excludes setBias forces.
             energy() {
-                const k = kinetic().total, u = potentialEnergy();
-                return { kinetic: k, potential: u, heat: account.heat, work: account.work, conserved: k + u - account.heat - account.work, epoch: account.epoch };
+                const k = kinetic().total, u = potentialEnergy(), ledger = sim.ledger;
+                const heat = ledger.heat(sim.thermostats), work = ledger.work, reservoir = ledger.reservoir(sim.thermostats);
+                return { kinetic: k, potential: u, heat, work, conserved: k + u - heat - work + reservoir, epoch: ledger.epoch };
             },
-            get timeFs() { return timeFs; },
+            get timeFs() { return sim.timeFs; },
         };
     }
 
@@ -6197,7 +7064,7 @@
         const lj = new LJForce({ species: speciesOnly, overrides: ff.pairs, cutoff: ljCutoff, skin: ljSkin });
         const coulomb = new ScreenedCoulomb2DForce({ coupling, lambda });
         coulomb.probeRepulsionSkip = new Set([...electrodes.left, ...electrodes.right]);
-        const thermostat = new ThermalForce({ temperature, gamma, rng });
+        const thermostat = new LangevinThermostat({ temperature, gamma, rng });
         const meanX = list => list.reduce((t, i) => t + store.x[i], 0) / list.length;
         const cpm = chargeMode === 'potential'
             ? new ConstantPotential({
@@ -6208,7 +7075,7 @@
             : null;
         sim.addForce(lj);
         if (cpm) sim.addForce(cpm);
-        sim.addForce(coulomb).addForce(thermostat);
+        sim.addForce(coulomb).addThermostat(thermostat);
 
         const profiles = {
             ions: new RollingProfile({
@@ -6227,13 +7094,6 @@
         if (cpm) cpm.update(store, sim);
         else setCharge(charge);
 
-        let timeFs = 0;
-        const advance = sim.step.bind(sim);
-        sim.step = (context = {}) => {
-            advance(context);
-            timeFs += sim.dt;
-        };
-
         return {
             sim, store, forceField: ff, coulomb, cpm, thermostat, profiles, surfXL, surfXR, electrodes,
             setCharge,
@@ -6242,19 +7102,25 @@
             setElectrodeMode,
             setProbe(p) { coulomb.probe = p; },
             relax(steps = 500) {
-                relaxWith([[sim, 'dt', 0.5], [thermostat, 'gamma', 0.2], [sim, 'maxSpeed', 0.05]], steps, advance);
+                const timeFs = sim.timeFs;
+                try {
+                    relaxWith([[sim, 'dt', 0.5], [thermostat, 'gamma', 0.2], [sim, 'maxSpeed', 0.05]], steps, () => sim.step());
+                } finally {
+                    sim.timeFs = timeFs;
+                }
             },
             sample() {
                 profiles.ions.sample(store);
                 profiles.water.sample(store);
             },
-            get timeFs() { return timeFs; },
+            get timeFs() { return sim.timeFs; },
         };
     }
 
     // Pairwise soft repulsion between all particles
-    class RepulsionForce {
+    class RepulsionForce extends Force {
         constructor({ dist = 45, strength = 0.06, minDistFrac = 0.05 } = {}) {
+            super();
             this.dist        = dist;
             this.strength    = strength;
             this.minDistFrac = minDistFrac;
@@ -6294,8 +7160,9 @@
     // Harmonic spring between explicitly bonded particle index pairs.
     // bonds: [[i, j, restLength?], ...]  - restLength defaults to current distance at construction
     // Includes optional velocity damping along the bond axis to prevent oscillation.
-    class SpringForce {
+    class SpringForce extends Force {
         constructor({ bonds = [], stiffness = 0.1, damping = 0.02 } = {}) {
+            super();
             this.stiffness = stiffness;
             this.damping   = damping;
             // Normalise bond entries to [i, j, rest]
@@ -6346,8 +7213,9 @@
     // Point gravity well at a fixed (x, y).  All particles are pulled toward it with
     // force proportional to mass (so all species accelerate equally, like gravity).
     // falloff controls the radial power-law: 1 = inverse-r, 2 = inverse-square.
-    class AttractorForce {
+    class AttractorForce extends Force {
         constructor({ x = 0, y = 0, strength = 0.05, falloff = 1, minDist = 10 } = {}) {
+            super();
             this.x        = x;
             this.y        = y;
             this.strength = strength;
@@ -6374,8 +7242,9 @@
 
     // Tangential (curl) force around a fixed centre - produces swirling without attraction.
     // Positive strength = counterclockwise; negative = clockwise.
-    class VortexForce {
+    class VortexForce extends Force {
         constructor({ x = 0, y = 0, strength = 0.05, falloff = 1, minDist = 10 } = {}) {
+            super();
             this.x        = x;
             this.y        = y;
             this.strength = strength;
@@ -6405,8 +7274,9 @@
     // Particles feel no force beyond `margin` (Å) from a wall; force grows as a
     // power law reaching `strength` (Å/fs²) at the wall itself.
 
-    class BoundaryForce {
+    class BoundaryForce extends Force {
         constructor({ margin = 30, strength = 0.05, power = 2 } = {}) {
+            super();
             this.margin   = margin;   // Å
             this.strength = strength; // Å/fs² at wall (acceleration)
             this.power    = power;
@@ -6440,7 +7310,7 @@
     // Runs in the Langevin (O) slot so that weights act as direct per-step velocity
     // changes, not as forces attenuated by FORCE_CONV.  At typical thermal velocities
     // (~0.02 Å/fs at 300 K) the default weights give gentle, responsive boid behaviour.
-    class FlockForce {
+    class FlockForce extends Force {
         constructor({
             perceptionRadius = 80,
             separationRadius = 25,
@@ -6448,6 +7318,7 @@
             alignmentWeight  = 0.1,
             cohesionWeight   = 0.0002,
         } = {}) {
+            super();
             this.perceptionRadius = perceptionRadius;
             this.separationRadius = separationRadius;
             this.separationWeight = separationWeight;
@@ -7772,34 +8643,46 @@
     exports.AU_ION_2D = AU_ION_2D;
     exports.AU_ION_3D = AU_ION_3D;
     exports.AbsorbingBoundary = AbsorbingBoundary;
-    exports.AndersenForce = AndersenForce;
+    exports.AndersenThermostat = AndersenThermostat;
+    exports.AtomSet = AtomSet;
     exports.AttractorForce = AttractorForce;
-    exports.BerendsenForce = BerendsenForce;
+    exports.BAOABIntegrator = BAOABIntegrator;
+    exports.BerendsenThermostat = BerendsenThermostat;
     exports.BondedForce = BondedForce;
     exports.BoundaryForce = BoundaryForce;
     exports.BuckinghamForce = BuckinghamForce;
     exports.COULOMB_K = COULOMB_K;
+    exports.CSVRThermostat = CSVRThermostat;
     exports.CanvasRenderer = CanvasRenderer;
     exports.CellGrid = CellGrid;
+    exports.Channel = Channel;
     exports.ConstantPotential = ConstantPotential;
+    exports.Constraint = Constraint;
     exports.CoulombPairForce = CoulombPairForce;
     exports.DSFKernel = DSFKernel;
     exports.ELECTRODE_FF = ELECTRODE_FF;
+    exports.EnergyLedger = EnergyLedger;
     exports.EwaldForce = EwaldForce;
     exports.EwaldKernel = EwaldKernel;
     exports.FENEBondForce = FENEBondForce;
     exports.FORCE_CONV = FORCE_CONV;
     exports.FiniteFieldForce = FiniteFieldForce;
     exports.FlockForce = FlockForce;
+    exports.Force = Force;
     exports.GravityForce = GravityForce;
+    exports.Group = Group;
     exports.GroupRecenter = GroupRecenter;
     exports.HarmonicAngleForce = HarmonicAngleForce;
     exports.HarmonicBondForce = HarmonicBondForce;
+    exports.IntegrableSet = IntegrableSet;
+    exports.Integrator = Integrator;
     exports.IsingModel = IsingModel;
     exports.KB = KB;
     exports.KCAL_PER_VOLT = KCAL_PER_VOLT;
+    exports.KinematicSite = KinematicSite;
     exports.LATTICE_THEME = LATTICE_THEME;
     exports.LJForce = LJForce;
+    exports.LangevinThermostat = LangevinThermostat;
     exports.Lattice = Lattice;
     exports.LatticeGasModel = LatticeGasModel;
     exports.LatticeModel = LatticeModel;
@@ -7808,7 +8691,7 @@
     exports.MorseForce = MorseForce;
     exports.MouseForce = MouseForce;
     exports.MouseLJForce = MouseLJForce;
-    exports.NoseHooverForce = NoseHooverForce;
+    exports.NoseHooverChainThermostat = NoseHooverChainThermostat;
     exports.PPPMForce = PPPMForce;
     exports.PackedPairForce = PackedPairForce;
     exports.PairForce = PairForce;
@@ -7816,8 +8699,11 @@
     exports.PeriodicBoundary = PeriodicBoundary;
     exports.PottsModel = PottsModel;
     exports.RadialDistribution = RadialDistribution;
+    exports.RattleConstraint = RattleConstraint;
     exports.ReflectiveBoundary = ReflectiveBoundary;
+    exports.RegionalCSVRThermostat = RegionalCSVRThermostat;
     exports.RepulsionForce = RepulsionForce;
+    exports.RigidBodySet = RigidBodySet;
     exports.RollingProfile = RollingProfile;
     exports.ScreenedCoulomb2DForce = ScreenedCoulomb2DForce;
     exports.Simulation = Simulation;
@@ -7827,8 +8713,9 @@
     exports.SpecialPairs = SpecialPairs;
     exports.SpringForce = SpringForce;
     exports.TIP3P = TIP3P;
-    exports.ThermalForce = ThermalForce;
+    exports.Thermostat = Thermostat;
     exports.UNIT_STYLES = UNIT_STYLES;
+    exports.VelocityVerletIntegrator = VelocityVerletIntegrator;
     exports.VortexForce = VortexForce;
     exports.WATER_SLAB_FF = WATER_SLAB_FF;
     exports.WATER_SLAB_SIZES = WATER_SLAB_SIZES;
