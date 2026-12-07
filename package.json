@@ -1,6 +1,6 @@
 {
   "name": "jiggle.js",
-  "version": "0.24.0",
+  "version": "0.25.0",
   "description": "Two-dimensional molecular dynamics for the browser and Node, in LAMMPS units, with canvas scenes and lattice Monte Carlo",
   "type": "module",
   "main": "dist/jiggle.esm.js",

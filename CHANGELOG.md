@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-07
+
 ### Added
 - Water slab `setThermostat(kind)`, `setChargeMode(mode)` and `setChargeScale(k, { ions })`, applied to the running scene and available as mount calls.
 
