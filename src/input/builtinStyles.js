@@ -15,6 +15,8 @@ import { HarmonicBondForce } from '../bond/HarmonicBondForce.js';
 import { FENEBondForce }    from '../bond/FENEBondForce.js';
 import { HarmonicAngleForce } from '../angle/HarmonicAngleForce.js';
 import { PackedPairForce }   from '../pair/PackedPairForce.js';
+import { EwaldKernel }       from '../pair/EwaldKernel.js';
+import { FiniteFieldForce }  from '../fix/FiniteFieldForce.js';
 import { registerPairStyle, registerFixStyle, registerBondStyle, registerAngleStyle, positive, nonNegative } from './registry.js';
 
 function checkLJ(species, pairs) {
@@ -94,6 +96,22 @@ registerPairStyle('lj/sf/coul/dsf', {
     keys: { cutoff: 'length', coulCutoff: 'length', alpha: 'inverseLength', shellEvery: null, clamp: 'length' }, species: LJ_SPECIES, coulomb: true,
     make: (params, context) => packedPair('lj/sf/coul/dsf', params, context,
         rc => new DSFKernel({ cutoff: rc, ...(params.alpha !== undefined && { alpha: params.alpha }) })),
+});
+
+// As lj/sf/coul/dsf with the real-space part of an Ewald sum; the top-level kspace adds the reciprocal part.
+registerPairStyle('lj/sf/coul/long', {
+    keys: { cutoff: 'length', coulCutoff: 'length', shellEvery: null, clamp: 'length' }, species: LJ_SPECIES, coulomb: true, longRange: true,
+    make: (params, context) => packedPair('lj/sf/coul/long', params, context,
+        rc => new EwaldKernel({ cutoff: rc, accuracy: context.kspaceInput.accuracy ?? 1e-5 })),
+});
+
+// A uniform field along +x on every charge, as LAMMPS fix efield (kcal/(mol Å e) in real units).
+registerFixStyle('efield', {
+    keys: { field: 'energy/length/charge' },
+    make({ field }, context) {
+        if (!Number.isFinite(field)) throw new RangeError("createSystem fix 'efield': field must be finite");
+        return (context.field = new FiniteFieldForce({ field }));
+    },
 });
 
 const skinOf = neighbor => (neighbor.skin !== undefined ? { skin: neighbor.skin } : {});

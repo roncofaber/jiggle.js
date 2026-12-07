@@ -14,10 +14,13 @@ import { BAOABIntegrator }     from '../integrate/BAOABIntegrator.js';
 import { VelocityVerletIntegrator } from '../integrate/VelocityVerletIntegrator.js';
 import { RattleConstraint }    from '../constrain/RattleConstraint.js';
 import { GroupRecenter }       from '../constrain/GroupRecenter.js';
+import { EwaldForce }          from '../kspace/EwaldForce.js';
+import { PPPMForce }           from '../kspace/PPPMForce.js';
+const KSPACE_STYLES = ['ewald', 'pppm'];
 import { RigidBodySet }        from '../integrate/RigidBodySet.js';
 import { TERMS, findTermStyle, readTerms, readSpecial, specialPairs } from './topology.js';
 
-const TOP = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'bond', 'angle', 'bonds', 'angles', 'special', 'neighbor', 'velocity', 'fixes', 'seed', 'properties', 'integrator', 'groups', 'constraints', 'rigid', 'limit'];
+const TOP = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'bond', 'angle', 'bonds', 'angles', 'special', 'neighbor', 'velocity', 'fixes', 'seed', 'properties', 'integrator', 'groups', 'constraints', 'rigid', 'limit', 'kspace'];
 const INTEGRATORS = { baoab: BAOABIntegrator, verlet: VelocityVerletIntegrator };
 const BASE_SPECIES = { mass: 'mass', q: 'charge' };
 const ATOM_FIELDS = { x: 'length', y: 'length', vx: 'velocity', vy: 'velocity', q: 'charge' };
@@ -194,7 +197,7 @@ export function createSystem(input = {}) {
     const pairSpec = findPairStyle(input.pair);
     const termSpecs = { bond: findTermStyle('bond', input.bond, input.bonds), angle: findTermStyle('angle', input.angle, input.angles) };
     const {
-        units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed, bond, angle, bonds, angles, special, properties, integrator = 'baoab', groups = {}, constraints = [], rigid, limit,
+        units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed, bond, angle, bonds, angles, special, properties, integrator = 'baoab', groups = {}, constraints = [], rigid, limit, kspace,
     } = toInternal(input, u, pairSpec, termSpecs);
     if (!box || typeof box !== 'object') throw new RangeError('createSystem: box { width, height } is required');
     rejectUnknown('createSystem box', box, ['width', 'height']);
@@ -211,10 +214,19 @@ export function createSystem(input = {}) {
     }
 
     const { species, pairs } = readForceField(forceField, pairSpec?.species ?? {});
+    if (kspace !== undefined) {
+        if (!isObj(kspace)) throw new RangeError("createSystem: kspace must be { style: 'ewald' | 'pppm', accuracy?, order?, mesh? }");
+        rejectUnknown('createSystem kspace', kspace, ['style', 'accuracy', 'order', 'mesh']);
+        if (!KSPACE_STYLES.includes(kspace.style)) throw new RangeError(`createSystem: unknown kspace style '${kspace.style}'; known: ${KSPACE_STYLES.join(', ')}`);
+    }
+    if (kspace && !pairSpec?.longRange) throw new RangeError(`createSystem: kspace needs a coul/long pair style, not '${pair?.style}'`);
+    if (pairSpec?.longRange && !kspace) throw new RangeError(`createSystem: pair style '${pair.style}' needs kspace { style: 'ewald' | 'pppm' }`);
     const rng = createRng(seed);
     const Integrator = INTEGRATORS[integrator];
     if (!Integrator) throw new RangeError(`createSystem: unknown integrator '${integrator}'; known: ${Object.keys(INTEGRATORS).join(', ')}`);
-    const sim = new Simulation({ width: box.width, height: box.height, boundary: makeBoundary(boundary), rng, units, integrator: new Integrator(), ...(timestep !== undefined && { dt: timestep }), ...(limit?.speed !== undefined && { maxSpeed: limit.speed }) });
+    const boundaryObject = makeBoundary(boundary);
+    if (kspace && !(boundaryObject.periodicX && boundaryObject.periodicY)) throw new RangeError("createSystem: kspace needs boundary 'p p'");
+    const sim = new Simulation({ width: box.width, height: box.height, boundary: boundaryObject, rng, units, integrator: new Integrator(), ...(timestep !== undefined && { dt: timestep }), ...(limit?.speed !== undefined && { maxSpeed: limit.speed }) });
     placeAtoms(sim, atoms, species, box, rng, addProperties(sim.store, properties));
     if ((bonds?.length || angles?.length) && !Array.isArray(atoms)) throw new RangeError('createSystem: bonds and angles need explicit atoms (an array), whose order gives the indices');
     const terms = {
@@ -232,10 +244,10 @@ export function createSystem(input = {}) {
     }
 
     // Fixes that change the topology (freeze) come before the pair style, which reads them; the rest after the forces.
-    const build = { rng, frozen: new Uint8Array(sim.store.count) };
+    const build = { rng, frozen: new Uint8Array(sim.store.count), kspaceInput: kspace ?? null, kspace: null, field: null, coulomb: null };
     const fixSpecs = fixes.map(readFix);
     const makeFix = ({ spec, style, params }) => {
-        const part = spec.make(params, { ...build, sim, style });
+        const part = spec.make(params, Object.assign(build, { sim, style }));
         if (part === null || part === undefined) return;
         if (part instanceof Thermostat) { sim.addThermostat(part); return; }
         part.enabled = true;
@@ -253,6 +265,13 @@ export function createSystem(input = {}) {
     Object.assign(build, { molecules, weights, bonded: !!terms.bond?.entries.length });
     addPair(sim, pair, pairSpec, species, pairs, neighbor, specialPairs(sim.store.count, terms.bond, molecules), weights, molecules.length > 0, build);
     const { shaken, others } = readConstraints(constraints, terms.bond, sim);
+    if (kspace) {
+        const { style, accuracy = 1e-5, order, mesh } = kspace;
+        build.kspace = style === 'ewald'
+            ? new EwaldForce({ kernel: build.coulomb, accuracy })
+            : new PPPMForce({ kernel: build.coulomb, accuracy, ...(order !== undefined && { order }), ...(mesh !== undefined && { mesh }) });
+        sim.addForce(build.kspace);
+    }
     for (const [kind, t] of Object.entries(terms)) {
         if (!t) continue;
         const entries = kind === 'bond' ? t.entries.filter(b => !shaken.types.has(b.type)) : t.entries;
@@ -260,7 +279,9 @@ export function createSystem(input = {}) {
         if (force) sim.addForce(force);
     }
 
-    for (const f of fixSpecs) if (!f.spec.topology) makeFix(f);
+    // efield first, so a later fix (electrode/conp) finds it in the build context as field
+    for (const f of fixSpecs) if (!f.spec.topology && f.style === 'efield') makeFix(f);
+    for (const f of fixSpecs) if (!f.spec.topology && f.style !== 'efield') makeFix(f);
 
     for (const c of shaken.constraints) sim.addConstraint(c);
     for (const c of others) sim.addConstraint(c);

@@ -750,6 +750,8 @@ export interface SystemInput {
     properties?: { [name: string]: { type?: 'float' | 'int'; value?: number } };
     fixes?: SystemFix[];
     seed?: number;
+    /** The reciprocal Coulomb sum for a coul/long pair style, in a 'p p' box. */
+    kspace?: { style: 'ewald' | 'pppm'; accuracy?: number; order?: number; mesh?: number | [number, number] };
     /** Safety caps: speed on every atom and body, omega (rad per time unit) on every rigid body. */
     limit?: { speed?: number; omega?: number };
 }
@@ -790,6 +792,8 @@ export interface PairStyle {
     species?: { [coefficient: string]: UnitDimension | string | null };
     /** Whether the style handles charges; charged species need one that does. */
     coulomb?: boolean;
+    /** The real-space part of a kspace sum: requires kspace, and kspace requires it. */
+    longRange?: boolean;
     /** params: the pair input without style, in internal real units. */
     make(params: { [key: string]: unknown }, context: PairStyleContext): SystemForce | SystemForce[];
 }
@@ -798,7 +802,8 @@ export interface FixStyle {
     /** Applied before the pair style (as freeze), which may read what it changed. */
     topology?: boolean;
     /** Returns a force or thermostat to add, or null when the fix only changes the system. */
-    make(params: { [key: string]: unknown }, context: { sim: Simulation; rng: Rng; style: string; frozen: Uint8Array }): SystemForce | Thermostat | null;
+    /** context.coulomb, kspace and field are the pair style's Coulomb kernel, the kspace solver and the efield force, or null. */
+    make(params: { [key: string]: unknown }, context: { sim: Simulation; rng: Rng; style: string; frozen: Uint8Array; coulomb: DSFKernel | EwaldKernel | null; kspace: EwaldForce | PPPMForce | null; field: FiniteFieldForce | null }): SystemForce | Thermostat | null;
 }
 /** Adds a pair style createSystem can use by name; a registered name throws unless replace is true. */
 export function registerPairStyle(name: string, style: PairStyle, options?: { replace?: boolean }): void;

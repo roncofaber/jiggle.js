@@ -273,3 +273,33 @@ test('lj/sf/coul/dsf refuses what it cannot do', () => {
         atoms: [{ species: 'O', x: 10, y: 10 }, { species: 'O', x: 11.5, y: 10 }], bonds: [['OO', 0, 1]],
     }), /special weights; use 'lj\/cut\/coul\/dsf'/);
 });
+
+const SALT = (extra = {}) => ({
+    box: { width: 40, height: 40 }, seed: 4, forceField: { Na: { mass: 23, q: 1, epsilon: 0.1, sigma: 2.4 }, Cl: { mass: 35.5, q: -1, epsilon: 0.1, sigma: 4 } },
+    atoms: { Na: 10, Cl: 10 }, pair: { style: 'lj/sf/coul/long', cutoff: 8 }, ...extra,
+});
+
+test('kspace pppm matches ewald on the same input', () => {
+    const ewald = createSystem(SALT({ kspace: { style: 'ewald' } }));
+    const pppm = createSystem(SALT({ kspace: { style: 'pppm' } }));
+    const u = ewald.energy().potential;
+    assert.ok(Math.abs(pppm.energy().potential - u) < 1e-4 * Math.abs(u), `pppm ${pppm.energy().potential}, ewald ${u}`);
+    assert.ok(ewald.forces.some(f => f.constructor.name === 'EwaldForce') && pppm.forces.some(f => f.constructor.name === 'PPPMForce'));
+});
+
+test('kspace needs a periodic box and a coul/long pair style', () => {
+    assert.throws(() => createSystem(SALT({ boundary: 'f p', kspace: { style: 'ewald' } })), /'p p'/);
+    assert.throws(() => createSystem(SALT({ kspace: { style: 'ewald' }, pair: { style: 'lj/sf/coul/dsf', cutoff: 8 } })), /coul\/long/);
+    assert.throws(() => createSystem(SALT()), /kspace/);
+});
+
+test('efield pushes charges and reports its energy', () => {
+    const sim = createSystem({
+        box: { width: 40, height: 40 }, forceField: { Na: { mass: 23, q: 1, epsilon: 0.1, sigma: 2.4 } },
+        atoms: [{ species: 'Na', x: 20, y: 20 }], pair: { style: 'lj/sf/coul/dsf', cutoff: 8 }, fixes: [{ style: 'efield', field: 0.01 }],
+    });
+    for (let k = 0; k < 200; k++) sim.step();
+    assert.ok(sim.store.vx[0] > 0);
+    const { x, imageX } = sim.store;
+    assert.ok(Math.abs(sim.energy().potential - -0.01 * (x[0] + imageX[0] * 40)) < 1e-9);
+});
