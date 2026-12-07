@@ -48,6 +48,17 @@ export class TermTable {
         this.version++;
     }
 
+    // Puts a term at index t and moves the term there to the end: the inverse of removeAt(t), restoring the layout.
+    insertAt(t, type, atoms) {
+        const n = this.arity;
+        if (t === this.count) return this.add(type, atoms);
+        this.add(this.type[t], Array.from(this.atoms.subarray(t * n, t * n + n)));
+        for (let k = 0; k < n; k++) this._unlink(this.atoms[t * n + k], t);
+        this.type[t] = type;
+        for (let k = 0; k < n; k++) { this.atoms[t * n + k] = atoms[k]; this._list(atoms[k]).push(t); }
+        return t;
+    }
+
     find(atoms) {
         const n = this.arity, A = this.atoms;
         for (const t of this._inc[atoms[0]] ?? []) {

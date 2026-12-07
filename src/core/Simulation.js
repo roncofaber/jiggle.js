@@ -138,7 +138,9 @@ export class Simulation {
     // ── Particle management ───────────────────────────────────────────
 
     addParticle(descriptor) {
+        this._refuseInTransaction('addParticle');
         this.store.add(descriptor);
+        this.topology._syncIds();
         this._forcesStale = true;
         this._topologyStale = true;
         return this;
@@ -155,16 +157,24 @@ export class Simulation {
         return this;
     }
 
-    // Remove by index (O(1) swap-with-last).
+    _refuseInTransaction(where) {
+        if (this.topology._tx) throw new RangeError(`${where}: a topology transaction is open; commit or roll it back first`);
+    }
+
+    // Remove by index (O(1) swap-with-last). The atom's bonded terms go with it, and the topology renumbers the moved
+    // atom.
     removeParticle(index) {
-        const last = this.store.count - 1;
+        this._refuseInTransaction('removeParticle');
+        const last = this.store.count - 1, id = this.store.id[index];
         // Forces first: a bonded force refuses by throwing, before any constraint has renumbered its indices.
         for (const part of [...this.forces, ...this.constraints, ...this._userSets]) part.assertRemovable?.(index, this);
+        this.topology._removeAtomTerms(index);
         for (const c of this.constraints) c.onRemove?.(index, last, this.store);
         for (const f of this.forces) f.onRemove?.(index, last, this.store);
         for (const set of this._userSets) set.onRemove(index, last, this.store);
         for (const g of this.groups.values()) g.onRemove(index, last);
         this.store.remove(index);
+        this.topology._renumber(last, index, id);
         this._forcesStale = true;
         this._topologyStale = true;
         return this;

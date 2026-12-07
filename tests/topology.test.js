@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ParticleStore, TermTable, Simulation, SpecialPairs, createRng } from '../src/index.js';
+import { bondStyle } from '../src/input/registry.js';
+import { createUnits } from '../src/utils/units.js';
 
 test('atom ids survive swap-removal', () => {
     const s = new ParticleStore(2);
@@ -62,4 +64,70 @@ test('incremental special levels match a from-scratch build after random edits',
         }
         check();
     }
+});
+
+const chain = (count, bonds) => {
+    const sim = new Simulation({ count, rng: createRng(1) }), top = sim.topology;
+    top.defineStyle('bond', bondStyle('harmonic'));
+    top.defineBondType('AA', { K: 100, r0: 1 });
+    for (let i = 0; i < bonds; i++) top.addBond('AA', i, i + 1);
+    return sim;
+};
+
+test('a transaction rolls back exactly, also after a command threw', () => {
+    const sim = chain(6, 5), top = sim.topology, store = sim.store, b = top.tables.bond;
+    top.defineSpecies('A', { mass: 12 });
+    top.defineSpecies('B', { mass: 16, q: -0.8 });
+    for (let i = 0; i < 6; i++) top.setSpecies(i, 'A');
+    const snap = () => ({
+        atoms: [...b.atoms.subarray(0, 2 * b.count)], type: [...b.type.subarray(0, b.count)],
+        levels: Array.from({ length: 36 }, (_, n) => top.special()?.level(Math.floor(n / 6), n % 6) ?? 0),
+        species: store.species.slice(0, 6), mass: [...store.mass.subarray(0, 6)], charge: [...store.charge.subarray(0, 6)],
+        version: top.version, epoch: sim.ledger.epoch,
+    });
+    const before = snap();
+    top.begin().commit();
+    assert.deepEqual(snap(), before);
+    const tx = top.begin();
+    tx.removeBond(2, 3);
+    tx.setSpecies(3, 'B');
+    tx.setCharge(4, 0.5);
+    const mid = snap();
+    assert.throws(() => tx.addBond('AA', 0, 1), /^RangeError: topology\.addBond: atoms 0 and 1 are already bonded/);
+    assert.deepEqual(snap(), mid);
+    tx.addBond('AA', 0, 5);
+    tx.rollback();
+    assert.deepEqual(snap(), before);
+    assert.throws(() => tx.commit(), RangeError);
+    top.removeBond(0, 1);
+    assert.equal(top.version, before.version + 1);
+    assert.deepEqual(top.terms('bond', 1), [{ type: 'AA', atoms: [1, 2] }]);
+});
+
+test('defineBondType converts coefficients from the units style', () => {
+    const sim = new Simulation({ units: 'metal' }), top = sim.topology, u = createUnits('metal');
+    top.defineStyle('bond', bondStyle('harmonic'));
+    top.defineBondType('X', { K: 1, r0: 1 });
+    assert.deepEqual([...top.coefficients('bond')[0]], [u.toInternal('energy/length^2', 1), u.toInternal('length', 1)]);
+});
+
+test('removing a bonded atom keeps the other bonds on the same atoms', () => {
+    const sim = chain(6, 4), top = sim.topology, store = sim.store;
+    top._setRigid([0, 5], [0, 5]);
+    sim.removeParticle(1);
+    const byId = new Set();
+    for (let i = 0; i < store.count; i++) for (const { atoms } of top.terms('bond', i)) byId.add(atoms.map(a => store.id[a]).sort().join('-'));
+    assert.deepEqual([...byId].sort(), ['2-3', '3-4']);
+    const same = bonds => {
+        const ref = new SpecialPairs(5, bonds, [[0, 1]]);
+        for (let i = 0; i < 5; i++) for (let j = 0; j < 5; j++) assert.equal(top.special().level(i, j), ref.level(i, j), `level(${i}, ${j})`);
+    };
+    same([[2, 3], [3, 4]]);
+    top.addBond('AA', 0, 2);
+    same([[2, 3], [3, 4], [0, 2]]);
+    sim.addParticle({ x: 0, y: 0 });
+    assert.equal(top.special().count, store.count);
+    for (let j = 0; j < 6; j++) assert.equal(top.special().level(5, j) + top.special().level(j, 5), 0);
+    for (let i = 0; i < store.count; i++) assert.equal(top.indexOf(store.id[i]), i);
+    assert.equal(top.indexOf(1), -1);
 });
