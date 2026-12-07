@@ -185,6 +185,9 @@ test('shake constrains the named bond types', () => {
     sim.store.x[1] += 0.5;
     assert.equal(bondForce.potentialEnergy(sim.store, sim), 0);
     sim.store.x[1] = x1;
+    sim.store.x[3] += 0.5;
+    assert.ok(bondForce.potentialEnergy(sim.store, sim) > 0, 'the soft bond stays in the bond force');
+    sim.store.x[3] -= 0.5;
     assert.equal(sim.degreesOfFreedom(), 8 - 1 - 2);
     for (let k = 0; k < 500; k++) sim.step();
     const { x, y } = sim.store;
@@ -428,6 +431,7 @@ test('lj/sf/coul/dsf follows atoms added, removed and recharged after the build'
     sim.computeForces();
     sim.addParticle({ x: 10.6, y: 26.8, species: 'Na', mass: 23, charge: 1 });
     sim.removeParticle(3);
+    assert.equal(sim.forces.find(f => f.constructor.name === 'PackedPairForce').alwaysCharged[3], 0, 'the moved atom keeps its own flags, not the removed one\'s');
     const { store } = sim, ps = [];
     for (let i = 0; i < store.count; i++) if (store.species[i] === 'P') ps.push(i);
     sim.topology.setCharge(ps[0], 0.4);

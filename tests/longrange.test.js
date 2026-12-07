@@ -215,6 +215,7 @@ test('CoulombPairForce corrects a special pair of coul weight 0 as an exclusion,
     const kernel = new EwaldKernel({ cutoff: 10 }), special = new SpecialPairs(store.count, [[0, 1], [2, 3], [4, 5]]);
     const energy = lj => new CoulombPairForce({ kernel }).setSpecial(special, { coul: [0, 0, 0], lj }).potentialEnergy(store, sim);
     assert.equal(energy([1, 1, 1]), energy([0, 0, 0]));
+    assert.throws(() => new CoulombPairForce({ kernel }).setSpecial(special, { coul: [0, 0, 0] }).assertRemovable(0), /special pairs are set/);
 });
 
 test('PackedPairForce rejects a periodic box too narrow for its cells', () => {

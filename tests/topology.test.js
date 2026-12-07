@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ParticleStore, TermTable, Simulation, SpecialPairs, createRng, createSystem, registerPairStyle, registerBondStyle, HarmonicBondForce } from '../src/index.js';
 import { bondStyle, angleStyle, pairStyle } from '../src/input/registry.js';
-import { createUnits } from '../src/utils/units.js';
+import { createUnits, COULOMB_K } from '../src/utils/units.js';
 
 test('atom ids survive swap-removal', () => {
     const s = new ParticleStore(2);
@@ -86,6 +86,8 @@ const chain = (count, bonds) => {
 
 test('a transaction rolls back exactly, also after a command threw', () => {
     const sim = chain(6, 5), top = sim.topology, store = sim.store, b = top.tables.bond;
+    sim.addForce(new HarmonicBondForce({ topology: top }));
+    const forces = () => { sim.computeForces(); return [...store.fx.subarray(0, 6), ...store.fy.subarray(0, 6)]; };
     top.defineSpecies('A', { mass: 12 });
     top.defineSpecies('B', { mass: 16, q: -0.8 });
     for (let i = 0; i < 6; i++) top.setSpecies(i, 'A');
@@ -95,7 +97,7 @@ test('a transaction rolls back exactly, also after a command threw', () => {
         species: store.species.slice(0, 6), mass: [...store.mass.subarray(0, 6)], charge: [...store.charge.subarray(0, 6)],
         epoch: sim.ledger.epoch,
     });
-    const before = snap(), versions = { version: top.version, species: top.speciesVersion };
+    const before = snap(), versions = { version: top.version, species: top.speciesVersion }, f0 = forces();
     const empty = top.begin();
     assert.throws(() => empty.commit({ energy: true }), /^RangeError: topology\.commit: takes no arguments; .*begin\(\{ energy: true \}\)/);
     empty.commit();
@@ -109,8 +111,10 @@ test('a transaction rolls back exactly, also after a command threw', () => {
     assert.throws(() => tx.addBond('AA', 0, 1), /^RangeError: topology\.addBond: atoms 0 and 1 are already bonded/);
     assert.deepEqual(snap(), mid);
     tx.addBond('AA', 0, 5);
+    assert.notDeepEqual(forces(), f0);
     tx.rollback();
     assert.deepEqual(snap(), before);
+    assert.deepEqual(forces(), f0);
     assert.equal(top.version, versions.version + 1);
     assert.ok(top.speciesVersion > versions.species);
     assert.throws(() => tx.commit(), RangeError);
@@ -167,6 +171,28 @@ test('removing a bonded atom keeps the other bonds on the same atoms', () => {
     assert.equal(moved.topology.version, version + 1, 'renumbering a bonded atom is a topology change');
 });
 
+test('removing an atom renumbers the angles of the atom that takes its slot, and every incidence list stays whole', () => {
+    const sim = chain(6, 5), top = sim.topology, store = sim.store;
+    top.defineStyle('angle', angleStyle('harmonic'));
+    top.defineAngleType('A', { K: 1, theta0: 120 });
+    for (let j = 1; j < 5; j++) top.addAngle('A', j - 1, j, j + 1);
+    const whole = () => {
+        for (const table of Object.values(top.tables)) for (let i = 0; i < store.count; i++) {
+            const want = [];
+            for (let t = 0; t < table.count; t++) if (table.atoms.subarray(t * table.arity, (t + 1) * table.arity).includes(i)) want.push(t);
+            assert.deepEqual(table.termsOf(i).sort((a, b) => a - b), want, `${table.kind} terms of atom ${i}`);
+        }
+    };
+    top.removeAngle(1, 2, 3);
+    whole();
+    sim.removeParticle(0);
+    whole();
+    assert.deepEqual(top.terms('angle', 0), [{ type: 'A', atoms: [3, 4, 0] }]);
+    const ids = new Set();
+    for (let i = 0; i < store.count; i++) for (const { atoms } of top.terms('angle', i)) ids.add(atoms.map(a => store.id[a]).join('-'));
+    assert.deepEqual([...ids].sort(), ['2-3-4', '3-4-5']);
+});
+
 test('bonds added by command give the same system as bonds in the input', () => {
     const atoms = [[5, 5], [6.4, 5.5], [7.6, 4.6], [9.1, 5.2], [10.2, 4.1], [11.8, 4.7]].map(([x, y], n) => ({ species: n % 2 ? 'B' : 'A', x, y }));
     const bonds = [['AB', 0, 1], ['AB', 2, 1], ['AB', 2, 3], ['AB', 4, 3], ['AB', 4, 5]];
@@ -216,6 +242,32 @@ test('bonded exclusions in lj/sf/coul/dsf match the input-built system', () => {
     assert.throws(() => { a.topology.weights.lj[0] = 1; }, TypeError);
     a.topology.weights = { lj: [0, 0, 0.5], coul: [0, 0, 0.5] };
     assert.throws(() => a.energy(), /^RangeError: PackedPairForce: special lj weights must be 0 or 1/);
+});
+
+test('under lj/sf/coul/long with Ewald, bonded pairs of weight 0 are corrected as rigid pairs are, and a Coulomb weight 1 keeps the bare pair', () => {
+    const w = [{ species: 'O', dx: 0, dy: -0.0656 }, { species: 'H', dx: 0.8, dy: 0.5204 }, { species: 'H', dx: -0.8, dy: 0.5204 }];
+    const cy = (16 * w[0].dy + w[1].dy + w[2].dy) / 18;
+    for (const m of w) m.dy -= cy;
+    const poses = [[6, 6, 0.3], [15, 9, 1.2], [9, 17, 2.5], [20, 20, 4]], ff = { O: { mass: 16, q: -0.8, epsilon: 0.15, sigma: 3.1 }, H: { mass: 1, q: 0.4 } };
+    const base = { box: { width: 26, height: 26 }, pair: { style: 'lj/sf/coul/long', cutoff: 8 }, kspace: { style: 'ewald', accuracy: 1e-8 } };
+    const rigid = createSystem({ ...base, forceField: ff, atoms: [], rigid: { templates: { w }, molecules: poses.map(([x, y, theta]) => ({ template: 'w', x, y, theta })) } });
+    const atoms = [], bonds = [];
+    for (const [x, y, th] of poses) {
+        const c = Math.cos(th), sn = Math.sin(th), o = atoms.length;
+        for (const m of w) atoms.push({ species: m.species, x: x + c * m.dx - sn * m.dy, y: y + sn * m.dx + c * m.dy });
+        bonds.push(['OH', o, o + 1], ['OH', o, o + 2]);
+    }
+    const flexible = coul => createSystem({ ...base, forceField: { ...ff, bonds: { OH: { K: 0, r0: 1 } } }, atoms, bond: { style: 'harmonic' }, bonds, special: { lj: [0, 0, 0], coul } });
+    const flex = flexible([0, 0, 0]), mixed = flexible([1, 0, 0]);
+    assert.equal(flex.energy().potential, rigid.energy().potential);
+    rigid.computeForces(); flex.computeForces();
+    assert.deepEqual([...flex.store.fx.subarray(0, 12), ...flex.store.fy.subarray(0, 12)], [...rigid.store.fx.subarray(0, 12), ...rigid.store.fy.subarray(0, 12)]);
+    // With Coulomb weight 1 a 1-2 pair keeps its real-space term and its reciprocal part: the bare C qi qj / r in all,
+    // to the interpolation of the kernel tables.
+    const { x, y, charge } = mixed.store;
+    const bare = bonds.reduce((e, [, i, j]) => e + COULOMB_K * charge[i] * charge[j] / Math.hypot(x[i] - x[j], y[i] - y[j]), 0);
+    const got = mixed.energy().potential - flex.energy().potential;
+    assert.ok(Math.abs(got - bare) <= 1e-5 * Math.abs(bare), `${got} vs ${bare}`);
 });
 
 test('a bond or angle inside one rigid body is refused', () => {
@@ -393,7 +445,8 @@ test('dU() reads the change with the transaction open; a rollback after it resto
     const state = () => ['x', 'y', 'vx', 'vy', 'charge'].map(k => [...store[k].subarray(0, n)]);
     const before = state(), energy = sim.energy().potential;
     const rejected = propose(sim);
-    assert.notDeepEqual(state(), before);
+    const pair = s => s.slice(0, 4).map(v => [v[33], v[34]]);
+    assert.notDeepEqual(pair(state()), pair(before), 'dU() projected the new constraint');
     rejected.tx.rollback();
     assert.deepEqual(state(), before);
     assert.equal(sim.energy().potential, energy);

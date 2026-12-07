@@ -224,9 +224,19 @@ test('free atoms adopted across the periodic edges make a body whole in unwrappe
             atoms: w.map(m => ({ species: m.species, x: (cx + m.dx) % 30, y: (cy + m.dy) % 30 })),
             rigid: { templates: { w }, molecules: [{ template: 'w', x: 10, y: 10 }] },
         });
-        const set = sim._userSets[0], { x, y, imageX, imageY } = sim.store;
+        const set = sim._userSets[0], { x, y, imageX, imageY } = sim.store, n = sim.store.count;
+        const state = () => ({
+            dof: sim.degreesOfFreedom(), atoms: ['x', 'y', 'vx', 'vy', 'imageX', 'imageY', 'fixed', 'body'].map(k => [...sim.store[k].subarray(0, n)]),
+            bodies: set.count, levels: Array.from({ length: n * n }, (_, k) => sim.topology.level(Math.floor(k / n), k % n)),
+        });
+        const before = state(), tx = sim.topology.begin();
+        tx.adopt(set, [0, 1, 2]);
+        tx.rollback();
+        assert.deepEqual(state(), before, 'a rolled-back adopt leaves the state exact');
         sim.topology.adopt(set, [0, 1, 2]);
-        const b = set.count - 1, c = Math.cos(set.theta[b]), s = Math.sin(set.theta[b]);
+        const b = set.count - 1, c = Math.cos(set.theta[b]), s = Math.sin(set.theta[b]), wrap = v => ((v % 30) + 30) % 30;
+        const fitted = [wrap(set.x[b]), wrap(set.y[b]), c];
+        [cx, wrap(cy + 1.2 / 18), 1].forEach((want, k) => assert.ok(Math.abs(fitted[k] - want) < 1e-9, `fitted pose ${fitted} vs ${cx}, ${cy}`));
         for (let p = 0; p < 3; p++) {
             assert.equal(imageX[p], set.imageX[b]);
             assert.ok(Math.abs(x[p] + 30 * imageX[p] - (set.x[b] + 30 * set.imageX[b] + c * set.dx[p] - s * set.dy[p])) < 1e-9, `member ${p} x unwraps off its body`);
