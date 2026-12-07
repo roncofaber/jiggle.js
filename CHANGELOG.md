@@ -5,6 +5,7 @@
 ### Changed
 - A rollback leaves the neighbour lists of `lj/sf/coul/*` as they were before `begin()`, so the steps after it are bit for bit those of a simulation that never began the transaction.
 - Topology edits rebuild only what they change: a charge edit that keeps charged atoms charged no longer rebuilds the `lj/sf/coul/*` lists, and edits that leave the integrated atoms alone no longer rebuild the free-atom set or the thermostats' channels.
+- `begin({ energy: true })` evaluates the potential once when re-solving a `ConstantPotential` leaves the electrode charges as they were, and `ConstantPotential.saveState()` keeps the factorization instead of copying it.
 
 ## [0.28.0] - 2026-12-07
 

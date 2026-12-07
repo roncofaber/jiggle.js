@@ -367,14 +367,14 @@ export class Topology {
 // solvers' output rather than a command's, so they are kept at begin and put back by rollback.
 class Transaction {
     constructor(topology, { energy = false }) {
-        const sim = topology.sim, charge = sim.store.charge;
+        const sim = topology.sim;
         this._top  = topology;
         this._undo = [];
         this._open = true;
         this._atomsChanged = false;
         // Solvers of charges the other forces read (ConstantPotential): forces with resolve(store, sim) and gold.
         this._solvers = sim.forces.filter(f => typeof f.resolve === 'function' && f.enabled !== false);
-        this._electrodes = this._solvers.map(s => ({ charge: Float64Array.from(s.gold, i => charge[i]), field: s.field?.field }));
+        this._electrodes = this._solvers.map(s => ({ charge: this._gold(s, new Float64Array(s.gold.length)), field: s.field?.field }));
         this._states = energy ? this._solvers.map(s => s.saveState?.() ?? null) : null;
         this._forces = { stale: sim._forcesStale, evaluations: sim._forceEvaluations, marks: sim._staleMarks };
         this._keys = { special: topology._specialKey, species: topology._speciesKey, snapshot: topology._snapshot, compiled: topology._compiled };
@@ -383,7 +383,7 @@ class Transaction {
 
     // Potential energy with the electrode charges solved for the current topology, and total energy (kinetic, potential
     // and the thermostat reservoirs) before that solve, so that the ledger also takes in a jump of the solve itself;
-    // kcal/mol.
+    // kcal/mol. A solve that leaves the charges as they were, as one right after a step does, leaves the potential too.
     _energy(solve) {
         const sim = this._top.sim, kinetic = sim.kineticEnergy() / FORCE_CONV;
         let potential = sim._potentialEnergy();
@@ -391,9 +391,23 @@ class Transaction {
         if (solve && this._solvers.length) {
             for (const s of this._solvers) s.resolve(sim.store, sim);
             sim._forcesStale = true;
-            potential = sim._potentialEnergy();
+            if (this._solvers.some((s, n) => !this._kept(s, n))) potential = sim._potentialEnergy();
         }
         return { potential, total };
+    }
+
+    // The electrode charges of solver s, into out.
+    _gold(s, out) {
+        const charge = this._top.sim.store.charge, gold = s.gold;
+        for (let a = 0; a < gold.length; a++) out[a] = charge[gold[a]];
+        return out;
+    }
+
+    // Whether solver n's electrode charges and field are those kept at begin.
+    _kept(s, n) {
+        const charge = this._top.sim.store.charge, gold = s.gold, kept = this._electrodes[n];
+        for (let a = 0; a < gold.length; a++) if (charge[gold[a]] !== kept.charge[a]) return false;
+        return !s.field || s.field.field === kept.field;
     }
 
     _where(command) {
@@ -689,7 +703,8 @@ class Transaction {
         this._solvers.forEach((s, n) => {
             const kept = this._electrodes[n], state = this._states?.[n];
             let changed = !!this._before;
-            s.gold.forEach((i, a) => { if (charge[i] !== kept.charge[a]) { charge[i] = kept.charge[a]; changed = true; } });
+            const gold = s.gold;
+            for (let a = 0; a < gold.length; a++) if (charge[gold[a]] !== kept.charge[a]) { charge[gold[a]] = kept.charge[a]; changed = true; }
             if (s.field && s.field.field !== kept.field) { s.field.field = kept.field; changed = true; }
             if (state) s.restoreState(state);
             else if (changed) { s.invalidate(); invalidated = true; }

@@ -5,6 +5,8 @@ import { reciprocalPairTable } from '../kspace/ewald2d.js';
 import { Force } from '../force/Force.js';
 
 const MODES = ['potential', 'charge', 'thermo'];
+// The arrays a solve leaves for the next one; the others are filled before each use.
+const STATE = ['volt', 'x', 'yL', 'yR', 'active', '_actA', '_mask', '_cholL', '_cholR'];
 
 // A_ii = e(selfRadius = 1 A) keeps A positive definite and sets the capacitance.
 // Add before the Coulomb force: the charges it solves make that force the exact derivative of E = U_coul - sum q V.
@@ -99,6 +101,7 @@ export class ConstantPotential extends Force {
         this._cholN = 0;
         this._cholL = null;
         this._cholR = null;
+        this._cholKept = false;
         this._factorAge = 0;
         this._needFactor = true;
         this.factorizations = 0;
@@ -145,19 +148,20 @@ export class ConstantPotential extends Force {
 
     invalidate() { this._stale = true; }
 
-    // Its whole state (solved charges, warm starts, factorization, schedule), so that a rolled-back topology
-    // transaction that re-solved it leaves the next steps as they would have been.
+    // Its whole state (warm starts, site selection, factorization, schedule and counters), so that a rolled-back
+    // topology transaction that re-solved it leaves the next steps as they would have been. The factorization is kept
+    // rather than copied: a refactorization while it is kept writes a new array.
     saveState() {
         const own = {};
-        for (const [key, v] of Object.entries(this)) {
-            if (ArrayBuffer.isView(v)) own[key] = v.slice();
-            else if (v === null || (typeof v !== 'object' && typeof v !== 'function')) own[key] = v;
-        }
-        return { own, field: this.field?.field };
+        for (const [key, v] of Object.entries(this)) if (v === null || (typeof v !== 'object' && typeof v !== 'function')) own[key] = v;
+        for (const key of STATE) own[key] = this[key]?.slice() ?? null;
+        this._cholKept = true;
+        return { own, chol: this._chol, field: this.field?.field };
     }
 
-    restoreState({ own, field }) {
+    restoreState({ own, chol, field }) {
         Object.assign(this, own);
+        this._chol = chol;
         if (this.field) this.field.field = field;
     }
 
@@ -309,6 +313,8 @@ export class ConstantPotential extends Force {
     _refactor(store, sim, m) {
         if (!this._needFactor && this._factorAge < this.invertEvery && this._cholN === m) return true;
         if (!this._chol || this._chol.length < m * m) { this._chol = new Float64Array(m * m); this._cholL = new Float64Array(m); this._cholR = new Float64Array(m); }
+        else if (this._cholKept) this._chol = new Float64Array(this._chol.length);
+        this._cholKept = false;
         const L = this._chol.fill(0, 0, m * m);
         if (this.kspace) this._fillDense(L, store, sim, m);
         else {
