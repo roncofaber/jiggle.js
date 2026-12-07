@@ -17,10 +17,11 @@ import { GroupRecenter }       from '../constrain/GroupRecenter.js';
 import { RigidBodySet }        from '../integrate/RigidBodySet.js';
 import { TERMS, findTermStyle, readTerms, readSpecial, specialPairs } from './topology.js';
 
-const TOP = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'bond', 'angle', 'bonds', 'angles', 'special', 'neighbor', 'velocity', 'fixes', 'seed', 'properties', 'integrator', 'groups', 'constraints', 'rigid'];
+const TOP = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'bond', 'angle', 'bonds', 'angles', 'special', 'neighbor', 'velocity', 'fixes', 'seed', 'properties', 'integrator', 'groups', 'constraints', 'rigid', 'limit'];
 const INTEGRATORS = { baoab: BAOABIntegrator, verlet: VelocityVerletIntegrator };
 const BASE_SPECIES = { mass: 'mass', q: 'charge' };
-const ATOM_FIELDS = { x: 'length', y: 'length', vx: 'velocity', vy: 'velocity' };
+const ATOM_FIELDS = { x: 'length', y: 'length', vx: 'velocity', vy: 'velocity', q: 'charge' };
+const IMAGE_FIELDS = ['ix', 'iy'];
 const BOUNDARIES = { 'p p': PeriodicBoundary, 'f p': SlabBoundary, 'f f': ReflectiveBoundary };
 const DEFAULT_RADIUS = 1; // Å, for drawing and placement when the pair style has no sigma
 
@@ -72,12 +73,12 @@ function addProperties(store, properties) {
 }
 
 function placeAtoms(sim, atoms, species, box, rng, props) {
-    const add = (name, x, y, vx = 0, vy = 0, values) => {
+    const add = (name, x, y, vx = 0, vy = 0, values, q) => {
         const sp = species[name];
-        sim.store.add({ ...values, x, y, vx, vy, species: name, mass: sp.mass, charge: sp.q ?? 0, radius: Number.isFinite(sp.sigma) ? sp.sigma / 2 : DEFAULT_RADIUS });
+        return sim.store.add({ ...values, x, y, vx, vy, species: name, mass: sp.mass, charge: q ?? sp.q ?? 0, radius: Number.isFinite(sp.sigma) ? sp.sigma / 2 : DEFAULT_RADIUS });
     };
     if (Array.isArray(atoms)) {
-        const allowed = ['species', ...Object.keys(ATOM_FIELDS), ...props];
+        const allowed = ['species', ...Object.keys(ATOM_FIELDS), ...IMAGE_FIELDS, ...props];
         for (const a of atoms) {
             rejectUnknown('createSystem atom', a, allowed);
             if (!(a.species in species)) throw new RangeError(`createSystem: atom species '${a.species}' is not in forceField`);
@@ -87,7 +88,11 @@ function placeAtoms(sim, atoms, species, box, rng, props) {
                 const int = sim.store.properties[p] instanceof Int32Array;
                 if (!Number.isFinite(a[p]) || (int && !Number.isInteger(a[p]))) throw new RangeError(`createSystem: atom property '${p}' must be a finite ${int ? 'integer' : 'number'}`);
             }
-            add(a.species, a.x, a.y, a.vx, a.vy, props.length ? a : undefined);
+            for (const f of IMAGE_FIELDS) if (a[f] !== undefined && !Number.isInteger(a[f])) throw new RangeError(`createSystem: atom ${f} must be an integer image flag`);
+            if (a.q !== undefined && !Number.isFinite(a.q)) throw new RangeError('createSystem: atom q must be finite');
+            const i = add(a.species, a.x, a.y, a.vx, a.vy, props.length ? a : undefined, a.q);
+            sim.store.imageX[i] = a.ix ?? 0;
+            sim.store.imageY[i] = a.iy ?? 0;
         }
         return;
     }
@@ -169,6 +174,7 @@ function toInternal(input, u, pairSpec, termSpecs) {
         angle: map(angle, termSpecs.angle?.keys ?? {}),
         neighbor: map(neighbor, { skin: 'length' }),
         velocity: map(velocity, { temperature: 'temperature' }),
+        limit: map(input.limit, { speed: 'velocity', omega: 'frequency' }),
         fixes: Array.isArray(fixes) ? fixes.map(f => map(f, fixStyle(f?.style)?.keys ?? {})) : fixes,
         rigid: isObj(input.rigid) ? {
             ...input.rigid,
@@ -186,7 +192,7 @@ export function createSystem(input = {}) {
     const pairSpec = findPairStyle(input.pair);
     const termSpecs = { bond: findTermStyle('bond', input.bond, input.bonds), angle: findTermStyle('angle', input.angle, input.angles) };
     const {
-        units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed, bond, angle, bonds, angles, special, properties, integrator = 'baoab', groups = {}, constraints = [], rigid,
+        units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed, bond, angle, bonds, angles, special, properties, integrator = 'baoab', groups = {}, constraints = [], rigid, limit,
     } = toInternal(input, u, pairSpec, termSpecs);
     if (!box || typeof box !== 'object') throw new RangeError('createSystem: box { width, height } is required');
     rejectUnknown('createSystem box', box, ['width', 'height']);
@@ -196,19 +202,24 @@ export function createSystem(input = {}) {
     if (velocity !== undefined) rejectUnknown('createSystem velocity', velocity, ['temperature', 'seed']);
     if (!Array.isArray(fixes)) throw new RangeError('createSystem: fixes must be an array');
     if (timestep !== undefined) positive('timestep', timestep);
+    if (limit !== undefined) {
+        if (!isObj(limit)) throw new RangeError('createSystem: limit must be { speed, omega }');
+        rejectUnknown('createSystem limit', limit, ['speed', 'omega']);
+        for (const k of ['speed', 'omega']) if (limit[k] !== undefined) positive(`limit ${k}`, limit[k]);
+    }
 
     const { species, pairs } = readForceField(forceField, pairSpec?.species ?? {});
     const rng = createRng(seed);
     const Integrator = INTEGRATORS[integrator];
     if (!Integrator) throw new RangeError(`createSystem: unknown integrator '${integrator}'; known: ${Object.keys(INTEGRATORS).join(', ')}`);
-    const sim = new Simulation({ width: box.width, height: box.height, boundary: makeBoundary(boundary), rng, units, integrator: new Integrator(), ...(timestep !== undefined && { dt: timestep }) });
+    const sim = new Simulation({ width: box.width, height: box.height, boundary: makeBoundary(boundary), rng, units, integrator: new Integrator(), ...(timestep !== undefined && { dt: timestep }), ...(limit?.speed !== undefined && { maxSpeed: limit.speed }) });
     placeAtoms(sim, atoms, species, box, rng, addProperties(sim.store, properties));
     if ((bonds?.length || angles?.length) && !Array.isArray(atoms)) throw new RangeError('createSystem: bonds and angles need explicit atoms (an array), whose order gives the indices');
     const terms = {
         bond: readTerms('bond', termSpecs.bond, bond, forceField.bonds ?? undefined, bonds, sim.store.count),
         angle: readTerms('angle', termSpecs.angle, angle, forceField.angles ?? undefined, angles, sim.store.count),
     };
-    const molecules = addRigid(sim, rigid, species);
+    const molecules = addRigid(sim, rigid, species, limit?.omega);
 
     if (!groups || typeof groups !== 'object' || Array.isArray(groups)) throw new RangeError('createSystem: groups must be { name: [atom indices] }');
     for (const [name, indices] of Object.entries(groups)) {
@@ -252,7 +263,7 @@ export function createSystem(input = {}) {
 // rigid: { templates: { name: [{ species, dx, dy }] }, molecules: [{ template, x, y, theta }] }: each molecule is a
 // rigid body of its template's members, appended after the atoms; offsets are taken from the template's centre of mass.
 // Returns the member index lists, whose pairs the pair force leaves out.
-function addRigid(sim, rigid, species) {
+function addRigid(sim, rigid, species, maxOmega = Infinity) {
     if (rigid === undefined) return [];
     if (!isObj(rigid)) throw new RangeError('createSystem: rigid must be { templates, molecules }');
     rejectUnknown('createSystem rigid', rigid, ['templates', 'molecules']);
@@ -276,6 +287,7 @@ function addRigid(sim, rigid, species) {
                 const sp = species[m.species];
                 return { species: m.species, mass: sp.mass, charge: sp.q ?? 0, radius: Number.isFinite(sp.sigma) ? sp.sigma / 2 : DEFAULT_RADIUS, dx: m.dx - cx, dy: m.dy - cy };
             }),
+            maxOmega,
         });
     }
     const lists = [];

@@ -705,7 +705,7 @@ export function createWaterSlab(options: WaterSlabOptions): WaterSlabScene;
 /** mass and q, plus the pair style's per-species coefficients (epsilon and sigma for the built-ins). */
 export interface SystemSpecies { mass: number; q?: number; epsilon?: number; sigma?: number; [coefficient: string]: number | undefined }
 /** Declared properties may be set per atom. */
-export interface SystemAtom { species: string; x: number; y: number; vx?: number; vy?: number; [property: string]: number | string | undefined }
+export interface SystemAtom { species: string; x: number; y: number; vx?: number; vy?: number; q?: number; ix?: number; iy?: number; [property: string]: number | string | undefined }
 export type SystemFix =
     | { style: 'langevin' | 'nvt' | 'temp/berendsen'; temperature: number; damp: number }
     | { style: 'andersen'; temperature: number; nu: number }
@@ -748,6 +748,8 @@ export interface SystemInput {
     properties?: { [name: string]: { type?: 'float' | 'int'; value?: number } };
     fixes?: SystemFix[];
     seed?: number;
+    /** Safety caps: speed on every atom and body, omega (rad per time unit) on every rigid body. */
+    limit?: { speed?: number; omega?: number };
 }
 /** Builds a Simulation from a LAMMPS-style input in the given units style. Unknown keys throw. */
 export function createSystem(input: SystemInput): Simulation;

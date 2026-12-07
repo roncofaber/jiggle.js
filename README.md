@@ -245,7 +245,7 @@ const sim = createSystem({
     boundary: 'p p',                       // x then y: 'p p', 'f p' or 'f f'; non-periodic sides reflect
     timestep: 2,                           // fs
     forceField: { Ar: { mass: 39.95, q: 0, epsilon: 0.238, sigma: 3.4 } },
-    atoms: { Ar: 100 },                    // counts on a jittered grid; or [{ species, x, y, vx?, vy? }]
+    atoms: { Ar: 100 },                    // counts on a jittered grid; or [{ species, x, y, vx?, vy?, q?, ix?, iy? }]
     pair: { style: 'lj/cut', cutoff: 8.5 },
     neighbor: { skin: 1 },
     velocity: { temperature: 120, seed: 1 },
@@ -304,7 +304,9 @@ const lj = createSystem({
 - `integrator`: `'baoab'` (default) or `'verlet'` (NVE, no thermostat slot).
 - `groups`: `{ name: [atom indices] }`, for thermostats' `group`.
 - `constraints`: `[{ style: 'shake', bonds: [type, ...], tolerance?, maxIter? }]`; the bonds of those types are held at `r0` (SHAKE and RATTLE) and their bond force is dropped. `[{ style: 'recenter', group }]` holds the group's centre of mass where it is after the first drift and removes its mean velocity (`GroupRecenter`).
+- Explicit atoms may set `q` (overrides the species `q` for that atom, as a LAMMPS data file sets charge per atom) and integer image flags `ix`, `iy` (`store.imageX`, `store.imageY`).
 - `rigid`: `{ templates: { name: [{ species, dx, dy }] }, molecules: [{ template, x, y, theta }] }`; each molecule is a rigid body, appended after the atoms, with offsets taken about the template's centre of mass and its intramolecular pairs excluded.
+- `limit`: `{ speed, omega }`, safety caps on every atom's and body's speed (`sim.maxSpeed`) and every rigid body's angular speed (`maxOmega`, rad per time unit); a capped step counts in `sim.stats`. Both default to no cap.
 - Differences from LAMMPS: every pair style is shifted so the energy is zero at the cutoff (LAMMPS `pair_modify shift yes`), so `energy().potential` differs from an unshifted LAMMPS `pe` by a constant; `morse` mixes (LAMMPS gives no rule); `wca` is jiggle's name for `lj/cut` at `2^(1/6) sigma`; a non-periodic side (`f`) reflects atoms, like `fix wall/reflect`, instead of losing them; a pair cutoff plus the neighbor skin must stay under half of every periodic box length.
 - `properties`: per-atom values, as LAMMPS `fix property/atom`: `{ spin: { type: 'int', value: 1 } }` makes `sim.store.properties.spin` (`type` `'float'` or `'int'`, default `'float'`; `value` default 0, unitless), and explicit atoms may set it (`{ species: 'A', x, y, spin: -1 }`). See [Per-atom properties](#per-atom-properties).
 - `velocity` draws Maxwell-Boltzmann velocities, zeroes the total momentum and rescales so `sim.temperature()` equals the target.

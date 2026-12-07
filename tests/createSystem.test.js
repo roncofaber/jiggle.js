@@ -231,3 +231,27 @@ test('recenter holds a group centre', () => {
     for (let k = 0; k < 500; k++) sim.step();
     assert.ok(Math.abs(cx() - c0) < 1e-6, `centre moved ${cx() - c0} Å`);
 });
+
+test('atoms carry their own image flags and charge', () => {
+    const ff = { Na: { mass: 23, q: 1, epsilon: 0.1, sigma: 2.5 } };
+    const sim = createSystem({
+        box: { width: 30, height: 30 }, forceField: ff, pair: { style: 'lj/cut/coul/dsf', cutoff: 8 },
+        atoms: [{ species: 'Na', x: 5, y: 5, ix: 1, iy: -2, q: 0.5 }, { species: 'Na', x: 20, y: 20 }],
+    });
+    assert.deepEqual([sim.store.imageX[0], sim.store.imageY[0], sim.store.charge[0], sim.store.charge[1]], [1, -2, 0.5, 1]);
+    assert.throws(() => createSystem({
+        box: { width: 30, height: 30 }, forceField: ff, pair: { style: 'lj/cut/coul/dsf', cutoff: 8 }, atoms: [{ species: 'Na', x: 5, y: 5, ix: 0.5 }],
+    }), /ix/);
+});
+
+test('limit caps atom speed and body spin', () => {
+    const sim = createSystem({
+        box: { width: 40, height: 40 }, forceField: { O: { mass: 16, epsilon: 0.15, sigma: 3.1 }, H: { mass: 1, epsilon: 0.05, sigma: 2 } },
+        atoms: [], pair: { style: 'lj/cut', cutoff: 9 }, limit: { speed: 0.1, omega: 0.05 },
+        rigid: { templates: { water: [{ species: 'O', dx: 0, dy: 0 }, { species: 'H', dx: 0.8, dy: 0.6 }, { species: 'H', dx: -0.8, dy: 0.6 }] }, molecules: [{ template: 'water', x: 10, y: 10 }] },
+    });
+    assert.equal(sim.maxSpeed, 0.1);
+    sim.refresh();
+    const [set] = sim.sets.filter(s => s.constructor.name === 'RigidBodySet');
+    assert.equal(set.maxOmega, 0.05);
+});
