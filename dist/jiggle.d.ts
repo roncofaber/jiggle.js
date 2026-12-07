@@ -654,7 +654,7 @@ export interface WaterSlabScene {
     pairs: PackedPairForce;
     cpm: ConstantPotential | null;
     /** The first of sim.thermostats. */
-    thermostat: Thermostat;
+    thermostat: Thermostat | null;
     state: { readonly thermostat: string; readonly gamma: number; maxOmega: number };
     profiles: { ions: RollingProfile; water: RollingProfile; charge: RollingProfile };
     stats: { bodyResets: number; speedCaps: number; omegaCaps: number };
@@ -703,6 +703,14 @@ export interface WaterSlabScene {
 }
 
 export function createWaterSlab(options: WaterSlabOptions): WaterSlabScene;
+/** The water slab as a createSystem input in real units, and what its scene layer reads; custom Thermostat instances are left out of the input. */
+export function waterSlabInput(options: WaterSlabOptions): {
+    input: SystemInput;
+    layout: {
+        options: { [option: string]: unknown }; nAu: number; nIon: number; nWater: number; cursor: number; surfXL: number; surfXR: number; layerX: number[];
+        electrodes: { left: number[]; right: number[] }; surfL: number[]; surfR: number[]; back: number[]; ions: Int32Array; o: Int32Array; h: Int32Array;
+    };
+};
 
 /** mass and q, plus the pair style's per-species coefficients (epsilon and sigma for the built-ins). */
 export interface SystemSpecies { mass: number; q?: number; epsilon?: number; sigma?: number; [coefficient: string]: number | undefined }

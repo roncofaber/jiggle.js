@@ -90,7 +90,7 @@ export { ReflectiveBoundary } from './boundary/ReflectiveBoundary.js';
 export { AbsorbingBoundary }  from './boundary/AbsorbingBoundary.js';
 
 // scenes
-export { createWaterSlab }    from './scenes/waterSlab.js';
+export { createWaterSlab, waterSlabInput } from './scenes/waterSlab.js';
 export { createElectrodeSlab } from './scenes/electrodeSlab.js';
 export { relaxGoldSlab }      from './scenes/gold.js';
 export { ELECTRODE_FF, TIP3P, AU_ION_2D, AU_ION_3D, WATER_SLAB_FF } from './scenes/forcefields.js';

@@ -189,7 +189,7 @@ registerPairStyle('morse', {
 const thermostat = (keys, build) => ({
     keys: { ...keys, group: null, every: null },
     make(params, context) {
-        for (const k of Object.keys(keys)) positive(`fix '${context.style}' ${k}`, params[k]);
+        for (const k of Object.keys(keys)) (k === 'temperature' ? nonNegative : positive)(`fix '${context.style}' ${k}`, params[k]);
         const { group = null, every = 1 } = params;
         if (group !== null && !context.sim.groups.has(group)) throw new RangeError(`createSystem fix '${context.style}': unknown group '${group}'`);
         return build(params, { ...context, scope: { group, every, rng: context.rng } });

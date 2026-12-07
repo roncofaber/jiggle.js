@@ -572,6 +572,93 @@ class BAOABIntegrator extends Integrator {
     }
 }
 
+// What every thermostat shares. It acts every `every` steps, with an effective time step of every * dt, on the
+// channels of its group (all channels when group is null), and tallies the heat it exchanges with the bath in
+// kcal/mol: the kinetic energy of its channels after apply, and after any constraint projection that follows, less
+// the kinetic energy before; enabled = false skips it. Subclasses implement apply(channels, dt, sim); reservoir() is the energy a deterministic
+// thermostat stores (Nose-Hoover chains), which joins the conserved quantity instead of the heat.
+class Thermostat {
+    constructor({ temperature = 300, group = null, every = 1, rng = null } = {}) {
+        if (!Number.isFinite(temperature) || temperature < 0) throw new RangeError(`${this.constructor.name}: temperature must be finite and non-negative`);
+        if (!Number.isInteger(every) || every <= 0) throw new RangeError(`${this.constructor.name}: every must be a positive integer`);
+        this.temperature = temperature;
+        this.group = group;
+        this.every = every;
+        this.rng = rng;
+        this.enabled = true;
+        this.heat = 0;
+        this.tallies = true;
+        this.conservesMomentum = false;
+        this._count = 0;
+        this._cache = null;
+    }
+
+    apply(channels, dt, sim) { throw new Error(`${this.constructor.name} must implement apply`); }
+
+    reservoir() { return 0; }
+
+    // The degrees of freedom of one of its channels. A thermostat that covers every free atom of a fully periodic box
+    // leaves out the two momentum degrees of freedom the integrator conserves, as Simulation.temperature() does.
+    dof(channel, sim) {
+        if (channel.name !== 'atoms') return channel.dof;
+        const group = typeof this.group === 'string' ? sim.groups.get(this.group) : this.group;
+        return channel.dof - sim.constraintDof(group) - (this.group === null ? sim.momentumDof() : 0);
+    }
+
+    // The channels this thermostat acts on, rebuilt when the simulation's topology changes.
+    channels(sim) {
+        if (this._cache?.version === sim.topologyVersion) return this._cache.channels;
+        const group = typeof this.group === 'string' ? sim.groups.get(this.group) : this.group;
+        if (this.group !== null && !group) throw new RangeError(`${this.constructor.name}: unknown group '${this.group}'`);
+        const all = sim.sets.flatMap(s => s.channels());
+        const channels = group ? all.map(c => c.subset(i => group.has(i))).filter(c => c.count) : all;
+        this._cache = { version: sim.topologyVersion, channels };
+        return channels;
+    }
+
+    run(sim) {
+        if (this.enabled === false) return;
+        if (++this._count % this.every !== 0) return;
+        this.rng ??= sim.rng;
+        const channels = this.channels(sim);
+        const k0 = this.tallies ? kineticOf(channels) : 0;
+        this.apply(channels, sim.dt * this.every, sim);
+        sim.projectVelocities?.();
+        if (this.tallies) this.heat += (kineticOf(channels) - k0) / FORCE_CONV;
+    }
+}
+
+function kineticOf(channels) {
+    let k = 0;
+    for (const c of channels) k += c.kinetic();
+    return k;
+}
+
+// Langevin dynamics: the exact Ornstein-Uhlenbeck update of every velocity component, v = c1 v + sqrt((1 - c1^2) kT / m) g
+// with c1 = exp(-gamma dt), so the fluctuation-dissipation balance holds for any step. gamma is the friction in 1/fs.
+// It acts on each degree of freedom on its own, so it removes heat where it is made.
+class LangevinThermostat extends Thermostat {
+    constructor({ gamma = 0.01, ...options } = {}) {
+        super(options);
+        if (!Number.isFinite(gamma) || gamma < 0) throw new RangeError('LangevinThermostat: gamma must be finite and non-negative');
+        this.gamma = gamma;
+    }
+
+    apply(channels, dt) {
+        const c1 = Math.exp(-this.gamma * dt);
+        const kBT = KB * this.temperature;
+        const c2sq = (1 - c1 * c1) * kBT * FORCE_CONV;
+        const g = this.rng.gaussian;
+        for (const { slot, v, mass } of channels) {
+            const nc = v.length;
+            for (let e = 0; e < slot.length; e++) {
+                const j = slot[e], c2 = Math.sqrt(c2sq / mass[j]);
+                for (let c = 0; c < nc; c++) v[c][j] = c1 * v[c][j] + c2 * g();
+            }
+        }
+    }
+}
+
 const SIM_OPTIONS = ['count', 'width', 'height', 'boundary', 'maxSpeed', 'dt', 'rng', 'units', 'integrator'];
 const MIXTURE_OPTIONS = ['width', 'height', 'boundary', 'dt', 'maxSpeed', 'rng'];
 const MIXTURE_GROUP = ['species', 'count', 'radius', 'radiusMin', 'radiusMax', 'radiusSampler', 'mass'];
@@ -964,6 +1051,35 @@ class Simulation {
     step() {
         this.integrator.step(this);
     }
+
+    // Damped steps to remove overlaps: a strong Langevin thermostat in place of the thermostats, a shorter step and
+    // tighter caps on speed and body spin, all restored afterwards (also when a step throws), with the clock where it
+    // was. Starts a new energy epoch; the cap counters are reset after a run that finishes. Internal units.
+    relax({ steps = 500, temperature, gamma = 0.1, every = 1, dt = 0.5, maxSpeed = 0.02, maxOmega = 0.1 } = {}) {
+        temperature ??= this.thermostats.find(t => t.enabled !== false)?.temperature;
+        if (!Number.isFinite(temperature)) throw new RangeError('relax: give a temperature when no thermostat is enabled');
+        this.refresh();
+        this.ledger.bump();
+        const spun = this.sets.filter(s => 'maxOmega' in s);
+        const saved = { thermostats: this.thermostats, dt: this.dt, maxSpeed: this.maxSpeed, timeFs: this.timeFs, maxOmega: spun.map(s => s.maxOmega) };
+        const strong = new LangevinThermostat({ temperature, gamma, every, rng: this.rng });
+        this.thermostats = [strong];
+        this.dt = dt;
+        this.maxSpeed = maxSpeed;
+        for (const s of spun) s.maxOmega = maxOmega;
+        try {
+            for (let k = 0; k < steps; k++) this.step();
+        } finally {
+            this.thermostats = saved.thermostats;
+            this.ledger.retire(strong);
+            this.dt = saved.dt;
+            this.maxSpeed = saved.maxSpeed;
+            spun.forEach((s, n) => { s.maxOmega = saved.maxOmega[n]; });
+            this.timeFs = saved.timeFs;
+        }
+        this.stats.speedCaps = this.stats.omegaCaps = this.stats.bodyResets = 0;
+        return this;
+    }
 }
 
 // Fixed-timestep driver: decouples simulation speed from the display refresh
@@ -1231,13 +1347,13 @@ function register(map, fn, name, spec, { replace = false } = {}) {
 }
 
 function registerPairStyle(name, spec, options) {
-    rejectUnknown(`registerPairStyle '${name}'`, spec ?? {}, ['keys', 'species', 'coulomb', 'make']);
-    register(pairStyles, 'registerPairStyle', name, spec && { keys: spec.keys ?? {}, species: spec.species ?? {}, coulomb: !!spec.coulomb, make: spec.make }, options);
+    rejectUnknown(`registerPairStyle '${name}'`, spec ?? {}, ['keys', 'species', 'coulomb', 'longRange', 'make']);
+    register(pairStyles, 'registerPairStyle', name, spec && { keys: spec.keys ?? {}, species: spec.species ?? {}, coulomb: !!spec.coulomb, longRange: !!spec.longRange, make: spec.make }, options);
 }
 
 function registerFixStyle(name, spec, options) {
-    rejectUnknown(`registerFixStyle '${name}'`, spec ?? {}, ['keys', 'make']);
-    register(fixStyles, 'registerFixStyle', name, spec && { keys: spec.keys ?? {}, make: spec.make }, options);
+    rejectUnknown(`registerFixStyle '${name}'`, spec ?? {}, ['keys', 'topology', 'make']);
+    register(fixStyles, 'registerFixStyle', name, spec && { keys: spec.keys ?? {}, topology: !!spec.topology, make: spec.make }, options);
 }
 
 function registerBondStyle(name, spec, options) {
@@ -1893,93 +2009,6 @@ class CoulombPairForce extends Force {
     }
 }
 
-// What every thermostat shares. It acts every `every` steps, with an effective time step of every * dt, on the
-// channels of its group (all channels when group is null), and tallies the heat it exchanges with the bath in
-// kcal/mol: the kinetic energy of its channels after apply, and after any constraint projection that follows, less
-// the kinetic energy before; enabled = false skips it. Subclasses implement apply(channels, dt, sim); reservoir() is the energy a deterministic
-// thermostat stores (Nose-Hoover chains), which joins the conserved quantity instead of the heat.
-class Thermostat {
-    constructor({ temperature = 300, group = null, every = 1, rng = null } = {}) {
-        if (!Number.isFinite(temperature) || temperature < 0) throw new RangeError(`${this.constructor.name}: temperature must be finite and non-negative`);
-        if (!Number.isInteger(every) || every <= 0) throw new RangeError(`${this.constructor.name}: every must be a positive integer`);
-        this.temperature = temperature;
-        this.group = group;
-        this.every = every;
-        this.rng = rng;
-        this.enabled = true;
-        this.heat = 0;
-        this.tallies = true;
-        this.conservesMomentum = false;
-        this._count = 0;
-        this._cache = null;
-    }
-
-    apply(channels, dt, sim) { throw new Error(`${this.constructor.name} must implement apply`); }
-
-    reservoir() { return 0; }
-
-    // The degrees of freedom of one of its channels. A thermostat that covers every free atom of a fully periodic box
-    // leaves out the two momentum degrees of freedom the integrator conserves, as Simulation.temperature() does.
-    dof(channel, sim) {
-        if (channel.name !== 'atoms') return channel.dof;
-        const group = typeof this.group === 'string' ? sim.groups.get(this.group) : this.group;
-        return channel.dof - sim.constraintDof(group) - (this.group === null ? sim.momentumDof() : 0);
-    }
-
-    // The channels this thermostat acts on, rebuilt when the simulation's topology changes.
-    channels(sim) {
-        if (this._cache?.version === sim.topologyVersion) return this._cache.channels;
-        const group = typeof this.group === 'string' ? sim.groups.get(this.group) : this.group;
-        if (this.group !== null && !group) throw new RangeError(`${this.constructor.name}: unknown group '${this.group}'`);
-        const all = sim.sets.flatMap(s => s.channels());
-        const channels = group ? all.map(c => c.subset(i => group.has(i))).filter(c => c.count) : all;
-        this._cache = { version: sim.topologyVersion, channels };
-        return channels;
-    }
-
-    run(sim) {
-        if (this.enabled === false) return;
-        if (++this._count % this.every !== 0) return;
-        this.rng ??= sim.rng;
-        const channels = this.channels(sim);
-        const k0 = this.tallies ? kineticOf(channels) : 0;
-        this.apply(channels, sim.dt * this.every, sim);
-        sim.projectVelocities?.();
-        if (this.tallies) this.heat += (kineticOf(channels) - k0) / FORCE_CONV;
-    }
-}
-
-function kineticOf(channels) {
-    let k = 0;
-    for (const c of channels) k += c.kinetic();
-    return k;
-}
-
-// Langevin dynamics: the exact Ornstein-Uhlenbeck update of every velocity component, v = c1 v + sqrt((1 - c1^2) kT / m) g
-// with c1 = exp(-gamma dt), so the fluctuation-dissipation balance holds for any step. gamma is the friction in 1/fs.
-// It acts on each degree of freedom on its own, so it removes heat where it is made.
-class LangevinThermostat extends Thermostat {
-    constructor({ gamma = 0.01, ...options } = {}) {
-        super(options);
-        if (!Number.isFinite(gamma) || gamma < 0) throw new RangeError('LangevinThermostat: gamma must be finite and non-negative');
-        this.gamma = gamma;
-    }
-
-    apply(channels, dt) {
-        const c1 = Math.exp(-this.gamma * dt);
-        const kBT = KB * this.temperature;
-        const c2sq = (1 - c1 * c1) * kBT * FORCE_CONV;
-        const g = this.rng.gaussian;
-        for (const { slot, v, mass } of channels) {
-            const nc = v.length;
-            for (let e = 0; e < slot.length; e++) {
-                const j = slot[e], c2 = Math.sqrt(c2sq / mass[j]);
-                for (let c = 0; c < nc; c++) v[c][j] = c1 * v[c][j] + c2 * g();
-            }
-        }
-    }
-}
-
 // Marsaglia and Tsang (2000), shape a >= 1.
 function randGamma(rng, a) {
     const randG = rng.gaussian;
@@ -2355,6 +2384,1208 @@ class HarmonicAngleForce extends BondedForce {
     }
 }
 
+const CELLS = 2;
+
+// DSF Coulomb and shifted-force Lennard-Jones over cell-sorted, packed copies of the sites.
+// Per step the sites are gathered into local arrays in cell order, each site's y is kept unwrapped,
+// and every listed pair carries the periodic y shift found at build time, so the pair loops have no
+// minimum-image branch. Lists are CSR (i-major) Verlet lists, rebuilt when any site has moved more
+// than skin/2. Coulomb pairs inside the cutoff at build are evaluated every step without a distance
+// test. The rest, the skin shell, can only enter the cutoff during the list's life; they are evaluated
+// every shellEvery-th step as an impulse of shellEvery times their force, which keeps the integrator
+// time-reversible (shellEvery = 1 is exact).
+// The LJ force is shifted in force/r, so it is the exact derivative of
+// U(r) - U(rc) + fc (r^2 - rc^2) / 2 with fc = f(rc) the force/r at the cutoff.
+// With a boundary periodic in x, x is handled like y (unwrapped, per-pair shift). With a kernel that has
+// exclusion tables (EwaldKernel), same-molecule pairs get its correction every step, since the reciprocal
+// sum includes them. Below r = clamp (default sqrt(3) Å) the LJ force is held at its value there. Pairs within one
+// molecule (molId) are left out, so createSystem needs no setSpecial for rigid molecules (excludesMolecules).
+class PackedPairForce extends Force {
+    excludesMolecules = true;
+
+    constructor({ kernel, ljCutoff, skin = 2.0, shellEvery = 1, ljType, ljTypes, ljPairs = [], molId, alwaysCharged, anchored, clamp = null }) {
+        super();
+        // r² = 3 exactly by default: sqrt(3) squared is not 3 in floating point, and the scenes' trajectories use 3.
+        this.clamp2 = clamp === null ? 3 : clamp * clamp;
+        this.k = kernel;
+        this.rcC = kernel.rc;
+        this.rcL = ljCutoff;
+        this.rcL2 = ljCutoff * ljCutoff;
+        this.skin = skin;
+        this.shellEvery = shellEvery;
+        this.ljType = ljType;
+        this.molId = molId;
+        this.alwaysCharged = alwaysCharged;
+        this.anchored = anchored;
+        const nt = ljTypes.length;
+        this.nt = nt;
+        this.a12 = new Float64Array(nt * nt);
+        this.a6 = new Float64Array(nt * nt);
+        this.fc = new Float64Array(nt * nt);
+        const explicit = new Map();
+        for (const { types: [a, b], epsilon, sigma } of ljPairs) {
+            explicit.set(a * nt + b, { epsilon, sigma });
+            explicit.set(b * nt + a, { epsilon, sigma });
+        }
+        for (let i = 0; i < nt; i++) for (let j = 0; j < nt; j++) {
+            const m = explicit.get(i * nt + j) ?? ljMix(ljTypes[i], ljTypes[j]);
+            const s6 = m.sigma ** 6;
+            const a12 = 48 * m.epsilon * s6 * s6, a6 = 24 * m.epsilon * s6;
+            this.a12[i * nt + j] = a12;
+            this.a6[i * nt + j] = a6;
+            this.fc[i * nt + j] = a12 / this.rcL2 ** 7 - a6 / this.rcL2 ** 4;
+        }
+        this.stale = true;
+        this.phase = 0;
+        this.rebuilds = 0;
+        this.buildMs = 0;
+        this.n = 0;
+        this.nNear = 0; this.nFar = 0; this.nLJ = 0;
+        const c = 1 << 15;
+        this.cj = new Int32Array(c); this.cs = new Float64Array(c); this.cx = new Float64Array(c);
+        this.fj = new Int32Array(c); this.fs = new Float64Array(c); this.fx = new Float64Array(c);
+        this.lj = new Int32Array(c); this.ls = new Float64Array(c); this.lxs = new Float64Array(c);
+        this.ltp = new Uint16Array(c);
+        this.xa = new Int32Array(256); this.xb = new Int32Array(256); this.xsx = new Float64Array(256); this.xsy = new Float64Array(256);
+        this.nX = 0;
+    }
+
+    invalidate() { this.stale = true; }
+
+    _grow(...names) {
+        for (const name of names) {
+            const old = this[name], next = new old.constructor(old.length * 2);
+            next.set(old);
+            this[name] = next;
+        }
+    }
+
+    _buf(name, Type, length) {
+        let b = this[name];
+        if (!b || b.length < length) b = this[name] = new Type(Math.max(length, b ? b.length * 2 : 0));
+        return b;
+    }
+
+    build(store, sim) {
+        const t0 = performance.now();
+        const { x, y, charge, count } = store;
+        const W = sim.width, H = sim.height, hH = 0.5 * H, hW = 0.5 * W;
+        const px = !!sim.boundary?.periodicX, excl = !!this.k.exclusionFOverR;
+        const { ljType, molId, alwaysCharged, anchored, nt } = this;
+        const rl = Math.max(this.rcC, this.rcL) + this.skin, rl2 = rl * rl;
+        const rC2 = (this.rcC + this.skin) ** 2, rL2 = (this.rcL + this.skin) ** 2;
+        const nx = Math.max(1, Math.floor(W / (rl / CELLS))), ny = Math.floor(H / (rl / CELLS));
+        if (ny < 2 * CELLS + 1) throw new RangeError('height must be at least 2.5 times (cutoff + skin)');
+        if (px && nx < 2 * CELLS + 1) throw new RangeError('a box periodic in x must be at least 2.5 times (cutoff + skin) wide');
+        const cw = W / nx, ch = H / ny;
+        const nCells = nx * ny;
+        const cellOf = this._buf('_cellOf', Int32Array, count).fill(-1, 0, count);
+        const cstart = this._buf('_cstart', Int32Array, nCells + 1).fill(0, 0, nCells + 1);
+        let n = 0;
+        for (let i = 0; i < count; i++) {
+            if (ljType[i] < 0 && charge[i] === 0 && !alwaysCharged[i]) continue;
+            const c = Math.min(nx - 1, Math.max(0, (x[i] / cw) | 0)) * ny + Math.min(ny - 1, Math.max(0, (y[i] / ch) | 0));
+            cellOf[i] = c;
+            cstart[c + 1]++;
+            n++;
+        }
+        for (let c = 0; c < nx * ny; c++) cstart[c + 1] += cstart[c];
+        const fill = this._buf('_fill', Int32Array, nCells);
+        for (let c = 0; c < nCells; c++) fill[c] = cstart[c];
+        const map = this._buf('map', Int32Array, n);
+        for (let i = 0; i < count; i++) if (cellOf[i] >= 0) map[fill[cellOf[i]]++] = i;
+        this.n = n;
+        this.map = map;
+        for (const name of ['lx', 'ly', 'xp', 'yp', 'lx0', 'ly0', 'lq', 'lfx', 'lfy']) this._buf(name, Float64Array, n);
+        this.lfx.fill(0, 0, n); this.lfy.fill(0, 0, n);
+        const lx = this.lx, ly = this.ly;
+        const lc = this._buf('_lc', Uint8Array, n), lt = this._buf('_lt', Int32Array, n), lm = this._buf('_lm', Int32Array, n);
+        const lfix = this._buf('_lfix', Uint8Array, n), lcell = this._buf('_lcell', Int32Array, n);
+        for (let a = 0; a < n; a++) {
+            const m = map[a];
+            lx[a] = x[m]; ly[a] = y[m]; this.xp[a] = x[m]; this.yp[a] = y[m]; this.lx0[a] = x[m]; this.ly0[a] = y[m];
+            this.lq[a] = charge[m];
+            lc[a] = charge[m] !== 0 || alwaysCharged[m] ? 1 : 0;
+            lt[a] = ljType[m]; lm[a] = molId[m]; lfix[a] = anchored[m]; lcell[a] = cellOf[m];
+        }
+        this._buf('cStart', Int32Array, n + 1); this._buf('fStart', Int32Array, n + 1); this._buf('lStart', Int32Array, n + 1);
+        let nC = 0, nF = 0, nL = 0, nX = 0;
+        const nearLim = this.rcC * this.rcC;
+        for (let a = 0; a < n; a++) {
+            const c = lcell[a], ci = (c / ny) | 0, cj = c - ci * ny;
+            const xa = lx[a], ya = ly[a], ca = lc[a], ta = lt[a], ma = lm[a], fa = lfix[a];
+            const yl = cj - CELLS, yh = cj + CELLS;
+            let s1l = yl, s1h = yh, s2l = 0, s2h = -1;
+            if (yl < 0) { s1l = 0; s2l = ny + yl; s2h = ny - 1; }
+            else if (yh >= ny) { s1h = ny - 1; s2h = yh - ny; }
+            for (let ox = 0; ox <= CELLS; ox++) {
+                let ax = ci + ox;
+                if (ax >= nx) { if (!px) continue; ax -= nx; }
+                const base = ax * ny;
+                for (let span = 0; span < 2; span++) {
+                    const lo = span ? s2l : s1l, hi = span ? s2h : s1h;
+                    if (hi < lo) continue;
+                    const bEnd = cstart[base + hi + 1];
+                    // Within the own column only later sites pair with a; other columns hold each pair once.
+                    for (let b = ox === 0 ? Math.max(a + 1, cstart[base + lo]) : cstart[base + lo]; b < bEnd; b++) {
+                        let dx = xa - lx[b], sx = 0;
+                        if (px) { if (dx > hW) sx = -W; else if (dx < -hW) sx = W; dx += sx; }
+                        if (dx * dx >= rl2) continue;
+                        let dy = ya - ly[b], sy = 0;
+                        if (dy > hH) sy = -H; else if (dy < -hH) sy = H;
+                        dy += sy;
+                        const d2 = dx * dx + dy * dy;
+                        if (d2 >= rl2) continue;
+                        const same = ma >= 0 && lm[b] === ma;
+                        if (d2 < rC2 && ca && lc[b] && !same) {
+                            if (d2 < nearLim) {
+                                if (nC >= this.cj.length) this._grow('cj', 'cs', 'cx');
+                                this.cj[nC] = b; this.cs[nC] = sy; if (px) this.cx[nC] = sx; nC++;
+                            } else {
+                                if (nF >= this.fj.length) this._grow('fj', 'fs', 'fx');
+                                this.fj[nF] = b; this.fs[nF] = sy; if (px) this.fx[nF] = sx; nF++;
+                            }
+                        } else if (same && excl && ca && lc[b]) {
+                            if (nX >= this.xa.length) this._grow('xa', 'xb', 'xsx', 'xsy');
+                            this.xa[nX] = a; this.xb[nX] = b; this.xsx[nX] = sx; this.xsy[nX++] = sy;
+                        }
+                        const tb = lt[b];
+                        if (d2 < rL2 && ta >= 0 && tb >= 0 && !(fa && lfix[b])) {
+                            if (nL >= this.lj.length) this._grow('lj', 'ls', 'lxs', 'ltp');
+                            this.lj[nL] = b; this.ls[nL] = sy; if (px) this.lxs[nL] = sx; this.ltp[nL++] = ta * nt + tb;
+                        }
+                    }
+                }
+            }
+            this.cStart[a + 1] = nC; this.fStart[a + 1] = nF; this.lStart[a + 1] = nL;
+        }
+        this.nNear = nC; this.nFar = nF; this.nLJ = nL; this.nX = nX;
+        this._px = px;
+        this.stale = false;
+        this.rebuilds++;
+        this.buildMs += performance.now() - t0;
+    }
+
+    _gather(store, sim) {
+        const { x, y, charge } = store, { map, lx, ly, xp, yp, lx0, ly0, lq, lfx, lfy, n } = this;
+        const H = sim.height, hh = 0.5 * H, W = sim.width, hw = 0.5 * W, lim = 0.25 * this.skin * this.skin;
+        const px = !!sim.boundary?.periodicX;
+        let moved = false;
+        if (px) {
+            for (let a = 0; a < n; a++) {
+                const xx = x[map[a]];
+                let e = xx - xp[a];
+                if (e > hw) e -= W; else if (e < -hw) e += W;
+                lx[a] += e;
+                xp[a] = xx;
+            }
+        }
+        for (let a = 0; a < n; a++) {
+            const m = map[a];
+            if (!px) lx[a] = x[m];
+            const yy = y[m];
+            let d = yy - yp[a];
+            if (d > hh) d -= H; else if (d < -hh) d += H;
+            ly[a] += d;
+            yp[a] = yy;
+            lq[a] = charge[m];
+            lfx[a] = 0; lfy[a] = 0;
+            const ex = lx[a] - lx0[a], ey = ly[a] - ly0[a];
+            if (ex * ex + ey * ey > lim) moved = true;
+        }
+        return moved;
+    }
+
+    _prepare(store, sim) {
+        if (this.stale || sim.height !== this._H || sim.width !== this._W) {
+            this._H = sim.height;
+            this._W = sim.width;
+            this.build(store, sim);
+        } else if (this._gather(store, sim)) {
+            this.build(store, sim);
+        }
+    }
+
+    // Near pairs are almost all inside the cutoff and the table is zero beyond it, so their loop stays
+    // branch-free; most far pairs are still beyond the cutoff, so the far loop skips them.
+    _coulomb(start, jj, ss, xs, outX, outY, skipBeyond, weight = 1) {
+        const { lx, ly, lq, n } = this;
+        const tab = this.k.table, tn = this.k.n, scale = tn / this.k.rc2;
+        for (let a = 0; a < n; a++) {
+            const qa = weight * lq[a];
+            if (qa === 0) continue;
+            const xa = lx[a], ya = ly[a];
+            let fxa = 0, fya = 0;
+            for (let p = start[a], e = start[a + 1]; p < e; p++) {
+                const b = jj[p];
+                const dx = xa - lx[b] + xs[p], dy = ya - ly[b] + ss[p];
+                const u = (dx * dx + dy * dy) * scale;
+                if (skipBeyond && u >= tn) continue;
+                const t = u < tn ? u | 0 : tn;
+                const f = qa * lq[b] * (tab[t] + (tab[t + 1] - tab[t]) * (u - t));
+                const gx = f * dx, gy = f * dy;
+                fxa += gx; fya += gy; outX[b] -= gx; outY[b] -= gy;
+            }
+            outX[a] += fxa; outY[a] += fya;
+        }
+    }
+
+    // The walled (non-periodic x) copy without x shifts: reading them costs about 6% of a hero step.
+    _coulombWalled(start, jj, ss, outX, outY, skipBeyond, weight = 1) {
+        const { lx, ly, lq, n } = this;
+        const tab = this.k.table, tn = this.k.n, scale = tn / this.k.rc2;
+        for (let a = 0; a < n; a++) {
+            const qa = weight * lq[a];
+            if (qa === 0) continue;
+            const xa = lx[a], ya = ly[a];
+            let fxa = 0, fya = 0;
+            for (let p = start[a], e = start[a + 1]; p < e; p++) {
+                const b = jj[p];
+                const dx = xa - lx[b], dy = ya - ly[b] + ss[p];
+                const u = (dx * dx + dy * dy) * scale;
+                if (skipBeyond && u >= tn) continue;
+                const t = u < tn ? u | 0 : tn;
+                const f = qa * lq[b] * (tab[t] + (tab[t + 1] - tab[t]) * (u - t));
+                const gx = f * dx, gy = f * dy;
+                fxa += gx; fya += gy; outX[b] -= gx; outY[b] -= gy;
+            }
+            outX[a] += fxa; outY[a] += fya;
+        }
+    }
+
+    _exclusions(outX, outY) {
+        const { lx, ly, lq, xa, xb, xsx, xsy, nX, k } = this;
+        for (let p = 0; p < nX; p++) {
+            const a = xa[p], b = xb[p], dx = lx[a] - lx[b] + xsx[p], dy = ly[a] - ly[b] + xsy[p];
+            const f = lq[a] * lq[b] * k.exclusionFOverR(dx * dx + dy * dy);
+            outX[a] += f * dx; outY[a] += f * dy; outX[b] -= f * dx; outY[b] -= f * dy;
+        }
+    }
+
+    apply(store, sim) {
+        this._prepare(store, sim);
+        const { lfx, lfy } = this;
+        if (this._px) {
+            this._coulomb(this.cStart, this.cj, this.cs, this.cx, lfx, lfy);
+            if (this.phase === 0) this._coulomb(this.fStart, this.fj, this.fs, this.fx, lfx, lfy, true, this.shellEvery);
+        } else {
+            this._coulombWalled(this.cStart, this.cj, this.cs, lfx, lfy);
+            if (this.phase === 0) this._coulombWalled(this.fStart, this.fj, this.fs, lfx, lfy, true, this.shellEvery);
+        }
+        this.phase = (this.phase + 1) % this.shellEvery;
+        if (this.nX) this._exclusions(lfx, lfy);
+        const { lx, ly, lStart, lj, ltp, a12, a6, fc, ls, lxs, rcL2, n, _px: px, clamp2 } = this;
+        for (let a = 0; a < n; a++) {
+            const xa = lx[a], ya = ly[a];
+            let fxa = 0, fya = 0;
+            for (let p = lStart[a], e = lStart[a + 1]; p < e; p++) {
+                const b = lj[p], tp = ltp[p];
+                const dx = xa - lx[b] + (px ? lxs[p] : 0), dy = ya - ly[b] + ls[p];
+                let d2 = dx * dx + dy * dy;
+                if (d2 >= rcL2) continue;
+                if (d2 < clamp2) d2 = clamp2;
+                const r2i = 1 / d2, r6i = r2i * r2i * r2i;
+                const f = r2i * (a12[tp] * r6i * r6i - a6[tp] * r6i) - fc[tp];
+                const gx = f * dx, gy = f * dy;
+                fxa += gx; fya += gy; lfx[b] -= gx; lfy[b] -= gy;
+            }
+            lfx[a] += fxa; lfy[a] += fya;
+        }
+        const { fx, fy } = store, map = this.map;
+        for (let a = 0; a < n; a++) { const m = map[a]; fx[m] += lfx[a]; fy[m] += lfy[a]; }
+    }
+
+    potentialEnergy(store, sim) {
+        this._prepare(store, sim);
+        const { lx, ly, lq, n, k, rcL2, _px: px } = this;
+        let lj = 0;
+        const sum = (start, jj, ss, xs) => {
+            let e = 0;
+            for (let a = 0; a < n; a++) {
+                for (let p = start[a]; p < start[a + 1]; p++) {
+                    const b = jj[p], dx = lx[a] - lx[b] + (px ? xs[p] : 0), dy = ly[a] - ly[b] + ss[p];
+                    e += lq[a] * lq[b] * k.energyR2(dx * dx + dy * dy);
+                }
+            }
+            return e;
+        };
+        let coul = sum(this.cStart, this.cj, this.cs, this.cx) + sum(this.fStart, this.fj, this.fs, this.fx);
+        for (let p = 0; p < this.nX; p++) {
+            const a = this.xa[p], b = this.xb[p], dx = lx[a] - lx[b] + this.xsx[p], dy = ly[a] - ly[b] + this.xsy[p];
+            coul += lq[a] * lq[b] * k.exclusionEnergyR2(dx * dx + dy * dy);
+        }
+        const { lStart, lj: lji, ltp, a12, a6, fc, ls, lxs, clamp2 } = this;
+        const rc4 = rcL2 * rcL2;
+        for (let a = 0; a < n; a++) {
+            for (let p = lStart[a]; p < lStart[a + 1]; p++) {
+                const b = lji[p], tp = ltp[p], dx = lx[a] - lx[b] + (px ? lxs[p] : 0), dy = ly[a] - ly[b] + ls[p];
+                const d2 = dx * dx + dy * dy;
+                if (d2 >= rcL2) continue;
+                // Below the clamp the force is held at its value there, so the energy continues linearly in r².
+                const r2 = d2 < clamp2 ? clamp2 : d2, i6 = 1 / (r2 * r2 * r2), c6 = 1 / (rc4 * rcL2);
+                const u = a12[tp] / 12 * i6 * i6 - a6[tp] / 6 * i6;
+                const uc = a12[tp] / 12 * c6 * c6 - a6[tp] / 6 * c6;
+                lj += u - uc + fc[tp] * (r2 - rcL2) / 2;
+                if (d2 < clamp2) lj += (i6 / r2 * (a12[tp] * i6 - a6[tp]) - fc[tp]) * (clamp2 - d2) / 2;
+            }
+        }
+        return { coulomb: coul, lj };
+    }
+}
+
+const SQRT_PI = Math.sqrt(Math.PI);
+
+function erf(x) {
+    if (x > 0.5) return 1 - erfc(x);
+    let term = x, sum = x;
+    for (let n = 1; n < 40; n++) {
+        term *= -x * x / n;
+        const t = term / (2 * n + 1);
+        sum += t;
+        if (Math.abs(t) < 1e-17 * Math.abs(sum)) break;
+    }
+    return 2 / SQRT_PI * sum;
+}
+
+// Real-space part of the Ewald sum: U(r) = C erfc(a r)/r inside rc, zero beyond, unshifted, tabulated against r^2
+// like DSFKernel so the same pair loops use it. Pairs excluded from the real-space sum (same molecule) still
+// appear in the reciprocal sum; the exclusion tables hold the correction -C erf(a r)/r that removes them.
+class EwaldKernel {
+    static alphaFor(cutoff, accuracy) {
+        let lo = 0, hi = 20 / cutoff;
+        for (let k = 0; k < 200; k++) {
+            const mid = 0.5 * (lo + hi);
+            if (erfc(mid * cutoff) > accuracy) lo = mid; else hi = mid;
+        }
+        return 0.5 * (lo + hi);
+    }
+
+    constructor({ cutoff = 6, accuracy = 1e-5, alpha = EwaldKernel.alphaFor(cutoff, accuracy), coupling = COULOMB_K, tableSize = 16384, rMin = 0.3 } = {}) {
+        if (!Number.isFinite(cutoff) || cutoff <= 0) throw new RangeError('cutoff must be finite and positive');
+        if (!Number.isFinite(accuracy) || accuracy <= 0 || accuracy >= 1) throw new RangeError('accuracy must be in (0, 1)');
+        if (!Number.isFinite(alpha) || alpha <= 0) throw new RangeError('alpha must be finite and positive');
+        if (!Number.isFinite(coupling) || coupling <= 0) throw new RangeError('coupling must be finite and positive');
+        if (!Number.isInteger(tableSize) || tableSize < 16) throw new RangeError('tableSize must be an integer of at least 16');
+        this.rc = cutoff;
+        this.rc2 = cutoff * cutoff;
+        this.alpha = alpha;
+        this.accuracy = accuracy;
+        this.C = coupling;
+        this.n = tableSize;
+        this.rMin = rMin;
+        this.selfCoefficient = -coupling * alpha / SQRT_PI;
+        this.probe = null;
+        const a = alpha, sp = 2 / SQRT_PI;
+        const fPair = r => coupling * (erfc(a * r) / (r * r) + sp * a * Math.exp(-a * a * r * r) / r) / r;
+        this.table = new Float64Array(tableSize + 2);
+        this.eTable = new Float64Array(tableSize + 2);
+        this.xTable = new Float64Array(tableSize + 2);
+        this.xeTable = new Float64Array(tableSize + 2);
+        for (let k = 0; k <= tableSize; k++) {
+            const r2 = k / tableSize * this.rc2, r = Math.sqrt(r2), rr = Math.max(r, rMin);
+            this.table[k] = fPair(rr);
+            this.eTable[k] = coupling * erfc(a * rr) / rr;
+            this.xeTable[k] = this._exclusionEnergy(r);
+            this.xTable[k] = this._exclusionFOverR(r);
+        }
+        this.table[tableSize] = 0;
+        this.eTable[tableSize] = 0;
+    }
+
+    _exclusionEnergy(r) {
+        const a = this.alpha;
+        if (a * r < 1e-4) return -this.C * 2 * a / SQRT_PI * (1 - a * a * r * r / 3);
+        return -this.C * erf(a * r) / r;
+    }
+
+    _exclusionFOverR(r) {
+        const a = this.alpha, x = a * r;
+        if (x < 1e-2) return -this.C * 4 / 3 * a ** 3 / SQRT_PI * (1 - 3 * x * x / 5);
+        return this.C * (2 * a / SQRT_PI * Math.exp(-x * x) / (r * r) - erf(x) / (r * r * r));
+    }
+
+    energy(r) {
+        if (r >= this.rc) return 0;
+        return this.C * erfc(this.alpha * r) / r;
+    }
+
+    energyR2(r2) {
+        const u = r2 / this.rc2 * this.n, k = u | 0;
+        if (k >= this.n) return 0;
+        return this.eTable[k] + (this.eTable[k + 1] - this.eTable[k]) * (u - k);
+    }
+
+    fOverR(r2) {
+        const u = r2 / this.rc2 * this.n, k = u | 0;
+        if (k >= this.n) return 0;
+        return this.table[k] + (this.table[k + 1] - this.table[k]) * (u - k);
+    }
+
+    exclusionEnergyR2(r2) {
+        const u = Math.min(r2 / this.rc2 * this.n, this.n), k = Math.min(u | 0, this.n - 1);
+        return this.xeTable[k] + (this.xeTable[k + 1] - this.xeTable[k]) * (u - k);
+    }
+
+    exclusionFOverR(r2) {
+        const u = Math.min(r2 / this.rc2 * this.n, this.n), k = Math.min(u | 0, this.n - 1);
+        return this.xTable[k] + (this.xTable[k + 1] - this.xTable[k]) * (u - k);
+    }
+}
+
+// Uniform electric field along +x (kcal/(mol A e)) on every charge, as LAMMPS fix efield; with a box periodic
+// in x it applies a potential drop field * width across the cell (finite-field method, Dufils et al., PRL 123,
+// 195501, 2019). The energy -field * sum q x uses each charge's unwrapped x, x + imageX * width, so the sawtooth of
+// -field * x lies where no charge crosses (a scene can start atoms one image on to place it).
+// probe ({ x, y, q }), if given, is a charge outside the store; its force is added to probe.fx.
+class FiniteFieldForce extends Force {
+    constructor({ field = 0, probe = null } = {}) {
+        super();
+        if (!Number.isFinite(field)) throw new RangeError('field must be finite');
+        this.field = field;
+        this.probe = probe;
+    }
+
+
+    apply(store) {
+        const E = this.field;
+        if (E === 0) return;
+        const { charge, count, fx } = store;
+        for (let i = 0; i < count; i++) if (charge[i] !== 0) fx[i] += charge[i] * E;
+        const p = this.probe;
+        if (p && p.q) p.fx = (p.fx ?? 0) + p.q * E;
+    }
+
+    potentialEnergy(store, sim) {
+        const { x, imageX, charge, count } = store, W = sim.width;
+        let m = 0;
+        for (let i = 0; i < count; i++) if (charge[i] !== 0) m += charge[i] * (x[i] + imageX[i] * W);
+        const p = this.probe;
+        if (p && p.q) m += p.q * p.x;
+        return -this.field * m;
+    }
+}
+
+const isPow2 = n => Number.isInteger(n) && n > 0 && (n & (n - 1)) === 0;
+
+// In-place iterative radix-2 complex FFT over n points spaced by stride, starting at offset.
+function fft1d(re, im, n, offset, stride, inverse) {
+    for (let i = 1, j = 0; i < n; i++) {
+        let bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) {
+            const a = offset + i * stride, b = offset + j * stride;
+            let t = re[a]; re[a] = re[b]; re[b] = t;
+            t = im[a]; im[a] = im[b]; im[b] = t;
+        }
+    }
+    const sign = inverse ? 1 : -1;
+    for (let len = 2; len <= n; len <<= 1) {
+        const ang = sign * 2 * Math.PI / len, wr = Math.cos(ang), wi = Math.sin(ang), half = len >> 1;
+        for (let s = 0; s < n; s += len) {
+            let cr = 1, ci = 0;
+            for (let k = 0; k < half; k++) {
+                const a = offset + (s + k) * stride, b = a + half * stride;
+                const xr = re[b] * cr - im[b] * ci, xi = re[b] * ci + im[b] * cr;
+                re[b] = re[a] - xr; im[b] = im[a] - xi;
+                re[a] += xr; im[a] += xi;
+                const t = cr * wr - ci * wi;
+                ci = cr * wi + ci * wr;
+                cr = t;
+            }
+        }
+    }
+}
+
+// 2D FFT in place on row-major [ix * ny + iy] arrays; forward uses exp(-i k.r), inverse exp(+i k.r) scaled by 1 / (nx ny).
+function fft2d(re, im, nx, ny, inverse = false) {
+    if (!isPow2(nx) || !isPow2(ny)) throw new RangeError('FFT sizes must be powers of two');
+    for (let ix = 0; ix < nx; ix++) fft1d(re, im, ny, ix * ny, 1, inverse);
+    for (let iy = 0; iy < ny; iy++) fft1d(re, im, nx, iy, ny, inverse);
+    if (inverse) {
+        const s = 1 / (nx * ny);
+        for (let k = 0; k < nx * ny; k++) { re[k] *= s; im[k] *= s; }
+    }
+}
+
+function nextPow2(n) {
+    let p = 1;
+    while (p < n) p <<= 1;
+    return p;
+}
+
+// Shared pieces of the quasi-2D Ewald sum: charges in the plane, 3D 1/r interaction, periodic in x and y.
+// The 2D Fourier transform of erf(a r)/r is (2 pi/k) erfc(k/2a), so the reciprocal energy is
+// (1/2) sum_{k != 0} greens(k) |S(k)|^2 with S(k) = sum_j q_j exp(i k.r_j).
+
+function greens(kx, ky, alpha, C, area) {
+    const k = Math.hypot(kx, ky);
+    if (k === 0) return 0;
+    return C / area * 2 * Math.PI / k * erfc(k / (2 * alpha));
+}
+
+// The k = 0 term regularized for a net charge Q: the limit of (2 pi/k)(erfc(k/2a) - 1) is -2 sqrt(pi)/a.
+function backgroundEnergy(Q, alpha, C, area) {
+    return -C * Math.sqrt(Math.PI) * Q * Q / (area * alpha);
+}
+
+// Largest |k| kept: greens(k) falls as exp(-(k/2a)^2).
+function kCutoff(alpha, accuracy) {
+    return 2 * alpha * Math.sqrt(-Math.log(accuracy));
+}
+
+function checkPeriodicBox(sim, rc) {
+    const bc = sim.boundary;
+    if (!(bc?.periodicX && bc?.periodicY)) throw new RangeError('long-range Coulomb needs a boundary periodic in x and y');
+    if (!(rc < sim.width / 2 && rc < sim.height / 2)) throw new RangeError('the real-space cutoff must be below half the box width and height');
+}
+
+const signed$1 = (i, n) => (i < n / 2 ? i : i - n);
+
+// Reciprocal pair potential psi(dx, dy) = sum_{k != 0} greens(k) cos(k.r) on a grid from one inverse FFT per
+// derivative, read by bicubic Hermite interpolation with the exact (spectral) derivatives at the nodes.
+function reciprocalPairTable({ alpha, width, height, coupling, spacing = 0.25 }) {
+    const nx = nextPow2(Math.ceil(width / spacing)), ny = nextPow2(Math.ceil(height / spacing));
+    const area = width * height, N = nx * ny;
+    const grids = [];
+    for (const deriv of ['f', 'x', 'y', 'xy']) {
+        const re = new Float64Array(N), im = new Float64Array(N);
+        for (let i = 0; i < nx; i++) {
+            const kx = 2 * Math.PI * signed$1(i, nx) / width;
+            for (let j = 0; j < ny; j++) {
+                const ky = 2 * Math.PI * signed$1(j, ny) / height, g = greens(kx, ky, alpha, coupling, area) * N;
+                if (deriv === 'f') re[i * ny + j] = g;
+                else if (deriv === 'x') im[i * ny + j] = kx * g;
+                else if (deriv === 'y') im[i * ny + j] = ky * g;
+                else re[i * ny + j] = -kx * ky * g;
+            }
+        }
+        fft2d(re, im, nx, ny, true);
+        grids.push(re);
+    }
+    const [F, Fx, Fy, Fxy] = grids, hx = width / nx, hy = height / ny;
+    const h0 = t => (2 * t - 3) * t * t + 1, h1 = t => ((t - 2) * t + 1) * t, h2 = t => (3 - 2 * t) * t * t, h3 = t => (t - 1) * t * t;
+    return {
+        nx, ny,
+        at(dx, dy) {
+            let u = dx / hx, v = dy / hy;
+            u -= nx * Math.floor(u / nx); v -= ny * Math.floor(v / ny);
+            let i0 = Math.floor(u), j0 = Math.floor(v);
+            const t = u - i0, s = v - j0;
+            if (i0 >= nx) i0 -= nx;
+            if (j0 >= ny) j0 -= ny;
+            const i1 = i0 + 1 === nx ? 0 : i0 + 1, j1 = j0 + 1 === ny ? 0 : j0 + 1;
+            const a = [h0(t), h2(t)], da = [h1(t) * hx, h3(t) * hx], b = [h0(s), h2(s)], db = [h1(s) * hy, h3(s) * hy];
+            const I = [i0, i1], J = [j0, j1];
+            let sum = 0;
+            for (let p = 0; p < 2; p++) for (let q = 0; q < 2; q++) {
+                const k = I[p] * ny + J[q];
+                sum += a[p] * b[q] * F[k] + da[p] * b[q] * Fx[k] + a[p] * db[q] * Fy[k] + da[p] * db[q] * Fxy[k];
+            }
+            return sum;
+        },
+    };
+}
+
+const MODES = ['potential', 'charge', 'thermo'];
+
+// A_ii = e(selfRadius = 1 A) keeps A positive definite and sets the capacitance.
+// Add before the Coulomb force: the charges it solves make that force the exact derivative of E = U_coul - sum q V.
+// Each solve finds the charges the electrolyte induces at zero potential (s = -A^-1 phi) and each electrode's response to
+// a unit potential (A^-1 1_L, A^-1 1_R); their sums form the 2 x 2 macro capacitance (as LAMMPS fix electrode), from which
+// mode 'potential' fixes the potential difference, 'charge' the charge Q on the left electrode (-Q on the right), and
+// 'thermo' moves Q as the thermo-potentiostat of Deissenbeck et al. (PRL 126, 136803, 2021), as LAMMPS fix electrode/thermo.
+// With a k-space solver (EwaldForce or PPPMForce, box periodic in x and y) the matrix is dense: A_ij is the full periodic
+// pair potential, its reciprocal part read from a table, and the electrolyte potential comes from the solver. With a
+// FiniteFieldForce as well, the gold is one conductor (the halves meet through the x boundary): every site obeys
+// phi_i - E x_i = psi with x unwrapped by the image flags, the field E takes the place of psi_L - psi_R as the macro
+// variable (LAMMPS fix electrode ffield), and the potential difference is E times the box width. Mode 'charge' is
+// not offered under the field: solving E for a fixed left charge lets the field source do work E dM (in this planar
+// geometry the total dipole M does not follow W Q), and holding M instead does not hold the electrode charge.
+class ConstantPotential extends Force {
+    constructor({ coulomb, left, right, potential = 0, every = 1, tolerance = 1e-6,
+                  maxIterations = 200, selfRadius = 1.0, sites = 'surface', planeLeft, planeRight, invertEvery = 0,
+                  mode = 'potential', charge = 0, temperature = 300, thermoTau = 100, rng = createRng(), kspace = null, field = null }) {
+        super();
+        if (!MODES.includes(mode)) throw new RangeError(`Unknown constant-potential mode: ${mode}`);
+        if (!Number.isFinite(charge)) throw new RangeError('charge must be finite');
+        if (!Number.isFinite(thermoTau) || thermoTau <= 0) throw new RangeError('thermoTau must be finite and positive');
+        if (!Number.isInteger(every) || every <= 0) throw new RangeError('every must be a positive integer');
+        if (!Number.isInteger(invertEvery) || invertEvery < 0) throw new RangeError('invertEvery must be a non-negative integer');
+        if (!Number.isFinite(tolerance) || tolerance <= 0) throw new RangeError('tolerance must be finite and positive');
+        if (!Number.isInteger(maxIterations) || maxIterations <= 0) throw new RangeError('maxIterations must be a positive integer');
+        if (!Number.isFinite(selfRadius) || selfRadius <= 0) throw new RangeError('selfRadius must be finite and positive');
+        if (!['surface', 'all'].includes(sites)) throw new RangeError(`Unknown cpmSites: ${sites}`);
+        if (!Number.isFinite(planeLeft) || !Number.isFinite(planeRight)) throw new RangeError('planeLeft and planeRight must be finite');
+        if (field && !kspace) throw new RangeError('a finite field needs a k-space solver');
+        if (kspace && kspace.kernel !== coulomb) throw new RangeError('kspace must use the same kernel as coulomb, or the solved charges do not match the forces');
+        if (field && mode === 'charge') throw new RangeError("mode 'charge' is not available under a finite field; use 'potential' or 'thermo'");
+        this.coulomb       = coulomb;
+        this.kspace        = kspace;
+        this.field         = field;
+        this.selfRadius    = selfRadius;
+        this._diagLR       = 0;
+        this._table        = null;
+        this.mode          = mode;
+        this.targetCharge  = charge;
+        this.temperature   = temperature;
+        this.thermoTau     = thermoTau;
+        this.rng           = rng;
+        this.charge        = 0;
+        this.potentialDifference = 0;
+        this.vacuumCapacitance   = 0;
+        this._steps        = 0;
+        this.sites         = sites;
+        this.planeLeft     = planeLeft;
+        this.planeRight    = planeRight;
+        this.every         = every;
+        this.invertEvery   = invertEvery;
+        this.tolerance     = tolerance;
+        this.maxIterations = maxIterations;
+        this.diag          = coulomb.energy(selfRadius);
+        this.gold          = Int32Array.from([...left, ...right]);
+        this.nLeft         = left.length;
+        const n = this.gold.length;
+        this.n    = n;
+        this.volt = new Float64Array(n);
+        this.phi  = new Float64Array(n);
+        this.x    = new Float64Array(n);
+        this.yL   = new Float64Array(n);
+        this.yR   = new Float64Array(n);
+        this.active  = new Int32Array(n);
+        this.nActive = 0;
+        this.siteChanges = 0;
+        this._actA = new Int32Array(n);
+        this._mask = new Uint8Array(n);
+        this._cx = new Float64Array(n);
+        this._cl = new Float64Array(n);
+        this._cr = new Float64Array(n);
+        this._onesL = new Float64Array(n);
+        this._onesR = new Float64Array(n);
+        this._xt = new Float64Array(n);
+        this._cw = new Float64Array(n);
+        this._phiK = new Float64Array(n);
+        this._r   = new Float64Array(n);
+        this._p   = new Float64Array(n);
+        this._Ap  = new Float64Array(n);
+        this._b   = new Float64Array(n);
+        this._rowStart = new Int32Array(n + 1);
+        this._cols = new Int32Array(n * 64);
+        this._vals = new Float64Array(n * 64);
+        this._since = 0;
+        this._stale = true;
+        this.solves = 0;
+        this.iterations = 0;
+        this.failures = 0;
+        this._ys = new Int32Array(3);
+        this._chol = null;
+        this._cholN = 0;
+        this._cholL = null;
+        this._cholR = null;
+        this._factorAge = 0;
+        this._needFactor = true;
+        this.factorizations = 0;
+        this.setPotential(potential);
+    }
+
+    setPotential(dV) {
+        if (!Number.isFinite(dV)) throw new RangeError('potential must be finite');
+        this.potential = dV;
+        this.volt.fill(dV / 2, 0, this.nLeft);
+        this.volt.fill(-dV / 2, this.nLeft);
+        this._stale = true;
+    }
+
+    setCharge(Q) {
+        if (!Number.isFinite(Q)) throw new RangeError('charge must be finite');
+        if (this.field) throw new RangeError("mode 'charge' is not available under a finite field; use 'potential' or 'thermo'");
+        this.mode = 'charge';
+        this.targetCharge = Q;
+        this._stale = true;
+    }
+
+    // Electrostatic energy of the electrode charges beyond the pair terms: self energy, and the work of the potentiostat
+    // (-sum q V) at constant potential. Pair energy plus this is conserved when the charges are solved every step.
+    potentialEnergy(store) {
+        const { charge } = store;
+        // The solver's energy already holds each charge's interaction with its own images, (1/2) madelung q^2.
+        const diag = this.kspace ? this._diagLR - this.kspace.madelung : this.diag, volt = this.mode === 'potential' && !this.field;
+        let e = 0;
+        for (let a = 0; a < this.n; a++) {
+            const q = charge[this.gold[a]];
+            e += 0.5 * diag * q * q;
+            if (volt) e -= q * this.volt[a];
+        }
+        return e;
+    }
+
+    setSites(mode) {
+        if (!['surface', 'all'].includes(mode)) throw new RangeError(`Unknown cpmSites: ${mode}`);
+        this.sites = mode;
+        this._stale = true;
+        this._needFactor = true;
+    }
+
+    invalidate() { this._stale = true; }
+
+    apply(store, sim) {
+        this._factorAge++;
+        this._steps++;
+        if (this._stale || ++this._since >= this.every) this.update(store, sim);
+    }
+
+    update(store, sim) {
+        const bc = sim.boundary, lr = !!this.kspace;
+        if (!lr && (bc?.periodicX ?? bc?.isPeriodic)) {
+            throw new Error('ConstantPotential needs a boundary that is not periodic in x');
+        }
+        if (lr) this._setupLR(store, sim);
+        const m = this._selectSites(store, sim);
+        const { charge } = store;
+        for (let a = 0; a < this.n; a++) if (!this._mask[a]) charge[this.gold[a]] = 0;
+        if (m === 0) {
+            for (let a = 0; a < this.n; a++) charge[this.gold[a]] = 0;
+            this._stale = false;
+            this._since = 0;
+            return;
+        }
+        const direct = (lr || this.invertEvery > 0) && this._refactor(store, sim, m);
+        if (lr && !direct) { this.failures++; return; }
+        if (!direct) this._assemble(store, sim);
+        if (lr) this._electrolytePotentialLR(store, sim); else this._electrolytePotential(store, sim);
+        const { nLeft, _cx: cs, _cl: cl, _cr: cr, _b, _onesL, _onesR, phi, volt, _actA: actA } = this;
+        let q0 = 0;
+        for (let c = 0; c < m; c++) {
+            const a = actA[c], left = a < nLeft;
+            if (left) q0 += charge[this.gold[a]];
+            _b[c] = -phi[c];
+            _onesL[c] = left ? 1 : 0;
+            _onesR[c] = left ? 0 : 1;
+            cs[c] = this.x[a];
+            cl[c] = this.yL[a];
+            cr[c] = this.yR[a];
+        }
+        const elapsed = this._steps * sim.dt;
+        this._steps = 0;
+        this._since = 0;
+        if (direct) {
+            this._cholSolve(_b, cs);
+            cl.set(this._cholL.subarray(0, m));
+            cr.set(this._cholR.subarray(0, m));
+        } else {
+            const is = this._solve(cs, _b), il = this._solve(cl, _onesL), ir = this._solve(cr, _onesR);
+            if (is < 0 || il < 0 || ir < 0) {
+                this.failures++;
+                this.x.fill(0); this.yL.fill(0); this.yR.fill(0);
+                return;
+            }
+            this.iterations += is + il + ir;
+        }
+        if (this.field) { this._solveField(store, sim, m, q0, elapsed); return; }
+        let sL = 0, sR = 0, LL = 0, LR = 0, RL = 0, RR = 0;
+        for (let c = 0; c < m; c++) {
+            if (actA[c] < nLeft) { sL += cs[c]; LL += cl[c]; LR += cr[c]; } else { sR += cs[c]; RL += cl[c]; RR += cr[c]; }
+        }
+        if (!Number.isFinite(sL + sR + LL + LR + RL + RR)) { this.failures++; return; }
+        const CLR = 0.5 * (LR + RL), det = LL * RR - CLR * CLR;
+        this.vacuumCapacitance = det > 0 ? det / (LL + RR + 2 * CLR) : 0;
+        let psiL, psiR;
+        const atCharge = Q => {
+            psiL = ((Q - sL) * RR - CLR * (-Q - sR)) / det;
+            psiR = (LL * (-Q - sR) - CLR * (Q - sL)) / det;
+        };
+        if (this.mode === 'potential' || !(det > 0)) {
+            const vL = volt[0], vR = volt[this.n - 1];
+            const mu = (sL + sR + vL * (LL + RL) + vR * (LR + RR)) / (LL + LR + RL + RR);
+            psiL = vL - mu;
+            psiR = vR - mu;
+        } else if (this.mode === 'charge') {
+            atCharge(this.targetCharge);
+        } else {
+            atCharge(q0);
+            const C0 = this.vacuumCapacitance, c = Math.exp(-elapsed / this.thermoTau);
+            const kT = KB * this.temperature;
+            const Q = q0 - C0 * (psiL - psiR - this.potential) * (1 - c) + Math.sqrt(Math.max(0, kT * C0 * (1 - c * c))) * this.rng.gaussian();
+            atCharge(Q);
+        }
+        this.solves++;
+        let qL = 0;
+        for (let a = 0; a < this.n; a++) charge[this.gold[a]] = 0;
+        for (let c = 0; c < m; c++) {
+            const a = actA[c], q = cs[c] + psiL * cl[c] + psiR * cr[c];
+            this.x[a] = cs[c];
+            this.yL[a] = cl[c];
+            this.yR[a] = cr[c];
+            charge[this.active[c]] = q;
+            if (a < nLeft) qL += q;
+        }
+        this.charge = qL;
+        this.potentialDifference = psiL - psiR;
+        this._stale = false;
+    }
+
+    _selectSites(store, sim) {
+        const { n, gold, nLeft, _mask: mask, _actA: actA, active } = this;
+        const { x, imageX } = store, W = this.field ? sim.width : 0;
+        const xt = this._xt;
+        for (let a = 0; a < n; a++) xt[a] = this.field ? x[gold[a]] + imageX[gold[a]] * W : x[gold[a]];
+        let comL = 0, comR = 0;
+        if (this.sites === 'surface') {
+            for (let a = 0; a < nLeft; a++) comL += xt[a];
+            for (let a = nLeft; a < n; a++) comR += xt[a];
+            comL = comL / nLeft + this.planeLeft;
+            comR = comR / (n - nLeft) + this.planeRight;
+        }
+        const all = this.sites === 'all';
+        let m = 0, changed = false;
+        for (let a = 0; a < n; a++) {
+            const xi = xt[a];
+            const on = (all || (a < nLeft ? xi > comL : xi < comR)) ? 1 : 0;
+            if (on !== mask[a]) {
+                changed = true;
+                mask[a] = on;
+                this.x[a] = 0;
+                this.yL[a] = 0;
+                this.yR[a] = 0;
+            }
+            if (on) { actA[m] = a; active[m++] = gold[a]; }
+        }
+        if (changed) this._needFactor = true;
+        if (changed && this._selected) this.siteChanges++;
+        this._selected = true;
+        this.nActive = m;
+        return m;
+    }
+
+    onResize() { this._stale = true; this._needFactor = true; }
+
+    _solve(q, b) {
+        const it = this._cg(q, b);
+        if (it >= 0) return it;
+        q.fill(0);
+        return this._cg(q, b);
+    }
+
+    // Between factorizations the inverse is that of the gold positions at the last one, so the charges lag the gold motion slightly.
+    _refactor(store, sim, m) {
+        if (!this._needFactor && this._factorAge < this.invertEvery && this._cholN === m) return true;
+        if (!this._chol || this._chol.length < m * m) { this._chol = new Float64Array(m * m); this._cholL = new Float64Array(m); this._cholR = new Float64Array(m); }
+        const L = this._chol.fill(0, 0, m * m);
+        if (this.kspace) this._fillDense(L, store, sim, m);
+        else {
+            this._assemble(store, sim);
+            const { diag, _rowStart, _cols, _vals } = this;
+            for (let a = 0; a < m; a++) {
+                L[a * m + a] = diag;
+                for (let k = _rowStart[a], e = _rowStart[a + 1]; k < e; k++) L[_cols[k] * m + a] = _vals[k];
+            }
+        }
+        for (let j = 0; j < m; j++) {
+            const rj = j * m;
+            let d = L[rj + j];
+            for (let k = 0; k < j; k++) d -= L[rj + k] * L[rj + k];
+            if (!(d > 0)) { this._cholN = 0; this._needFactor = true; return false; }
+            const ljj = Math.sqrt(d);
+            L[rj + j] = ljj;
+            for (let i = j + 1; i < m; i++) {
+                const ri = i * m;
+                let v = L[ri + j];
+                for (let k = 0; k < j; k++) v -= L[ri + k] * L[rj + k];
+                L[ri + j] = v / ljj;
+            }
+        }
+        this._cholN = m;
+        this._factorAge = 0;
+        this._needFactor = false;
+        this.factorizations++;
+        const { _onesL, _onesR, _actA, nLeft } = this;
+        for (let c = 0; c < m; c++) { _onesL[c] = _actA[c] < nLeft ? 1 : 0; _onesR[c] = 1 - _onesL[c]; }
+        this._cholSolve(_onesL, this._cholL);
+        this._cholSolve(_onesR, this._cholR);
+        return true;
+    }
+
+    _setupLR(store, sim) {
+        const W = sim.width, H = sim.height, k = this.coulomb;
+        if (!this._table || this._tableW !== W || this._tableH !== H) {
+            this._table = reciprocalPairTable({ alpha: k.alpha, width: W, height: H, coupling: k.C });
+            this._tableW = W; this._tableH = H;
+            this._needFactor = true;
+        }
+        this.kspace.setup(sim, store);
+        this._diagLR = k.energy(this.selfRadius) + this._table.at(this.selfRadius, 0);
+    }
+
+    // Lower triangle of the dense matrix: real space at the minimum image plus the tabulated reciprocal part.
+    _fillDense(L, store, sim, m) {
+        const { x, y } = store, { active, coulomb, _table: table, _diagLR: diag } = this;
+        const W = sim.width, H = sim.height, rc2 = coulomb.rc2;
+        for (let a = 0; a < m; a++) {
+            const i = active[a], xi = x[i], yi = y[i];
+            L[a * m + a] = diag;
+            for (let b = a + 1; b < m; b++) {
+                const j = active[b];
+                let dx = xi - x[j], dy = yi - y[j];
+                dx -= W * Math.round(dx / W); dy -= H * Math.round(dy / H);
+                const r2 = dx * dx + dy * dy;
+                L[b * m + a] = (r2 < rc2 ? coulomb.energy(Math.sqrt(r2)) : 0) + table.at(dx, dy);
+            }
+        }
+    }
+
+    // Real-space potential of the non-gold charges and the probe at the active sites (minimum image in x and y),
+    // plus the solver's reciprocal and background part.
+    _electrolytePotentialLR(store, sim) {
+        const { x, y, charge, count } = store;
+        const { n, gold, active, nActive, coulomb, phi, _phiK: phiK } = this;
+        const rc = coulomb.rc, rc2 = coulomb.rc2, W = sim.width, H = sim.height;
+        if (!this._isGold || this._isGold.length < count) this._isGold = new Uint8Array(count);
+        const isGold = this._isGold.fill(0);
+        for (let a = 0; a < n; a++) isGold[gold[a]] = 1;
+        const nx = Math.max(1, Math.floor(W / rc)), ny = Math.max(1, Math.floor(H / rc));
+        if (!this._head || this._head.length !== nx * ny) this._head = new Int32Array(nx * ny);
+        if (!this._next || this._next.length < count) this._next = new Int32Array(count);
+        const head = this._head.fill(-1), next = this._next, cw = W / nx, ch = H / ny;
+        const cx = v => Math.min(nx - 1, Math.max(0, (v / cw) | 0)), cy = v => Math.min(ny - 1, Math.max(0, (v / ch) | 0));
+        for (let j = 0; j < count; j++) {
+            if (isGold[j] || charge[j] === 0) continue;
+            const c = cx(x[j]) * ny + cy(y[j]);
+            next[j] = head[c]; head[c] = j;
+        }
+        const cols = [], rows = [];
+        for (let a = 0; a < nActive; a++) {
+            const i = active[a], xi = x[i], yi = y[i], ci = cx(xi), cj = cy(yi);
+            cols.length = 0; rows.length = 0;
+            for (let o = -1; o <= 1; o++) {
+                const ax = (ci + o + nx) % nx, ay = (cj + o + ny) % ny;
+                if (!cols.includes(ax)) cols.push(ax);
+                if (!rows.includes(ay)) rows.push(ay);
+            }
+            let v = 0;
+            for (const ax of cols) for (const ay of rows) {
+                for (let j = head[ax * ny + ay]; j !== -1; j = next[j]) {
+                    let dx = xi - x[j], dy = yi - y[j];
+                    dx -= W * Math.round(dx / W); dy -= H * Math.round(dy / H);
+                    const d2 = dx * dx + dy * dy;
+                    if (d2 < rc2) v += charge[j] * coulomb.energyR2(d2);
+                }
+            }
+            const p = coulomb.probe;
+            if (p && p.q) {
+                const pk = coulomb.probeKernel ?? coulomb;
+                let dx = xi - p.x, dy = yi - p.y;
+                dx -= W * Math.round(dx / W); dy -= H * Math.round(dy / H);
+                const d2 = dx * dx + dy * dy;
+                if (d2 < pk.rc2) v += p.q * pk.energyR2(d2);
+            }
+            phi[a] = v;
+        }
+        this.kspace.potentialAt(store, sim, active.subarray(0, nActive), phiK, isGold);
+        for (let a = 0; a < nActive; a++) phi[a] += phiK[a];
+    }
+
+    // One conductor under a field E: q = s + psi u + E w with u = A^-1 1 and w = A^-1 x (unwrapped); neutrality fixes psi,
+    // so the left charge is Q0 + K E. The modes pick E: from the potential, from the charge, or by the thermo-potentiostat.
+    _solveField(store, sim, m, q0, elapsed) {
+        const { nLeft, _cx: cs, _cl: cl, _cr: cr, _cw: cw, _b: b, _xt: xt, _actA: actA } = this, Wd = sim.width;
+        for (let c = 0; c < m; c++) b[c] = xt[actA[c]];
+        this._cholSolve(b, cw);
+        let S = 0, U = 0, Wt = 0, SL = 0, UL = 0, WL = 0;
+        for (let c = 0; c < m; c++) {
+            const u = cl[c] + cr[c];
+            S += cs[c]; U += u; Wt += cw[c];
+            if (actA[c] < nLeft) { SL += cs[c]; UL += u; WL += cw[c]; }
+        }
+        const K = WL - Wt * UL / U, Q0 = SL - S * UL / U;
+        if (!Number.isFinite(K + Q0) || !(K > 0)) { this.failures++; return; }
+        const C0 = K / Wd;
+        this.vacuumCapacitance = C0;
+        let E;
+        if (this.mode === 'potential') E = this.potential / Wd;
+        else {
+            const c = Math.exp(-elapsed / this.thermoTau), kT = KB * this.temperature, dPsi = Wd * (q0 - Q0) / K;
+            const Q = q0 - C0 * (dPsi - this.potential) * (1 - c) + Math.sqrt(Math.max(0, kT * C0 * (1 - c * c))) * this.rng.gaussian();
+            E = (Q - Q0) / K;
+        }
+        const psi = -(S + E * Wt) / U, { charge } = store;
+        this.solves++;
+        let qL = 0;
+        for (let a = 0; a < this.n; a++) charge[this.gold[a]] = 0;
+        for (let c = 0; c < m; c++) {
+            const a = actA[c], q = cs[c] + psi * (cl[c] + cr[c]) + E * cw[c];
+            this.x[a] = cs[c]; this.yL[a] = cl[c]; this.yR[a] = cr[c];
+            charge[this.active[c]] = q;
+            if (a < nLeft) qL += q;
+        }
+        this.field.field = E;
+        this.charge = qL;
+        this.potentialDifference = E * Wd;
+        this._stale = false;
+    }
+
+    _cholSolve(b, out) {
+        const L = this._chol, m = this._cholN;
+        for (let i = 0; i < m; i++) {
+            const ri = i * m;
+            let v = b[i];
+            for (let k = 0; k < i; k++) v -= L[ri + k] * out[k];
+            out[i] = v / L[ri + i];
+        }
+        for (let i = m - 1; i >= 0; i--) {
+            let v = out[i];
+            for (let k = i + 1; k < m; k++) v -= L[k * m + i] * out[k];
+            out[i] = v / L[i * m + i];
+        }
+    }
+
+    _assemble(store, sim) {
+        const { x, y } = store;
+        const { nActive: n, active: gold, coulomb, _rowStart } = this;
+        const rc2 = coulomb.rc2, H = sim.height;
+        const bc = sim.boundary, wrap = bc?.isPeriodic ?? false;
+        let cols = this._cols, vals = this._vals, nnz = 0;
+        for (let a = 0; a < n; a++) {
+            _rowStart[a] = nnz;
+            const i = gold[a], xi = x[i], yi = y[i];
+            if (nnz + n > cols.length) {
+                const grown = new Int32Array(cols.length * 2), grownV = new Float64Array(cols.length * 2);
+                grown.set(cols); grownV.set(vals);
+                this._cols = cols = grown; this._vals = vals = grownV;
+            }
+            for (let b = a + 1; b < n; b++) {
+                const j = gold[b];
+                const dx = xi - x[j];
+                if (dx * dx >= rc2) continue;
+                let dy = yi - y[j];
+                if (wrap) dy -= H * Math.round(dy / H);
+                const d2 = dx * dx + dy * dy;
+                if (d2 < rc2) { cols[nnz] = b; vals[nnz++] = coulomb.energyR2(d2); }
+            }
+        }
+        _rowStart[n] = nnz;
+    }
+
+    _electrolytePotential(store, sim) {
+        const { x, y, charge, count } = store;
+        const { n, gold, active, nActive, coulomb, phi } = this;
+        const rc = coulomb.rc, rc2 = coulomb.rc2, H = sim.height;
+        const bc = sim.boundary, wrap = bc?.isPeriodic ?? false;
+
+        if (!this._isGold || this._isGold.length < count) this._isGold = new Uint8Array(count);
+        const isGold = this._isGold.fill(0);
+        for (let a = 0; a < n; a++) isGold[gold[a]] = 1;
+
+        const nx = Math.max(1, Math.floor(sim.width / rc));
+        const ny = Math.max(1, Math.floor(sim.height / rc));
+        const cellW = sim.width / nx, cellH = sim.height / ny;
+        if (!this._head || this._head.length !== nx * ny) this._head = new Int32Array(nx * ny);
+        if (!this._next || this._next.length < count) this._next = new Int32Array(count);
+        const head = this._head.fill(-1), next = this._next;
+        const cx = v => Math.min(nx - 1, Math.max(0, (v / cellW) | 0));
+        const cy = v => Math.min(ny - 1, Math.max(0, (v / cellH) | 0));
+        // Only sites within rc of an active gold atom contribute: skip the band between the electrodes.
+        const mid = 0.5 * sim.width;
+        let reachL = -Infinity, reachR = Infinity;
+        for (let a = 0; a < nActive; a++) {
+            const xa = x[active[a]];
+            if (xa < mid) reachL = Math.max(reachL, xa + rc); else reachR = Math.min(reachR, xa - rc);
+        }
+        for (let j = 0; j < count; j++) {
+            if (isGold[j] || charge[j] === 0) continue;
+            if (x[j] > reachL && x[j] < reachR) continue;
+            const c = cx(x[j]) * ny + cy(y[j]);
+            next[j] = head[c];
+            head[c] = j;
+        }
+
+        const ys = this._ys;
+        for (let a = 0; a < nActive; a++) {
+            const i = active[a], xi = x[i], yi = y[i];
+            const ci = cx(xi), cj = cy(yi);
+            let nys = 0;
+            if (wrap && ny < 3) for (let k = 0; k < ny; k++) ys[nys++] = k;
+            else for (let o = -1; o <= 1; o++) {
+                const ay = wrap ? (cj + o + ny) % ny : cj + o;
+                if (ay >= 0 && ay < ny) ys[nys++] = ay;
+            }
+            let v = 0;
+            for (let ox = -1; ox <= 1; ox++) {
+                const ax = ci + ox;
+                if (ax < 0 || ax >= nx) continue;
+                for (let m = 0; m < nys; m++) {
+                    const ay = ys[m];
+                    for (let j = head[ax * ny + ay]; j !== -1; j = next[j]) {
+                        const dx = xi - x[j];
+                        let dy = yi - y[j];
+                        if (wrap) dy -= H * Math.round(dy / H);
+                        const d2 = dx * dx + dy * dy;
+                        if (d2 < rc2) v += charge[j] * coulomb.energyR2(d2);
+                    }
+                }
+            }
+            const p = coulomb.probe;
+            if (p) {
+                const pk = coulomb.probeKernel ?? coulomb;
+                const dx = xi - p.x;
+                let dy = yi - p.y;
+                if (wrap) dy -= H * Math.round(dy / H);
+                const d2 = dx * dx + dy * dy;
+                if (d2 < pk.rc2) v += p.q * pk.energyR2(d2);
+            }
+            phi[a] = v;
+        }
+    }
+
+    _matvec(v, out) {
+        const { nActive: n, diag, _rowStart, _cols, _vals } = this;
+        for (let a = 0; a < n; a++) out[a] = diag * v[a];
+        for (let a = 0; a < n; a++) {
+            const va = v[a];
+            let s = 0;
+            for (let k = _rowStart[a], e = _rowStart[a + 1]; k < e; k++) {
+                const b = _cols[k], w = _vals[k];
+                s += w * v[b];
+                out[b] += w * va;
+            }
+            out[a] += s;
+        }
+    }
+
+    _cg(q, b) {
+        const { nActive: n, _r: r, _p: p, _Ap: Ap } = this;
+        this._matvec(q, Ap);
+        let rr = 0, bb = 0;
+        for (let a = 0; a < n; a++) {
+            r[a] = b[a] - Ap[a];
+            p[a] = r[a];
+            rr += r[a] * r[a];
+            bb += b[a] * b[a];
+        }
+        if (!Number.isFinite(rr + bb)) return -1;
+        const target = this.tolerance * this.tolerance * bb;
+        let it = 0;
+        while (rr > target && rr > 1e-300 && it < this.maxIterations) {
+            this._matvec(p, Ap);
+            let pAp = 0;
+            for (let a = 0; a < n; a++) pAp += p[a] * Ap[a];
+            if (!(pAp > 0) || !Number.isFinite(pAp)) return -1;
+            const alpha = rr / pAp;
+            let rn = 0;
+            for (let a = 0; a < n; a++) {
+                q[a] += alpha * p[a];
+                r[a] -= alpha * Ap[a];
+                rn += r[a] * r[a];
+            }
+            const beta = rn / rr;
+            for (let a = 0; a < n; a++) p[a] = r[a] + beta * p[a];
+            if (!Number.isFinite(rn)) return -1;
+            rr = rn;
+            it++;
+        }
+        return rr > target && rr > 1e-300 ? -1 : it;
+    }
+}
+
 function checkLJ(species, pairs) {
     for (const [name, sp] of Object.entries(species)) {
         positive(`forceField '${name}' sigma`, sp.sigma);
@@ -2386,6 +3617,86 @@ registerPairStyle('lj/cut/coul/dsf', {
         positive('pair coulCutoff', cutoff);
         context.checkCutoff('pair coulCutoff', cutoff);
         return [lj, new CoulombPairForce({ kernel: new DSFKernel({ cutoff, ...(params.alpha !== undefined && { alpha: params.alpha }) }) })];
+    },
+});
+
+// Shifted-force LJ (the exact derivative of U(r) - U(rc) + fc (r^2 - rc^2) / 2, as LAMMPS lj/smooth/linear) and Coulomb
+// on one PackedPairForce, which needs a box periodic in y and leaves out pairs within a rigid molecule; species with no
+// epsilon and sigma carry no LJ site. Pairs between two frozen atoms are skipped.
+function packedPair(style, params, { sim, species, pairs, neighbor, checkCutoff, frozen, charged, molecules, weights, bonded }, makeKernel) {
+    const { cutoff, coulCutoff = cutoff, shellEvery = 1, clamp } = params;
+    positive('pair cutoff', cutoff);
+    positive('pair coulCutoff', coulCutoff);
+    checkCutoff('pair cutoff', cutoff);
+    checkCutoff('pair coulCutoff', coulCutoff);
+    if (!Number.isInteger(shellEvery) || shellEvery < 1) throw new RangeError(`createSystem pair '${style}': shellEvery must be a positive integer`);
+    if (!sim.boundary.periodicY) throw new RangeError(`createSystem pair '${style}': needs a boundary periodic in y; use 'lj/cut/coul/dsf' for others`);
+    if (bonded && [...weights.lj, ...weights.coul].some(w => w !== 1)) throw new RangeError(`createSystem pair '${style}': cannot weight bonded pairs by special weights; use 'lj/cut/coul/dsf'`);
+    const names = Object.keys(species), typeOf = new Map();
+    for (const name of names) {
+        const { epsilon, sigma } = species[name];
+        if (epsilon === undefined && sigma === undefined) continue;
+        positive(`forceField '${name}' sigma`, sigma);
+        nonNegative(`forceField '${name}' epsilon`, epsilon);
+        typeOf.set(name, typeOf.size);
+    }
+    const ljTypes = [...typeOf.keys()].map(n => ({ epsilon: species[n].epsilon, sigma: species[n].sigma }));
+    const ljPairs = Object.entries(pairs).map(([key, p]) => {
+        const [a, b] = key.split('-');
+        if (!typeOf.has(a) || !typeOf.has(b)) throw new RangeError(`createSystem pair '${style}': forceField.pairs ${key} names a species without epsilon and sigma`);
+        if (!(p.sigma > 0) || !(p.epsilon >= 0)) throw new RangeError(`forceField.pairs ${key} needs a finite positive sigma and a non-negative epsilon, or 'mix'`);
+        return { types: [typeOf.get(a), typeOf.get(b)], epsilon: p.epsilon, sigma: p.sigma };
+    });
+    const { count } = sim.store;
+    const ljType = Int32Array.from({ length: count }, (_, i) => typeOf.get(sim.store.species[i]) ?? -1);
+    const molId = new Int32Array(count).fill(-1);
+    molecules.forEach((members, m) => { for (const i of members) molId[i] = m; });
+    const minSigma = Math.min(...ljTypes.map(t => t.sigma));
+    if (clamp !== undefined) positive('pair clamp', clamp);
+    return new PackedPairForce({
+        kernel: makeKernel(coulCutoff), ljCutoff: cutoff, skin: neighbor.skin ?? 2.0, shellEvery, ljType, ljTypes, ljPairs, molId,
+        alwaysCharged: charged, anchored: frozen, clamp: clamp ?? (Number.isFinite(minSigma) ? minSigma / 2 : null),
+    });
+}
+
+registerPairStyle('lj/sf/coul/dsf', {
+    keys: { cutoff: 'length', coulCutoff: 'length', alpha: 'inverseLength', shellEvery: null, clamp: 'length' }, species: LJ_SPECIES, coulomb: true,
+    make: (params, context) => packedPair('lj/sf/coul/dsf', params, context,
+        rc => new DSFKernel({ cutoff: rc, ...(params.alpha !== undefined && { alpha: params.alpha }) })),
+});
+
+// As lj/sf/coul/dsf with the real-space part of an Ewald sum; the top-level kspace adds the reciprocal part.
+registerPairStyle('lj/sf/coul/long', {
+    keys: { cutoff: 'length', coulCutoff: 'length', shellEvery: null, clamp: 'length' }, species: LJ_SPECIES, coulomb: true, longRange: true,
+    make: (params, context) => packedPair('lj/sf/coul/long', params, context,
+        rc => new EwaldKernel({ cutoff: rc, accuracy: context.kspaceInput.accuracy ?? 1e-5 })),
+});
+
+// Constant-potential electrodes on two groups, as LAMMPS fix electrode/conp, solved with the pair style's Coulomb
+// kernel and, when present, the kspace solver and the efield fix. createSystem puts it first among the forces.
+registerFixStyle('electrode/conp', {
+    keys: {
+        left: null, right: null, potential: 'energy/charge', mode: null, charge: 'charge', sites: null, every: null, selfRadius: 'length',
+        invertEvery: null, planeLeft: 'length', planeRight: 'length', temperature: 'temperature', thermoTau: 'time',
+    },
+    make({ left, right, planeLeft, planeRight, ...rest }, { sim, rng, coulomb, kspace, field }) {
+        if (!coulomb) throw new RangeError("createSystem fix 'electrode/conp': needs a pair style with Coulomb");
+        const indices = name => {
+            const g = sim.groups.get(name);
+            if (!g) throw new RangeError(`createSystem fix 'electrode/conp': unknown group '${name}'`);
+            return g.indices;
+        };
+        if (planeLeft === undefined || planeRight === undefined) throw new RangeError("createSystem fix 'electrode/conp': needs planeLeft and planeRight");
+        return new ConstantPotential({ ...rest, coulomb, left: indices(left), right: indices(right), planeLeft, planeRight, kspace, field, rng });
+    },
+});
+
+// A uniform field along +x on every charge, as LAMMPS fix efield (kcal/(mol Å e) in real units).
+registerFixStyle('efield', {
+    keys: { field: 'energy/length/charge' },
+    make({ field }, context) {
+        if (!Number.isFinite(field)) throw new RangeError("createSystem fix 'efield': field must be finite");
+        return (context.field = new FiniteFieldForce({ field }));
     },
 });
 
@@ -2444,13 +3755,26 @@ registerPairStyle('morse', {
 const thermostat = (keys, build) => ({
     keys: { ...keys, group: null, every: null },
     make(params, context) {
-        for (const k of Object.keys(keys)) positive(`fix '${context.style}' ${k}`, params[k]);
+        for (const k of Object.keys(keys)) (k === 'temperature' ? nonNegative : positive)(`fix '${context.style}' ${k}`, params[k]);
         const { group = null, every = 1 } = params;
         if (group !== null && !context.sim.groups.has(group)) throw new RangeError(`createSystem fix '${context.style}': unknown group '${group}'`);
         return build(params, { ...context, scope: { group, every, rng: context.rng } });
     },
 });
 
+// Fixes the group's atoms (zero velocity, not integrated), as LAMMPS fix setforce 0 0 0 on a group; it is applied before
+// the pair style, which may skip pairs between two frozen atoms.
+registerFixStyle('freeze', {
+    keys: { group: null },
+    topology: true,
+    make({ group }, { sim, frozen }) {
+        const g = sim.groups.get(group);
+        if (!g) throw new RangeError(`createSystem fix 'freeze': unknown group '${group}'`);
+        sim.setFixed(g.indices, true);
+        for (const i of g.indices) frozen[i] = 1;
+        return null;
+    },
+});
 registerFixStyle('langevin', thermostat({ temperature: 'temperature', damp: 'time' }, (f, { scope }) => new LangevinThermostat({ temperature: f.temperature, gamma: 1 / f.damp, ...scope })));
 registerFixStyle('nvt', thermostat({ temperature: 'temperature', damp: 'time' }, (f, { scope }) => new NoseHooverChainThermostat({ temperature: f.temperature, tau: f.damp, ...scope })));
 registerFixStyle('temp/berendsen', thermostat({ temperature: 'temperature', damp: 'time' }, (f, { scope }) => new BerendsenThermostat({ temperature: f.temperature, tau: f.damp, ...scope })));
@@ -2577,6 +3901,503 @@ class RattleConstraint extends Constraint {
             if (p[0] === last) p[0] = index;
             if (p[1] === last) p[1] = index;
         }
+    }
+}
+
+// Holds the centre of mass of a group of atoms where it was at its first application, and its momentum at zero: once
+// a step, after the drifts and before the forces, the group is shifted back and its mean velocity removed. Non-holonomic, so it acts
+// once rather than in every drift; it removes the group's two centre-of-mass degrees of freedom.
+class GroupRecenter extends Constraint {
+    holonomic = false;
+
+    constructor({ indices }) {
+        super();
+        this.indices = indices;
+        this.x0      = null;
+        this.y0      = null;
+        this.yu      = null;
+        this.M       = 0;
+    }
+
+    _init(store) {
+        const n = this.indices.length;
+        this.x0 = new Float64Array(n);
+        this.y0 = new Float64Array(n);
+        this.yu = new Float64Array(n);
+        this.M  = 0;
+        for (let k = 0; k < n; k++) {
+            const i = this.indices[k];
+            this.x0[k] = store.x[i];
+            this.y0[k] = store.y[i];
+            this.yu[k] = store.y[i];
+            if (!store.fixed[i]) this.M += store.mass[i];
+        }
+    }
+
+    _measure(store, sim) {
+        let dx = 0, dy = 0, px = 0, py = 0;
+        this.M = 0;
+        for (let k = 0; k < this.indices.length; k++) {
+            const i = this.indices[k];
+            if (store.fixed[i]) continue;
+            const m = store.mass[i];
+            let ddy = store.y[i] - this.yu[k];
+            if (sim.boundary.isPeriodic) ddy = sim.boundary.minImage(0, ddy, sim)[1];
+            this.yu[k] += ddy;
+            this.M += m;
+            dx += m * (store.x[i] - this.x0[k]);
+            dy += m * (this.yu[k] - this.y0[k]);
+            px += m * store.vx[i];
+            py += m * store.vy[i];
+        }
+        if (this.M === 0) return [0, 0, 0, 0];
+        return [dx / this.M, dy / this.M, px / this.M, py / this.M];
+    }
+
+    dof(group = null) {
+        return !group || this.indices.every(i => group.has(i)) ? 2 : 0;
+    }
+
+    adjust(sim) {
+        this.apply(sim.store, sim);
+    }
+
+    apply(store, sim) {
+        if (!this.x0) this._init(store);
+        const [dx, dy, vcx, vcy] = this._measure(store, sim);
+        for (let k = 0; k < this.indices.length; k++) {
+            const i = this.indices[k];
+            if (store.fixed[i]) continue;
+            store.x[i] -= dx;
+            store.y[i] -= dy;
+            if (sim.boundary.isPeriodic) sim.boundary.applyPosition(store, i, sim);
+            this.yu[k] -= dy;
+            store.vx[i] -= vcx;
+            store.vy[i] -= vcy;
+        }
+    }
+
+    onRemove(i, last, store) {
+        const kept = [];
+        for (let k = 0; k < this.indices.length; k++) {
+            if (this.indices[k] !== i) kept.push(k);
+        }
+        this.indices = kept.map(k => this.indices[k] === last ? i : this.indices[k]);
+        if (this.x0) {
+            this.x0 = Float64Array.from(kept, k => this.x0[k]);
+            this.y0 = Float64Array.from(kept, k => this.y0[k]);
+            this.yu = Float64Array.from(kept, k => this.yu[k]);
+        }
+    }
+
+    onResize(sx, sy) {
+        if (!this.x0) return;
+        for (let k = 0; k < this.indices.length; k++) {
+            this.x0[k] *= sx;
+            this.y0[k] *= sy;
+            this.yu[k] *= sy;
+        }
+    }
+
+    offset(store, sim) {
+        if (!this.x0) this._init(store);
+        const [dx, dy] = this._measure(store, sim);
+        return Math.hypot(dx, dy);
+    }
+}
+
+const TWO_PI$1 = 2 * Math.PI;
+
+// Reciprocal, self and background terms of the quasi-2D Ewald sum by direct summation over k-vectors, the
+// reference solver (cost N times the number of k-vectors). The real-space part is a pair force with the same
+// EwaldKernel. kernel.probe ({ x, y, q }), if set, is a charge outside the store; its force is added to probe.fx, probe.fy.
+class EwaldForce extends Force {
+    constructor({ kernel, accuracy = kernel.accuracy ?? 1e-5 }) {
+        super();
+        if (!Number.isFinite(accuracy) || accuracy <= 0 || accuracy >= 1) throw new RangeError('accuracy must be in (0, 1)');
+        this.kernel = kernel;
+        this.accuracy = accuracy;
+        this._W = NaN;
+        this._H = NaN;
+        this.madelung = 0;
+    }
+
+    setup(sim) {
+        if (sim.width === this._W && sim.height === this._H) return;
+        checkPeriodicBox(sim, this.kernel.rc);
+        const W = sim.width, H = sim.height, { alpha, C } = this.kernel, A = W * H;
+        const kmax = kCutoff(alpha, this.accuracy);
+        const mmax = Math.floor(kmax * W / TWO_PI$1), nmax = Math.floor(kmax * H / TWO_PI$1);
+        const km = [], kn = [], kx = [], ky = [], g = [];
+        for (let m = 0; m <= mmax; m++) {
+            for (let n = m === 0 ? 1 : -nmax; n <= nmax; n++) {
+                const x = TWO_PI$1 * m / W, y = TWO_PI$1 * n / H;
+                if (x * x + y * y > kmax * kmax) continue;
+                km.push(m); kn.push(n); kx.push(x); ky.push(y); g.push(greens(x, y, alpha, C, A));
+            }
+        }
+        this.nk = g.length;
+        this.km = Int32Array.from(km);
+        this.kn = Int32Array.from(kn);
+        this.kx = Float64Array.from(kx);
+        this.ky = Float64Array.from(ky);
+        this.g = Float64Array.from(g);
+        this.mmax = mmax;
+        this.nmax = nmax;
+        this.Sr = new Float64Array(this.nk);
+        this.Si = new Float64Array(this.nk);
+        this._exr = new Float64Array(mmax + 1);
+        this._exi = new Float64Array(mmax + 1);
+        this._eyr = new Float64Array(2 * nmax + 1);
+        this._eyi = new Float64Array(2 * nmax + 1);
+        this._W = W;
+        this._H = H;
+        this._area = A;
+        this.madelung = this.pairPotential(0, 0) - 2 * C * alpha / Math.sqrt(Math.PI);
+    }
+
+    _phases(x, y) {
+        const { mmax, nmax, _exr: xr, _exi: xi, _eyr: yr, _eyi: yi } = this;
+        const ax = TWO_PI$1 * x / this._W, ay = TWO_PI$1 * y / this._H;
+        const c1 = Math.cos(ax), s1 = Math.sin(ax);
+        xr[0] = 1; xi[0] = 0;
+        for (let m = 1; m <= mmax; m++) { xr[m] = xr[m - 1] * c1 - xi[m - 1] * s1; xi[m] = xr[m - 1] * s1 + xi[m - 1] * c1; }
+        const c2 = Math.cos(ay), s2 = Math.sin(ay);
+        yr[nmax] = 1; yi[nmax] = 0;
+        for (let n = 1; n <= nmax; n++) {
+            const r = yr[nmax + n - 1] * c2 - yi[nmax + n - 1] * s2, i = yr[nmax + n - 1] * s2 + yi[nmax + n - 1] * c2;
+            yr[nmax + n] = r; yi[nmax + n] = i;
+            yr[nmax - n] = r; yi[nmax - n] = -i;
+        }
+    }
+
+    // S(k) over charged particles not skipped, plus the probe; returns their total charge.
+    _structure(store, skip = null) {
+        const { nk, km, kn, nmax, Sr, Si, _exr: xr, _exi: xi, _eyr: yr, _eyi: yi } = this;
+        Sr.fill(0); Si.fill(0);
+        const { x, y, charge, count } = store;
+        let Q = 0;
+        const add = (px, py, q) => {
+            this._phases(px, py);
+            Q += q;
+            for (let k = 0; k < nk; k++) {
+                const m = km[k], n = kn[k] + nmax;
+                Sr[k] += q * (xr[m] * yr[n] - xi[m] * yi[n]);
+                Si[k] += q * (xr[m] * yi[n] + xi[m] * yr[n]);
+            }
+        };
+        for (let i = 0; i < count; i++) if (charge[i] !== 0 && !(skip && skip[i])) add(x[i], y[i], charge[i]);
+        const p = this.kernel.probe;
+        if (p && p.q) add(p.x, p.y, p.q);
+        return Q;
+    }
+
+    // Force on a charge q at (px, py) from the current S(k), written to out[0], out[1].
+    _force(px, py, q, out) {
+        const { nk, km, kn, nmax, kx, ky, g, Sr, Si, _exr: xr, _exi: xi, _eyr: yr, _eyi: yi } = this;
+        this._phases(px, py);
+        let fx = 0, fy = 0;
+        for (let k = 0; k < nk; k++) {
+            const m = km[k], n = kn[k] + nmax;
+            const c = xr[m] * yr[n] - xi[m] * yi[n], s = xr[m] * yi[n] + xi[m] * yr[n];
+            const f = 2 * g[k] * q * (Sr[k] * s - Si[k] * c);
+            fx += f * kx[k]; fy += f * ky[k];
+        }
+        out[0] = fx; out[1] = fy;
+    }
+
+    apply(store, sim) {
+        this.setup(sim);
+        this._structure(store);
+        const { x, y, charge, count, fx, fy } = store, f = [0, 0];
+        for (let i = 0; i < count; i++) {
+            if (charge[i] === 0) continue;
+            this._force(x[i], y[i], charge[i], f);
+            fx[i] += f[0]; fy[i] += f[1];
+        }
+        const p = this.kernel.probe;
+        if (p && p.q) {
+            this._force(p.x, p.y, p.q, f);
+            p.fx = (p.fx ?? 0) + f[0];
+            p.fy = (p.fy ?? 0) + f[1];
+        }
+    }
+
+    potentialEnergy(store, sim) {
+        this.setup(sim);
+        const Q = this._structure(store);
+        let reciprocal = 0, q2 = 0;
+        for (let k = 0; k < this.nk; k++) reciprocal += this.g[k] * (this.Sr[k] ** 2 + this.Si[k] ** 2);
+        const { charge, count } = store;
+        for (let i = 0; i < count; i++) q2 += charge[i] * charge[i];
+        const p = this.kernel.probe;
+        if (p && p.q) q2 += p.q * p.q;
+        const { alpha, C, selfCoefficient } = this.kernel;
+        return { reciprocal, self: selfCoefficient * q2, background: backgroundEnergy(Q, alpha, C, this._area) };
+    }
+
+    // Reciprocal and background potential at each site from the charges not skipped (and the probe): the
+    // derivative of those energy terms with respect to the site's charge, excluding its own.
+    potentialAt(store, sim, sites, out, skip) {
+        this.setup(sim);
+        const Q = this._structure(store, skip);
+        const { nk, km, kn, nmax, g, Sr, Si, _exr: xr, _exi: xi, _eyr: yr, _eyi: yi } = this;
+        const { alpha, C } = this.kernel, bg = -2 * C * Math.sqrt(Math.PI) * Q / (this._area * alpha);
+        const { x, y } = store;
+        for (let a = 0; a < sites.length; a++) {
+            this._phases(x[sites[a]], y[sites[a]]);
+            let v = 0;
+            for (let k = 0; k < nk; k++) {
+                const m = km[k], n = kn[k] + nmax;
+                v += g[k] * ((xr[m] * yr[n] - xi[m] * yi[n]) * Sr[k] + (xr[m] * yi[n] + xi[m] * yr[n]) * Si[k]);
+            }
+            out[a] = 2 * v + bg;
+        }
+    }
+
+    // Reciprocal pair potential sum_{k != 0} greens(k) cos(k.d); setup(sim) must have run.
+    pairPotential(dx, dy) {
+        let v = 0;
+        for (let k = 0; k < this.nk; k++) v += this.g[k] * Math.cos(this.kx[k] * dx + this.ky[k] * dy);
+        return 2 * v;
+    }
+}
+
+const TWO_PI = 2 * Math.PI;
+const ALIASES = 2;
+const MIN_MESH = 8;
+const MAX_POINTS = 1 << 18;
+
+const sinc = x => (Math.abs(x) < 1e-12 ? 1 : Math.sin(x) / x);
+const signed = (i, n) => (i < n / 2 ? i : i - n);
+
+// Particle-particle particle-mesh for the reciprocal part of the quasi-2D Ewald sum (Hockney and Eastwood):
+// B-spline charge assignment of order P, the influence function optimal for ik-differentiation, and the
+// same weights to interpolate the mesh field back, so total momentum is conserved. Accuracy is the RMS force
+// error relative to the force between two unit charges 1 A apart, as LAMMPS: by default the mesh is the coarsest
+// power-of-two mesh, refined along the coarser spacing, whose Hockney-Eastwood error estimate meets it.
+class PPPMForce extends Force {
+    constructor({ kernel, accuracy = 1e-5, order = 5, mesh = null }) {
+        super();
+        if (!Number.isFinite(accuracy) || accuracy <= 0 || accuracy >= 1) throw new RangeError('accuracy must be in (0, 1)');
+        if (!Number.isInteger(order) || order < 2 || order > 7) throw new RangeError('order must be an integer from 2 to 7');
+        if (mesh !== null && !(Array.isArray(mesh) && mesh.length === 2)) throw new RangeError('mesh must be [mx, my] or null');
+        this.kernel = kernel;
+        this.accuracy = accuracy;
+        this.order = order;
+        this.mesh = mesh;
+        this._W = NaN;
+        this._H = NaN;
+        this._table = null;
+    }
+
+    // The mesh is chosen once per box from the charges present then (as LAMMPS does at init).
+    setup(sim, store = null) {
+        if (sim.width === this._W && sim.height === this._H) return;
+        let q2 = 0, nq = 0;
+        if (store) for (let i = 0; i < store.count; i++) if (store.charge[i] !== 0) { q2 += store.charge[i] ** 2; nq++; }
+        this._qScale = nq ? q2 / Math.sqrt(nq) : 1;
+        checkPeriodicBox(sim, this.kernel.rc);
+        const W = sim.width, H = sim.height;
+        this._W = W; this._H = H; this._area = W * H;
+        this._table = null;
+        this._madelung = null;
+        let mx, my;
+        if (this.mesh) {
+            [mx, my] = this.mesh;
+            this._influence(mx, my);
+        } else {
+            mx = MIN_MESH; my = MIN_MESH;
+            for (;;) {
+                this._influence(mx, my);
+                if (this.estimatedError <= this.accuracy) break;
+                if (mx * my >= MAX_POINTS) {
+                    throw new RangeError(`no PPPM mesh up to ${MAX_POINTS} points meets accuracy ${this.accuracy} `
+                        + `(estimate ${this.estimatedError.toExponential(1)}); raise the cutoff or the order, or pass mesh`);
+                }
+                if (W / mx >= H / my) mx *= 2; else my *= 2;
+            }
+        }
+        const N = mx * my;
+        this._re = new Float64Array(N); this._im = new Float64Array(N);
+        this._fr = new Float64Array(N); this._fi = new Float64Array(N);
+    }
+
+    // Optimal influence function G(k) and the RMS force error estimate: sqrt(Q) per unit charge pair times sum q^2 / sqrt(N).
+    _influence(mx, my) {
+        const W = this._W, H = this._H, A = this._area, { alpha, C } = this.kernel, P = this.order;
+        const hx = W / mx, hy = H / my, G = new Float64Array(mx * my);
+        let Q = 0;
+        for (let i = 0; i < mx; i++) {
+            const si = signed(i, mx), kx = TWO_PI * si / W;
+            for (let j = 0; j < my; j++) {
+                const sj = signed(j, my), ky = TWO_PI * sj / H, k2 = kx * kx + ky * ky;
+                if (k2 === 0) continue;
+                let sumU2 = 0, num = 0, ref = 0;
+                for (let a = -ALIASES; a <= ALIASES; a++) {
+                    const kxm = kx + TWO_PI * a / hx, ux = sinc(kxm * hx / 2) ** P;
+                    for (let b = -ALIASES; b <= ALIASES; b++) {
+                        const kym = ky + TWO_PI * b / hy, u2 = (ux * sinc(kym * hy / 2) ** P) ** 2, g = greens(kxm, kym, alpha, C, A);
+                        sumU2 += u2;
+                        num += u2 * (kx * kxm + ky * kym) * g;
+                        ref += (kxm * kxm + kym * kym) * g * g;
+                    }
+                }
+                const nyquist = 2 * si === -mx || 2 * sj === -my;
+                const Gk = nyquist ? 0 : num / (k2 * sumU2 * sumU2);
+                G[i * my + j] = Gk;
+                Q += ref - (nyquist ? 0 : num * num / (k2 * sumU2 * sumU2));
+            }
+        }
+        this.mx = mx; this.my = my; this.hx = hx; this.hy = hy;
+        this.G = G;
+        this.estimatedError = Math.sqrt(Math.max(0, Q)) * this._qScale / C;
+    }
+
+    // Cardinal B-spline weights M_P(f + j), j = 0..P-1, written at w[o..], raised from order 2 by the Cox-de Boor recurrence.
+    _weights(f, w, o) {
+        const P = this.order;
+        w[o] = f; w[o + 1] = 1 - f;
+        for (let k = 2; k < P; k++) {
+            w[o + k] = 0;
+            for (let j = k; j >= 0; j--) w[o + j] = ((f + j) * w[o + j] + (k + 1 - f - j) * (j > 0 ? w[o + j - 1] : 0)) / k;
+        }
+    }
+
+    // Stencil of charge slot n at (px, py): its P mesh rows (as offsets) and columns and their weights.
+    _place(n, px, py) {
+        const { mx, my, hx, hy, order: P } = this, o = n * P;
+        const u = px / hx, v = py / hy, gu = Math.floor(u), gv = Math.floor(v);
+        this._weights(u - gu, this._wx, o);
+        this._weights(v - gv, this._wy, o);
+        for (let a = 0; a < P; a++) {
+            let gx = (gu - a) % mx; if (gx < 0) gx += mx;
+            let gy = (gv - a) % my; if (gy < 0) gy += my;
+            this._gx[o + a] = gx * my;
+            this._gy[o + a] = gy;
+        }
+    }
+
+    // Stencils of the charged particles not skipped, then the probe (index -1), once per pass; returns their number.
+    _prepare(store, skip = null) {
+        const { x, y, charge, count } = store, P = this.order, cap = count + 1;
+        if (!this._q || this._q.length < cap) {
+            this._idx = new Int32Array(cap); this._q = new Float64Array(cap);
+            this._gx = new Int32Array(cap * P); this._gy = new Int32Array(cap * P);
+            this._wx = new Float64Array(cap * P); this._wy = new Float64Array(cap * P);
+        }
+        let n = 0;
+        for (let i = 0; i < count; i++) {
+            if (charge[i] === 0 || (skip && skip[i])) continue;
+            this._idx[n] = i; this._q[n] = charge[i]; this._place(n++, x[i], y[i]);
+        }
+        const p = this.kernel.probe;
+        if (p && p.q) { this._idx[n] = -1; this._q[n] = p.q; this._place(n++, p.x, p.y); }
+        return n;
+    }
+
+    // Mesh charge of the n prepared charges, transformed in place; returns their total charge.
+    _spread(n) {
+        const re = this._re.fill(0), im = this._im.fill(0), P = this.order;
+        const { _gx: gx, _gy: gy, _wx: wx, _wy: wy, _q: qs } = this;
+        let Q = 0;
+        for (let c = 0; c < n; c++) {
+            const q = qs[c], o = c * P;
+            Q += q;
+            for (let a = 0; a < P; a++) {
+                const row = gx[o + a], qa = q * wx[o + a];
+                for (let b = 0; b < P; b++) re[row + gy[o + b]] += qa * wy[o + b];
+            }
+        }
+        fft2d(re, im, this.mx, this.my);
+        return Q;
+    }
+
+    apply(store, sim) {
+        this.setup(sim, store);
+        const n = this._prepare(store);
+        this._spread(n);
+        const { mx, my, G, _re: re, _im: im, _fr: fr, _fi: fi, _W: W, _H: H } = this, N = mx * my, P = this.order;
+        // E(k) = -i k G rho(k); both field components are real, so Ex + i Ey goes through one inverse transform.
+        for (let i = 0; i < mx; i++) {
+            const kx = TWO_PI * signed(i, mx) / W;
+            for (let j = 0; j < my; j++) {
+                const k = i * my + j, ky = TWO_PI * signed(j, my) / H, g = G[k] * N;
+                fr[k] = g * (kx * im[k] + ky * re[k]);
+                fi[k] = g * (ky * im[k] - kx * re[k]);
+            }
+        }
+        fft2d(fr, fi, mx, my, true);
+        const { fx, fy } = store, { _gx: gx, _gy: gy, _wx: wx, _wy: wy, _q: qs, _idx: idx } = this, p = this.kernel.probe;
+        for (let c = 0; c < n; c++) {
+            const o = c * P;
+            let ex = 0, ey = 0;
+            for (let a = 0; a < P; a++) {
+                const row = gx[o + a], wa = wx[o + a];
+                for (let b = 0; b < P; b++) {
+                    const k = row + gy[o + b], w = wa * wy[o + b];
+                    ex += w * fr[k]; ey += w * fi[k];
+                }
+            }
+            const q = qs[c], i = idx[c];
+            if (i >= 0) { fx[i] += q * ex; fy[i] += q * ey; }
+            else { p.fx = (p.fx ?? 0) + q * ex; p.fy = (p.fy ?? 0) + q * ey; }
+        }
+    }
+
+    potentialEnergy(store, sim) {
+        this.setup(sim, store);
+        const Q = this._spread(this._prepare(store)), { G, _re: re, _im: im } = this;
+        let reciprocal = 0;
+        for (let k = 0; k < G.length; k++) reciprocal += G[k] * (re[k] * re[k] + im[k] * im[k]);
+        reciprocal *= 0.5;
+        const { charge, count } = store;
+        let q2 = 0;
+        for (let i = 0; i < count; i++) q2 += charge[i] * charge[i];
+        const p = this.kernel.probe;
+        if (p && p.q) q2 += p.q * p.q;
+        const { alpha, C, selfCoefficient } = this.kernel;
+        return { reciprocal, self: selfCoefficient * q2, background: backgroundEnergy(Q, alpha, C, this._area) };
+    }
+
+    potentialAt(store, sim, sites, out, skip) {
+        this.setup(sim, store);
+        const Q = this._spread(this._prepare(store, skip)), { mx, my, G, _re: re, _im: im } = this, N = mx * my, P = this.order;
+        for (let k = 0; k < N; k++) { const g = G[k] * N; re[k] *= g; im[k] *= g; }
+        fft2d(re, im, mx, my, true);
+        const { alpha, C } = this.kernel, bg = -2 * C * Math.sqrt(Math.PI) * Q / (this._area * alpha);
+        const { x, y } = store, { _gx: gx, _gy: gy, _wx: wx, _wy: wy } = this;
+        for (let a = 0; a < sites.length; a++) {
+            this._place(0, x[sites[a]], y[sites[a]]);
+            let v = 0;
+            for (let i = 0; i < P; i++) for (let j = 0; j < P; j++) v += wx[i] * wy[j] * re[gx[i] + gy[j]];
+            out[a] = v + bg;
+        }
+    }
+
+    _pairTable() {
+        this._table ??= reciprocalPairTable({ alpha: this.kernel.alpha, width: this._W, height: this._H, coupling: this.kernel.C });
+        return this._table;
+    }
+
+    // Reciprocal pair potential (exact, from a table); setup(sim) must have run.
+    pairPotential(dx, dy) { return this._pairTable().at(dx, dy); }
+
+    // Reciprocal pair potential at zero separation, by direct k-sum, less 2 C alpha / sqrt(pi); setup(sim) must have run.
+    get madelung() {
+        if (this._madelung === null) {
+            const { alpha, C } = this.kernel, W = this._W, H = this._H, kmax = kCutoff(alpha, 1e-14);
+            const mmax = Math.floor(kmax * W / TWO_PI), nmax = Math.floor(kmax * H / TWO_PI);
+            let v = 0;
+            for (let m = -mmax; m <= mmax; m++) {
+                for (let n = -nmax; n <= nmax; n++) {
+                    const kx = TWO_PI * m / W, ky = TWO_PI * n / H;
+                    if ((m || n) && kx * kx + ky * ky <= kmax * kmax) v += greens(kx, ky, alpha, C, this._area);
+                }
+            }
+            this._madelung = v - 2 * C * alpha / Math.sqrt(Math.PI);
+        }
+        return this._madelung;
     }
 }
 
@@ -2854,10 +4675,13 @@ function readSpecial(special = {}) {
 
 const specialPairs = (count, bonds, rigid = []) => (bonds?.entries.length || rigid.length ? new SpecialPairs(count, (bonds?.entries ?? []).map(b => [b.i, b.j]), rigid) : null);
 
-const TOP$1 = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'bond', 'angle', 'bonds', 'angles', 'special', 'neighbor', 'velocity', 'fixes', 'seed', 'properties', 'integrator', 'groups', 'constraints', 'rigid'];
+const KSPACE_STYLES = ['ewald', 'pppm'];
+
+const TOP$1 = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'bond', 'angle', 'bonds', 'angles', 'special', 'neighbor', 'velocity', 'fixes', 'seed', 'properties', 'integrator', 'groups', 'constraints', 'rigid', 'limit', 'kspace'];
 const INTEGRATORS = { baoab: BAOABIntegrator, verlet: VelocityVerletIntegrator };
 const BASE_SPECIES = { mass: 'mass', q: 'charge' };
-const ATOM_FIELDS = { x: 'length', y: 'length', vx: 'velocity', vy: 'velocity' };
+const ATOM_FIELDS = { x: 'length', y: 'length', vx: 'velocity', vy: 'velocity', q: 'charge' };
+const IMAGE_FIELDS = ['ix', 'iy'];
 const BOUNDARIES = { 'p p': PeriodicBoundary, 'f p': SlabBoundary, 'f f': ReflectiveBoundary };
 const DEFAULT_RADIUS = 1; // Å, for drawing and placement when the pair style has no sigma
 
@@ -2909,12 +4733,12 @@ function addProperties(store, properties) {
 }
 
 function placeAtoms(sim, atoms, species, box, rng, props) {
-    const add = (name, x, y, vx = 0, vy = 0, values) => {
+    const add = (name, x, y, vx = 0, vy = 0, values, q) => {
         const sp = species[name];
-        sim.store.add({ ...values, x, y, vx, vy, species: name, mass: sp.mass, charge: sp.q ?? 0, radius: Number.isFinite(sp.sigma) ? sp.sigma / 2 : DEFAULT_RADIUS });
+        return sim.store.add({ ...values, x, y, vx, vy, species: name, mass: sp.mass, charge: q ?? sp.q ?? 0, radius: Number.isFinite(sp.sigma) ? sp.sigma / 2 : DEFAULT_RADIUS });
     };
     if (Array.isArray(atoms)) {
-        const allowed = ['species', ...Object.keys(ATOM_FIELDS), ...props];
+        const allowed = ['species', ...Object.keys(ATOM_FIELDS), ...IMAGE_FIELDS, ...props];
         for (const a of atoms) {
             rejectUnknown('createSystem atom', a, allowed);
             if (!(a.species in species)) throw new RangeError(`createSystem: atom species '${a.species}' is not in forceField`);
@@ -2924,7 +4748,11 @@ function placeAtoms(sim, atoms, species, box, rng, props) {
                 const int = sim.store.properties[p] instanceof Int32Array;
                 if (!Number.isFinite(a[p]) || (int && !Number.isInteger(a[p]))) throw new RangeError(`createSystem: atom property '${p}' must be a finite ${int ? 'integer' : 'number'}`);
             }
-            add(a.species, a.x, a.y, a.vx, a.vy, props.length ? a : undefined);
+            for (const f of IMAGE_FIELDS) if (a[f] !== undefined && !Number.isInteger(a[f])) throw new RangeError(`createSystem: atom ${f} must be an integer image flag`);
+            if (a.q !== undefined && !Number.isFinite(a.q)) throw new RangeError('createSystem: atom q must be finite');
+            const i = add(a.species, a.x, a.y, a.vx, a.vy, props.length ? a : undefined, a.q);
+            sim.store.imageX[i] = a.ix ?? 0;
+            sim.store.imageY[i] = a.iy ?? 0;
         }
         return;
     }
@@ -2940,7 +4768,7 @@ function placeAtoms(sim, atoms, species, box, rng, props) {
     for (const [name, n] of entries) for (let i = 0; i < n; i++, k++) add(name, positions[k][0], positions[k][1]);
 }
 
-function addPair(sim, pair, spec, species, pairs, neighbor, special, weights, rigid = false) {
+function addPair(sim, pair, spec, species, pairs, neighbor, special, weights, rigid, build) {
     const charged = Object.values(species).some(sp => sp.q);
     const coulombStyles = () => pairStyleNames(s => s.coulomb).join(', ');
     if (spec === null) {
@@ -2959,14 +4787,16 @@ function addPair(sim, pair, spec, species, pairs, neighbor, special, weights, ri
         const L = sim.units, len = v => `${L.toUser('length', v)} ${L.label('length')}`;
         throw new RangeError(`createSystem: ${name} plus neighbor skin (${len(reach)}) must be less than half the periodic box length (${len(half)})`);
     };
-    const forces = [spec.make(params, { sim, species, pairs, neighbor, checkCutoff })].flat().filter(Boolean);
+    const forces = [spec.make(params, { ...build, sim, species, pairs, neighbor, checkCutoff })].flat().filter(Boolean);
     if (special && (rigid || [...weights.lj, ...weights.coul].some(w => w !== 1))) {
         for (const force of forces) {
+            if (force.excludesMolecules) continue;
             if (typeof force.setSpecial !== 'function') throw new RangeError(`createSystem: pair style '${style}' made a force without setSpecial, so it cannot weight bonded pairs`);
             force.setSpecial(special, weights);
         }
     }
     for (const force of forces) sim.addForce(force);
+    build.coulomb = forces.map(f => f.kernel ?? f.k).find(Boolean) ?? null;
 }
 
 function setTemperature(sim, { temperature, seed }) {
@@ -3006,6 +4836,7 @@ function toInternal(input, u, pairSpec, termSpecs) {
         angle: map(angle, termSpecs.angle?.keys ?? {}),
         neighbor: map(neighbor, { skin: 'length' }),
         velocity: map(velocity, { temperature: 'temperature' }),
+        limit: map(input.limit, { speed: 'velocity', omega: 'frequency' }),
         fixes: Array.isArray(fixes) ? fixes.map(f => map(f, fixStyle(f?.style)?.keys ?? {})) : fixes,
         rigid: isObj(input.rigid) ? {
             ...input.rigid,
@@ -3023,7 +4854,7 @@ function createSystem(input = {}) {
     const pairSpec = findPairStyle(input.pair);
     const termSpecs = { bond: findTermStyle('bond', input.bond, input.bonds), angle: findTermStyle('angle', input.angle, input.angles) };
     const {
-        units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed, bond, angle, bonds, angles, special, properties, integrator = 'baoab', groups = {}, constraints = [], rigid,
+        units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed, bond, angle, bonds, angles, special, properties, integrator = 'baoab', groups = {}, constraints = [], rigid, limit, kspace,
     } = toInternal(input, u, pairSpec, termSpecs);
     if (!box || typeof box !== 'object') throw new RangeError('createSystem: box { width, height } is required');
     rejectUnknown('createSystem box', box, ['width', 'height']);
@@ -3033,28 +4864,33 @@ function createSystem(input = {}) {
     if (velocity !== undefined) rejectUnknown('createSystem velocity', velocity, ['temperature', 'seed']);
     if (!Array.isArray(fixes)) throw new RangeError('createSystem: fixes must be an array');
     if (timestep !== undefined) positive('timestep', timestep);
+    if (limit !== undefined) {
+        if (!isObj(limit)) throw new RangeError('createSystem: limit must be { speed, omega }');
+        rejectUnknown('createSystem limit', limit, ['speed', 'omega']);
+        for (const k of ['speed', 'omega']) if (limit[k] !== undefined) positive(`limit ${k}`, limit[k]);
+    }
 
     const { species, pairs } = readForceField(forceField, pairSpec?.species ?? {});
+    if (kspace !== undefined) {
+        if (!isObj(kspace)) throw new RangeError("createSystem: kspace must be { style: 'ewald' | 'pppm', accuracy?, order?, mesh? }");
+        rejectUnknown('createSystem kspace', kspace, ['style', 'accuracy', 'order', 'mesh']);
+        if (!KSPACE_STYLES.includes(kspace.style)) throw new RangeError(`createSystem: unknown kspace style '${kspace.style}'; known: ${KSPACE_STYLES.join(', ')}`);
+    }
+    if (kspace && !pairSpec?.longRange) throw new RangeError(`createSystem: kspace needs a coul/long pair style, not '${pair?.style}'`);
+    if (pairSpec?.longRange && !kspace) throw new RangeError(`createSystem: pair style '${pair.style}' needs kspace { style: 'ewald' | 'pppm' }`);
     const rng = createRng(seed);
     const Integrator = INTEGRATORS[integrator];
     if (!Integrator) throw new RangeError(`createSystem: unknown integrator '${integrator}'; known: ${Object.keys(INTEGRATORS).join(', ')}`);
-    const sim = new Simulation({ width: box.width, height: box.height, boundary: makeBoundary(boundary), rng, units, integrator: new Integrator(), ...(timestep !== undefined && { dt: timestep }) });
+    const boundaryObject = makeBoundary(boundary);
+    if (kspace && !(boundaryObject.periodicX && boundaryObject.periodicY)) throw new RangeError("createSystem: kspace needs boundary 'p p'");
+    const sim = new Simulation({ width: box.width, height: box.height, boundary: boundaryObject, rng, units, integrator: new Integrator(), ...(timestep !== undefined && { dt: timestep }), ...(limit?.speed !== undefined && { maxSpeed: limit.speed }) });
     placeAtoms(sim, atoms, species, box, rng, addProperties(sim.store, properties));
     if ((bonds?.length || angles?.length) && !Array.isArray(atoms)) throw new RangeError('createSystem: bonds and angles need explicit atoms (an array), whose order gives the indices');
     const terms = {
         bond: readTerms('bond', termSpecs.bond, bond, forceField.bonds ?? undefined, bonds, sim.store.count),
         angle: readTerms('angle', termSpecs.angle, angle, forceField.angles ?? undefined, angles, sim.store.count),
     };
-    const molecules = addRigid(sim, rigid, species);
-    const weights = readSpecial(special);
-    addPair(sim, pair, pairSpec, species, pairs, neighbor, specialPairs(sim.store.count, terms.bond, molecules), weights, molecules.length > 0);
-    const shaken = readShake(constraints, terms.bond);
-    for (const [kind, t] of Object.entries(terms)) {
-        if (!t) continue;
-        const entries = kind === 'bond' ? t.entries.filter(b => !shaken.types.has(b.type)) : t.entries;
-        const force = termSpecs[kind].make(t.params, { sim, types: t.types, [TERMS[kind].list]: entries });
-        if (force) sim.addForce(force);
-    }
+    const molecules = addRigid(sim, rigid, species, limit?.omega);
 
     if (!groups || typeof groups !== 'object' || Array.isArray(groups)) throw new RangeError('createSystem: groups must be { name: [atom indices] }');
     for (const [name, indices] of Object.entries(groups)) {
@@ -3064,19 +4900,50 @@ function createSystem(input = {}) {
         sim.addGroup(name, indices);
     }
 
-    for (const fix of fixes) {
-        if (!fix || typeof fix !== 'object') throw new RangeError(`createSystem: each fix must be { style, ... }, got ${JSON.stringify(fix)}`);
-        const spec = fixStyle(fix.style);
-        if (!spec) throw new RangeError(`createSystem: unknown fix style '${fix?.style}'; known: ${fixStyleNames().join(', ')}`);
-        const { style, ...params } = fix;
-        rejectUnknown(`createSystem fix '${style}'`, params, Object.keys(spec.keys));
-        const part = spec.make(params, { sim, rng, style });
-        if (part instanceof Thermostat) { sim.addThermostat(part); continue; }
+    // Fixes that change the topology (freeze) come before the pair style, which reads them; the rest after the forces.
+    const build = { rng, frozen: new Uint8Array(sim.store.count), kspaceInput: kspace ?? null, kspace: null, field: null, coulomb: null };
+    const fixSpecs = fixes.map(readFix);
+    const makeFix = ({ spec, style, params }) => {
+        const part = spec.make(params, Object.assign(build, { sim, style }));
+        if (part === null || part === undefined) return;
+        if (part instanceof Thermostat) { sim.addThermostat(part); return; }
         part.enabled = true;
         sim.addForce(part);
+        // the electrode solver sets the charges the other forces read, so it runs first
+        if (part instanceof ConstantPotential) sim.forces = [part, ...sim.forces.filter(f => f !== part)];
+    };
+    for (const f of fixSpecs) if (f.spec.topology) makeFix(f);
+
+    const weights = readSpecial(special);
+    // Atoms a pair force must treat as charged: charged now, or in an electrode whose solver will charge them.
+    build.charged = Uint8Array.from(sim.store.charge.subarray(0, sim.store.count), q => (q !== 0 ? 1 : 0));
+    for (const f of fixSpecs) {
+        if (f.style !== 'electrode/conp') continue;
+        for (const name of [f.params.left, f.params.right]) for (const i of sim.groups.get(name)?.indices ?? []) build.charged[i] = 1;
+    }
+    Object.assign(build, { molecules, weights, bonded: !!terms.bond?.entries.length });
+    addPair(sim, pair, pairSpec, species, pairs, neighbor, specialPairs(sim.store.count, terms.bond, molecules), weights, molecules.length > 0, build);
+    const { shaken, others } = readConstraints(constraints, terms.bond, sim);
+    if (kspace) {
+        const { style, accuracy = 1e-5, order, mesh } = kspace;
+        build.kspace = style === 'ewald'
+            ? new EwaldForce({ kernel: build.coulomb, accuracy })
+            : new PPPMForce({ kernel: build.coulomb, accuracy, ...(order !== undefined && { order }), ...(mesh !== undefined && { mesh }) });
+        sim.addForce(build.kspace);
+    }
+    for (const [kind, t] of Object.entries(terms)) {
+        if (!t) continue;
+        const entries = kind === 'bond' ? t.entries.filter(b => !shaken.types.has(b.type)) : t.entries;
+        const force = termSpecs[kind].make(t.params, { sim, types: t.types, [TERMS[kind].list]: entries });
+        if (force) sim.addForce(force);
     }
 
+    // efield first, so a later fix (electrode/conp) finds it in the build context as field
+    for (const f of fixSpecs) if (!f.spec.topology && f.style === 'efield') makeFix(f);
+    for (const f of fixSpecs) if (!f.spec.topology && f.style !== 'efield') makeFix(f);
+
     for (const c of shaken.constraints) sim.addConstraint(c);
+    for (const c of others) sim.addConstraint(c);
 
     if (velocity) setTemperature(sim, velocity);
     return sim;
@@ -3085,7 +4952,7 @@ function createSystem(input = {}) {
 // rigid: { templates: { name: [{ species, dx, dy }] }, molecules: [{ template, x, y, theta }] }: each molecule is a
 // rigid body of its template's members, appended after the atoms; offsets are taken from the template's centre of mass.
 // Returns the member index lists, whose pairs the pair force leaves out.
-function addRigid(sim, rigid, species) {
+function addRigid(sim, rigid, species, maxOmega = Infinity) {
     if (rigid === undefined) return [];
     if (!isObj(rigid)) throw new RangeError('createSystem: rigid must be { templates, molecules }');
     rejectUnknown('createSystem rigid', rigid, ['templates', 'molecules']);
@@ -3109,6 +4976,7 @@ function addRigid(sim, rigid, species) {
                 const sp = species[m.species];
                 return { species: m.species, mass: sp.mass, charge: sp.q ?? 0, radius: Number.isFinite(sp.sigma) ? sp.sigma / 2 : DEFAULT_RADIUS, dx: m.dx - cx, dy: m.dy - cy };
             }),
+            maxOmega,
         });
     }
     const lists = [];
@@ -3126,14 +4994,35 @@ function addRigid(sim, rigid, species) {
     return lists;
 }
 
+function readFix(fix) {
+    if (!fix || typeof fix !== 'object') throw new RangeError(`createSystem: each fix must be { style, ... }, got ${JSON.stringify(fix)}`);
+    const spec = fixStyle(fix.style);
+    if (!spec) throw new RangeError(`createSystem: unknown fix style '${fix?.style}'; known: ${fixStyleNames().join(', ')}`);
+    const { style, ...params } = fix;
+    rejectUnknown(`createSystem fix '${style}'`, params, Object.keys(spec.keys));
+    return { spec, style, params };
+}
+
 // constraints: [{ style: 'shake', bonds: [type, ...], tolerance?, maxIter? }]: the bonds of those types become fixed
 // distances at their r0, held by SHAKE and RATTLE, and leave the bond force; they still count as bonds for the special
-// pair weights.
-function readShake(constraints, bonds) {
+// pair weights. [{ style: 'recenter', group }]: the group's centre of mass is held where it is after the first drift.
+function readConstraints(constraints, bonds, sim) {
     if (!Array.isArray(constraints)) throw new RangeError('createSystem: constraints must be an array');
+    const others = [];
+    for (const c of constraints) {
+        if (c?.style !== 'recenter') continue;
+        rejectUnknown("createSystem constraint 'recenter'", c, ['style', 'group']);
+        const group = sim.groups.get(c.group);
+        if (!group) throw new RangeError(`createSystem constraint 'recenter': unknown group '${c.group}'`);
+        others.push(new GroupRecenter({ indices: Array.from(group.indices) }));
+    }
+    return { shaken: readShake(constraints.filter(c => c?.style !== 'recenter'), bonds), others };
+}
+
+function readShake(constraints, bonds) {
     const types = new Set(), out = [];
     for (const c of constraints) {
-        if (!c || c.style !== 'shake') throw new RangeError(`createSystem: unknown constraint style '${c?.style}'; known: shake`);
+        if (!c || c.style !== 'shake') throw new RangeError(`createSystem: unknown constraint style '${c?.style}'; known: shake, recenter`);
         rejectUnknown("createSystem constraint 'shake'", c, ['style', 'bonds', 'tolerance', 'maxIter']);
         if (!Array.isArray(c.bonds) || !c.bonds.length) throw new RangeError("createSystem constraint 'shake': bonds must list bond types");
         for (const type of c.bonds) {
@@ -3653,449 +5542,6 @@ function createLattice(input) {
     return new LatticeSimulation({ model: mod, sweep: sw, temperature, state: initialState(init, mod, lat.count, rng), rng, units: u });
 }
 
-const SQRT_PI = Math.sqrt(Math.PI);
-
-function erf(x) {
-    if (x > 0.5) return 1 - erfc(x);
-    let term = x, sum = x;
-    for (let n = 1; n < 40; n++) {
-        term *= -x * x / n;
-        const t = term / (2 * n + 1);
-        sum += t;
-        if (Math.abs(t) < 1e-17 * Math.abs(sum)) break;
-    }
-    return 2 / SQRT_PI * sum;
-}
-
-// Real-space part of the Ewald sum: U(r) = C erfc(a r)/r inside rc, zero beyond, unshifted, tabulated against r^2
-// like DSFKernel so the same pair loops use it. Pairs excluded from the real-space sum (same molecule) still
-// appear in the reciprocal sum; the exclusion tables hold the correction -C erf(a r)/r that removes them.
-class EwaldKernel {
-    static alphaFor(cutoff, accuracy) {
-        let lo = 0, hi = 20 / cutoff;
-        for (let k = 0; k < 200; k++) {
-            const mid = 0.5 * (lo + hi);
-            if (erfc(mid * cutoff) > accuracy) lo = mid; else hi = mid;
-        }
-        return 0.5 * (lo + hi);
-    }
-
-    constructor({ cutoff = 6, accuracy = 1e-5, alpha = EwaldKernel.alphaFor(cutoff, accuracy), coupling = COULOMB_K, tableSize = 16384, rMin = 0.3 } = {}) {
-        if (!Number.isFinite(cutoff) || cutoff <= 0) throw new RangeError('cutoff must be finite and positive');
-        if (!Number.isFinite(accuracy) || accuracy <= 0 || accuracy >= 1) throw new RangeError('accuracy must be in (0, 1)');
-        if (!Number.isFinite(alpha) || alpha <= 0) throw new RangeError('alpha must be finite and positive');
-        if (!Number.isFinite(coupling) || coupling <= 0) throw new RangeError('coupling must be finite and positive');
-        if (!Number.isInteger(tableSize) || tableSize < 16) throw new RangeError('tableSize must be an integer of at least 16');
-        this.rc = cutoff;
-        this.rc2 = cutoff * cutoff;
-        this.alpha = alpha;
-        this.accuracy = accuracy;
-        this.C = coupling;
-        this.n = tableSize;
-        this.rMin = rMin;
-        this.selfCoefficient = -coupling * alpha / SQRT_PI;
-        this.probe = null;
-        const a = alpha, sp = 2 / SQRT_PI;
-        const fPair = r => coupling * (erfc(a * r) / (r * r) + sp * a * Math.exp(-a * a * r * r) / r) / r;
-        this.table = new Float64Array(tableSize + 2);
-        this.eTable = new Float64Array(tableSize + 2);
-        this.xTable = new Float64Array(tableSize + 2);
-        this.xeTable = new Float64Array(tableSize + 2);
-        for (let k = 0; k <= tableSize; k++) {
-            const r2 = k / tableSize * this.rc2, r = Math.sqrt(r2), rr = Math.max(r, rMin);
-            this.table[k] = fPair(rr);
-            this.eTable[k] = coupling * erfc(a * rr) / rr;
-            this.xeTable[k] = this._exclusionEnergy(r);
-            this.xTable[k] = this._exclusionFOverR(r);
-        }
-        this.table[tableSize] = 0;
-        this.eTable[tableSize] = 0;
-    }
-
-    _exclusionEnergy(r) {
-        const a = this.alpha;
-        if (a * r < 1e-4) return -this.C * 2 * a / SQRT_PI * (1 - a * a * r * r / 3);
-        return -this.C * erf(a * r) / r;
-    }
-
-    _exclusionFOverR(r) {
-        const a = this.alpha, x = a * r;
-        if (x < 1e-2) return -this.C * 4 / 3 * a ** 3 / SQRT_PI * (1 - 3 * x * x / 5);
-        return this.C * (2 * a / SQRT_PI * Math.exp(-x * x) / (r * r) - erf(x) / (r * r * r));
-    }
-
-    energy(r) {
-        if (r >= this.rc) return 0;
-        return this.C * erfc(this.alpha * r) / r;
-    }
-
-    energyR2(r2) {
-        const u = r2 / this.rc2 * this.n, k = u | 0;
-        if (k >= this.n) return 0;
-        return this.eTable[k] + (this.eTable[k + 1] - this.eTable[k]) * (u - k);
-    }
-
-    fOverR(r2) {
-        const u = r2 / this.rc2 * this.n, k = u | 0;
-        if (k >= this.n) return 0;
-        return this.table[k] + (this.table[k + 1] - this.table[k]) * (u - k);
-    }
-
-    exclusionEnergyR2(r2) {
-        const u = Math.min(r2 / this.rc2 * this.n, this.n), k = Math.min(u | 0, this.n - 1);
-        return this.xeTable[k] + (this.xeTable[k + 1] - this.xeTable[k]) * (u - k);
-    }
-
-    exclusionFOverR(r2) {
-        const u = Math.min(r2 / this.rc2 * this.n, this.n), k = Math.min(u | 0, this.n - 1);
-        return this.xTable[k] + (this.xTable[k + 1] - this.xTable[k]) * (u - k);
-    }
-}
-
-const CELLS = 2;
-
-// DSF Coulomb and shifted-force Lennard-Jones over cell-sorted, packed copies of the sites.
-// Per step the sites are gathered into local arrays in cell order, each site's y is kept unwrapped,
-// and every listed pair carries the periodic y shift found at build time, so the pair loops have no
-// minimum-image branch. Lists are CSR (i-major) Verlet lists, rebuilt when any site has moved more
-// than skin/2. Coulomb pairs inside the cutoff at build are evaluated every step without a distance
-// test. The rest, the skin shell, can only enter the cutoff during the list's life; they are evaluated
-// every shellEvery-th step as an impulse of shellEvery times their force, which keeps the integrator
-// time-reversible (shellEvery = 1 is exact).
-// The LJ force is shifted in force/r, so it is the exact derivative of
-// U(r) - U(rc) + fc (r^2 - rc^2) / 2 with fc = f(rc) the force/r at the cutoff.
-// With a boundary periodic in x, x is handled like y (unwrapped, per-pair shift). With a kernel that has
-// exclusion tables (EwaldKernel), same-molecule pairs get its correction every step, since the reciprocal
-// sum includes them.
-class PackedPairForce extends Force {
-    constructor({ kernel, ljCutoff, skin = 2.0, shellEvery = 1, ljType, ljTypes, ljPairs = [], molId, alwaysCharged, anchored }) {
-        super();
-        this.k = kernel;
-        this.rcC = kernel.rc;
-        this.rcL = ljCutoff;
-        this.rcL2 = ljCutoff * ljCutoff;
-        this.skin = skin;
-        this.shellEvery = shellEvery;
-        this.ljType = ljType;
-        this.molId = molId;
-        this.alwaysCharged = alwaysCharged;
-        this.anchored = anchored;
-        const nt = ljTypes.length;
-        this.nt = nt;
-        this.a12 = new Float64Array(nt * nt);
-        this.a6 = new Float64Array(nt * nt);
-        this.fc = new Float64Array(nt * nt);
-        const explicit = new Map();
-        for (const { types: [a, b], epsilon, sigma } of ljPairs) {
-            explicit.set(a * nt + b, { epsilon, sigma });
-            explicit.set(b * nt + a, { epsilon, sigma });
-        }
-        for (let i = 0; i < nt; i++) for (let j = 0; j < nt; j++) {
-            const m = explicit.get(i * nt + j) ?? ljMix(ljTypes[i], ljTypes[j]);
-            const s6 = m.sigma ** 6;
-            const a12 = 48 * m.epsilon * s6 * s6, a6 = 24 * m.epsilon * s6;
-            this.a12[i * nt + j] = a12;
-            this.a6[i * nt + j] = a6;
-            this.fc[i * nt + j] = a12 / this.rcL2 ** 7 - a6 / this.rcL2 ** 4;
-        }
-        this.stale = true;
-        this.phase = 0;
-        this.rebuilds = 0;
-        this.buildMs = 0;
-        this.n = 0;
-        this.nNear = 0; this.nFar = 0; this.nLJ = 0;
-        const c = 1 << 15;
-        this.cj = new Int32Array(c); this.cs = new Float64Array(c); this.cx = new Float64Array(c);
-        this.fj = new Int32Array(c); this.fs = new Float64Array(c); this.fx = new Float64Array(c);
-        this.lj = new Int32Array(c); this.ls = new Float64Array(c); this.lxs = new Float64Array(c);
-        this.ltp = new Uint16Array(c);
-        this.xa = new Int32Array(256); this.xb = new Int32Array(256); this.xsx = new Float64Array(256); this.xsy = new Float64Array(256);
-        this.nX = 0;
-    }
-
-    invalidate() { this.stale = true; }
-
-    _grow(...names) {
-        for (const name of names) {
-            const old = this[name], next = new old.constructor(old.length * 2);
-            next.set(old);
-            this[name] = next;
-        }
-    }
-
-    _buf(name, Type, length) {
-        let b = this[name];
-        if (!b || b.length < length) b = this[name] = new Type(Math.max(length, b ? b.length * 2 : 0));
-        return b;
-    }
-
-    build(store, sim) {
-        const t0 = performance.now();
-        const { x, y, charge, count } = store;
-        const W = sim.width, H = sim.height, hH = 0.5 * H, hW = 0.5 * W;
-        const px = !!sim.boundary?.periodicX, excl = !!this.k.exclusionFOverR;
-        const { ljType, molId, alwaysCharged, anchored, nt } = this;
-        const rl = Math.max(this.rcC, this.rcL) + this.skin, rl2 = rl * rl;
-        const rC2 = (this.rcC + this.skin) ** 2, rL2 = (this.rcL + this.skin) ** 2;
-        const nx = Math.max(1, Math.floor(W / (rl / CELLS))), ny = Math.floor(H / (rl / CELLS));
-        if (ny < 2 * CELLS + 1) throw new RangeError('height must be at least 2.5 times (cutoff + skin)');
-        if (px && nx < 2 * CELLS + 1) throw new RangeError('a box periodic in x must be at least 2.5 times (cutoff + skin) wide');
-        const cw = W / nx, ch = H / ny;
-        const nCells = nx * ny;
-        const cellOf = this._buf('_cellOf', Int32Array, count).fill(-1, 0, count);
-        const cstart = this._buf('_cstart', Int32Array, nCells + 1).fill(0, 0, nCells + 1);
-        let n = 0;
-        for (let i = 0; i < count; i++) {
-            if (ljType[i] < 0 && charge[i] === 0 && !alwaysCharged[i]) continue;
-            const c = Math.min(nx - 1, Math.max(0, (x[i] / cw) | 0)) * ny + Math.min(ny - 1, Math.max(0, (y[i] / ch) | 0));
-            cellOf[i] = c;
-            cstart[c + 1]++;
-            n++;
-        }
-        for (let c = 0; c < nx * ny; c++) cstart[c + 1] += cstart[c];
-        const fill = this._buf('_fill', Int32Array, nCells);
-        for (let c = 0; c < nCells; c++) fill[c] = cstart[c];
-        const map = this._buf('map', Int32Array, n);
-        for (let i = 0; i < count; i++) if (cellOf[i] >= 0) map[fill[cellOf[i]]++] = i;
-        this.n = n;
-        this.map = map;
-        for (const name of ['lx', 'ly', 'xp', 'yp', 'lx0', 'ly0', 'lq', 'lfx', 'lfy']) this._buf(name, Float64Array, n);
-        this.lfx.fill(0, 0, n); this.lfy.fill(0, 0, n);
-        const lx = this.lx, ly = this.ly;
-        const lc = this._buf('_lc', Uint8Array, n), lt = this._buf('_lt', Int32Array, n), lm = this._buf('_lm', Int32Array, n);
-        const lfix = this._buf('_lfix', Uint8Array, n), lcell = this._buf('_lcell', Int32Array, n);
-        for (let a = 0; a < n; a++) {
-            const m = map[a];
-            lx[a] = x[m]; ly[a] = y[m]; this.xp[a] = x[m]; this.yp[a] = y[m]; this.lx0[a] = x[m]; this.ly0[a] = y[m];
-            this.lq[a] = charge[m];
-            lc[a] = charge[m] !== 0 || alwaysCharged[m] ? 1 : 0;
-            lt[a] = ljType[m]; lm[a] = molId[m]; lfix[a] = anchored[m]; lcell[a] = cellOf[m];
-        }
-        this._buf('cStart', Int32Array, n + 1); this._buf('fStart', Int32Array, n + 1); this._buf('lStart', Int32Array, n + 1);
-        let nC = 0, nF = 0, nL = 0, nX = 0;
-        const nearLim = this.rcC * this.rcC;
-        for (let a = 0; a < n; a++) {
-            const c = lcell[a], ci = (c / ny) | 0, cj = c - ci * ny;
-            const xa = lx[a], ya = ly[a], ca = lc[a], ta = lt[a], ma = lm[a], fa = lfix[a];
-            const yl = cj - CELLS, yh = cj + CELLS;
-            let s1l = yl, s1h = yh, s2l = 0, s2h = -1;
-            if (yl < 0) { s1l = 0; s2l = ny + yl; s2h = ny - 1; }
-            else if (yh >= ny) { s1h = ny - 1; s2h = yh - ny; }
-            for (let ox = 0; ox <= CELLS; ox++) {
-                let ax = ci + ox;
-                if (ax >= nx) { if (!px) continue; ax -= nx; }
-                const base = ax * ny;
-                for (let span = 0; span < 2; span++) {
-                    const lo = span ? s2l : s1l, hi = span ? s2h : s1h;
-                    if (hi < lo) continue;
-                    const bEnd = cstart[base + hi + 1];
-                    // Within the own column only later sites pair with a; other columns hold each pair once.
-                    for (let b = ox === 0 ? Math.max(a + 1, cstart[base + lo]) : cstart[base + lo]; b < bEnd; b++) {
-                        let dx = xa - lx[b], sx = 0;
-                        if (px) { if (dx > hW) sx = -W; else if (dx < -hW) sx = W; dx += sx; }
-                        if (dx * dx >= rl2) continue;
-                        let dy = ya - ly[b], sy = 0;
-                        if (dy > hH) sy = -H; else if (dy < -hH) sy = H;
-                        dy += sy;
-                        const d2 = dx * dx + dy * dy;
-                        if (d2 >= rl2) continue;
-                        const same = ma >= 0 && lm[b] === ma;
-                        if (d2 < rC2 && ca && lc[b] && !same) {
-                            if (d2 < nearLim) {
-                                if (nC >= this.cj.length) this._grow('cj', 'cs', 'cx');
-                                this.cj[nC] = b; this.cs[nC] = sy; if (px) this.cx[nC] = sx; nC++;
-                            } else {
-                                if (nF >= this.fj.length) this._grow('fj', 'fs', 'fx');
-                                this.fj[nF] = b; this.fs[nF] = sy; if (px) this.fx[nF] = sx; nF++;
-                            }
-                        } else if (same && excl && ca && lc[b]) {
-                            if (nX >= this.xa.length) this._grow('xa', 'xb', 'xsx', 'xsy');
-                            this.xa[nX] = a; this.xb[nX] = b; this.xsx[nX] = sx; this.xsy[nX++] = sy;
-                        }
-                        const tb = lt[b];
-                        if (d2 < rL2 && ta >= 0 && tb >= 0 && !(fa && lfix[b])) {
-                            if (nL >= this.lj.length) this._grow('lj', 'ls', 'lxs', 'ltp');
-                            this.lj[nL] = b; this.ls[nL] = sy; if (px) this.lxs[nL] = sx; this.ltp[nL++] = ta * nt + tb;
-                        }
-                    }
-                }
-            }
-            this.cStart[a + 1] = nC; this.fStart[a + 1] = nF; this.lStart[a + 1] = nL;
-        }
-        this.nNear = nC; this.nFar = nF; this.nLJ = nL; this.nX = nX;
-        this._px = px;
-        this.stale = false;
-        this.rebuilds++;
-        this.buildMs += performance.now() - t0;
-    }
-
-    _gather(store, sim) {
-        const { x, y, charge } = store, { map, lx, ly, xp, yp, lx0, ly0, lq, lfx, lfy, n } = this;
-        const H = sim.height, hh = 0.5 * H, W = sim.width, hw = 0.5 * W, lim = 0.25 * this.skin * this.skin;
-        const px = !!sim.boundary?.periodicX;
-        let moved = false;
-        if (px) {
-            for (let a = 0; a < n; a++) {
-                const xx = x[map[a]];
-                let e = xx - xp[a];
-                if (e > hw) e -= W; else if (e < -hw) e += W;
-                lx[a] += e;
-                xp[a] = xx;
-            }
-        }
-        for (let a = 0; a < n; a++) {
-            const m = map[a];
-            if (!px) lx[a] = x[m];
-            const yy = y[m];
-            let d = yy - yp[a];
-            if (d > hh) d -= H; else if (d < -hh) d += H;
-            ly[a] += d;
-            yp[a] = yy;
-            lq[a] = charge[m];
-            lfx[a] = 0; lfy[a] = 0;
-            const ex = lx[a] - lx0[a], ey = ly[a] - ly0[a];
-            if (ex * ex + ey * ey > lim) moved = true;
-        }
-        return moved;
-    }
-
-    _prepare(store, sim) {
-        if (this.stale || sim.height !== this._H || sim.width !== this._W) {
-            this._H = sim.height;
-            this._W = sim.width;
-            this.build(store, sim);
-        } else if (this._gather(store, sim)) {
-            this.build(store, sim);
-        }
-    }
-
-    // Near pairs are almost all inside the cutoff and the table is zero beyond it, so their loop stays
-    // branch-free; most far pairs are still beyond the cutoff, so the far loop skips them.
-    _coulomb(start, jj, ss, xs, outX, outY, skipBeyond, weight = 1) {
-        const { lx, ly, lq, n } = this;
-        const tab = this.k.table, tn = this.k.n, scale = tn / this.k.rc2;
-        for (let a = 0; a < n; a++) {
-            const qa = weight * lq[a];
-            if (qa === 0) continue;
-            const xa = lx[a], ya = ly[a];
-            let fxa = 0, fya = 0;
-            for (let p = start[a], e = start[a + 1]; p < e; p++) {
-                const b = jj[p];
-                const dx = xa - lx[b] + xs[p], dy = ya - ly[b] + ss[p];
-                const u = (dx * dx + dy * dy) * scale;
-                if (skipBeyond && u >= tn) continue;
-                const t = u < tn ? u | 0 : tn;
-                const f = qa * lq[b] * (tab[t] + (tab[t + 1] - tab[t]) * (u - t));
-                const gx = f * dx, gy = f * dy;
-                fxa += gx; fya += gy; outX[b] -= gx; outY[b] -= gy;
-            }
-            outX[a] += fxa; outY[a] += fya;
-        }
-    }
-
-    // The walled (non-periodic x) copy without x shifts: reading them costs about 6% of a hero step.
-    _coulombWalled(start, jj, ss, outX, outY, skipBeyond, weight = 1) {
-        const { lx, ly, lq, n } = this;
-        const tab = this.k.table, tn = this.k.n, scale = tn / this.k.rc2;
-        for (let a = 0; a < n; a++) {
-            const qa = weight * lq[a];
-            if (qa === 0) continue;
-            const xa = lx[a], ya = ly[a];
-            let fxa = 0, fya = 0;
-            for (let p = start[a], e = start[a + 1]; p < e; p++) {
-                const b = jj[p];
-                const dx = xa - lx[b], dy = ya - ly[b] + ss[p];
-                const u = (dx * dx + dy * dy) * scale;
-                if (skipBeyond && u >= tn) continue;
-                const t = u < tn ? u | 0 : tn;
-                const f = qa * lq[b] * (tab[t] + (tab[t + 1] - tab[t]) * (u - t));
-                const gx = f * dx, gy = f * dy;
-                fxa += gx; fya += gy; outX[b] -= gx; outY[b] -= gy;
-            }
-            outX[a] += fxa; outY[a] += fya;
-        }
-    }
-
-    _exclusions(outX, outY) {
-        const { lx, ly, lq, xa, xb, xsx, xsy, nX, k } = this;
-        for (let p = 0; p < nX; p++) {
-            const a = xa[p], b = xb[p], dx = lx[a] - lx[b] + xsx[p], dy = ly[a] - ly[b] + xsy[p];
-            const f = lq[a] * lq[b] * k.exclusionFOverR(dx * dx + dy * dy);
-            outX[a] += f * dx; outY[a] += f * dy; outX[b] -= f * dx; outY[b] -= f * dy;
-        }
-    }
-
-    apply(store, sim) {
-        this._prepare(store, sim);
-        const { lfx, lfy } = this;
-        if (this._px) {
-            this._coulomb(this.cStart, this.cj, this.cs, this.cx, lfx, lfy);
-            if (this.phase === 0) this._coulomb(this.fStart, this.fj, this.fs, this.fx, lfx, lfy, true, this.shellEvery);
-        } else {
-            this._coulombWalled(this.cStart, this.cj, this.cs, lfx, lfy);
-            if (this.phase === 0) this._coulombWalled(this.fStart, this.fj, this.fs, lfx, lfy, true, this.shellEvery);
-        }
-        this.phase = (this.phase + 1) % this.shellEvery;
-        if (this.nX) this._exclusions(lfx, lfy);
-        const { lx, ly, lStart, lj, ltp, a12, a6, fc, ls, lxs, rcL2, n, _px: px } = this;
-        for (let a = 0; a < n; a++) {
-            const xa = lx[a], ya = ly[a];
-            let fxa = 0, fya = 0;
-            for (let p = lStart[a], e = lStart[a + 1]; p < e; p++) {
-                const b = lj[p], tp = ltp[p];
-                const dx = xa - lx[b] + (px ? lxs[p] : 0), dy = ya - ly[b] + ls[p];
-                let d2 = dx * dx + dy * dy;
-                if (d2 >= rcL2) continue;
-                if (d2 < 3) d2 = 3;
-                const r2i = 1 / d2, r6i = r2i * r2i * r2i;
-                const f = r2i * (a12[tp] * r6i * r6i - a6[tp] * r6i) - fc[tp];
-                const gx = f * dx, gy = f * dy;
-                fxa += gx; fya += gy; lfx[b] -= gx; lfy[b] -= gy;
-            }
-            lfx[a] += fxa; lfy[a] += fya;
-        }
-        const { fx, fy } = store, map = this.map;
-        for (let a = 0; a < n; a++) { const m = map[a]; fx[m] += lfx[a]; fy[m] += lfy[a]; }
-    }
-
-    potentialEnergy(store, sim) {
-        this._prepare(store, sim);
-        const { lx, ly, lq, n, k, rcL2, _px: px } = this;
-        let lj = 0;
-        const sum = (start, jj, ss, xs) => {
-            let e = 0;
-            for (let a = 0; a < n; a++) {
-                for (let p = start[a]; p < start[a + 1]; p++) {
-                    const b = jj[p], dx = lx[a] - lx[b] + (px ? xs[p] : 0), dy = ly[a] - ly[b] + ss[p];
-                    e += lq[a] * lq[b] * k.energyR2(dx * dx + dy * dy);
-                }
-            }
-            return e;
-        };
-        let coul = sum(this.cStart, this.cj, this.cs, this.cx) + sum(this.fStart, this.fj, this.fs, this.fx);
-        for (let p = 0; p < this.nX; p++) {
-            const a = this.xa[p], b = this.xb[p], dx = lx[a] - lx[b] + this.xsx[p], dy = ly[a] - ly[b] + this.xsy[p];
-            coul += lq[a] * lq[b] * k.exclusionEnergyR2(dx * dx + dy * dy);
-        }
-        const { lStart, lj: lji, ltp, a12, a6, fc, ls, lxs } = this;
-        const rc4 = rcL2 * rcL2;
-        for (let a = 0; a < n; a++) {
-            for (let p = lStart[a]; p < lStart[a + 1]; p++) {
-                const b = lji[p], tp = ltp[p], dx = lx[a] - lx[b] + (px ? lxs[p] : 0), dy = ly[a] - ly[b] + ls[p];
-                const d2 = dx * dx + dy * dy;
-                if (d2 >= rcL2) continue;
-                // Below the clamp the force is held at its r² = 3 value, so the energy continues linearly in r².
-                const r2 = d2 < 3 ? 3 : d2, i6 = 1 / (r2 * r2 * r2), c6 = 1 / (rc4 * rcL2);
-                const u = a12[tp] / 12 * i6 * i6 - a6[tp] / 6 * i6;
-                const uc = a12[tp] / 12 * c6 * c6 - a6[tp] / 6 * c6;
-                lj += u - uc + fc[tp] * (r2 - rcL2) / 2;
-                if (d2 < 3) lj += (i6 / r2 * (a12[tp] * i6 - a6[tp]) - fc[tp]) * (3 - d2) / 2;
-            }
-        }
-        return { coulomb: coul, lj };
-    }
-}
-
 // Modified Bessel functions K0, K1 (Abramowitz and Stegun 9.8.1-9.8.8).
 function besselI0(x) {
     const t = (x / 3.75) ** 2;
@@ -4274,1257 +5720,6 @@ class ScreenedCoulomb2DForce extends Force {
                 fx[i] += f * dx; fy[i] += f * dy;
             }
         }
-    }
-}
-
-const isPow2 = n => Number.isInteger(n) && n > 0 && (n & (n - 1)) === 0;
-
-// In-place iterative radix-2 complex FFT over n points spaced by stride, starting at offset.
-function fft1d(re, im, n, offset, stride, inverse) {
-    for (let i = 1, j = 0; i < n; i++) {
-        let bit = n >> 1;
-        for (; j & bit; bit >>= 1) j ^= bit;
-        j ^= bit;
-        if (i < j) {
-            const a = offset + i * stride, b = offset + j * stride;
-            let t = re[a]; re[a] = re[b]; re[b] = t;
-            t = im[a]; im[a] = im[b]; im[b] = t;
-        }
-    }
-    const sign = inverse ? 1 : -1;
-    for (let len = 2; len <= n; len <<= 1) {
-        const ang = sign * 2 * Math.PI / len, wr = Math.cos(ang), wi = Math.sin(ang), half = len >> 1;
-        for (let s = 0; s < n; s += len) {
-            let cr = 1, ci = 0;
-            for (let k = 0; k < half; k++) {
-                const a = offset + (s + k) * stride, b = a + half * stride;
-                const xr = re[b] * cr - im[b] * ci, xi = re[b] * ci + im[b] * cr;
-                re[b] = re[a] - xr; im[b] = im[a] - xi;
-                re[a] += xr; im[a] += xi;
-                const t = cr * wr - ci * wi;
-                ci = cr * wi + ci * wr;
-                cr = t;
-            }
-        }
-    }
-}
-
-// 2D FFT in place on row-major [ix * ny + iy] arrays; forward uses exp(-i k.r), inverse exp(+i k.r) scaled by 1 / (nx ny).
-function fft2d(re, im, nx, ny, inverse = false) {
-    if (!isPow2(nx) || !isPow2(ny)) throw new RangeError('FFT sizes must be powers of two');
-    for (let ix = 0; ix < nx; ix++) fft1d(re, im, ny, ix * ny, 1, inverse);
-    for (let iy = 0; iy < ny; iy++) fft1d(re, im, nx, iy, ny, inverse);
-    if (inverse) {
-        const s = 1 / (nx * ny);
-        for (let k = 0; k < nx * ny; k++) { re[k] *= s; im[k] *= s; }
-    }
-}
-
-function nextPow2(n) {
-    let p = 1;
-    while (p < n) p <<= 1;
-    return p;
-}
-
-// Shared pieces of the quasi-2D Ewald sum: charges in the plane, 3D 1/r interaction, periodic in x and y.
-// The 2D Fourier transform of erf(a r)/r is (2 pi/k) erfc(k/2a), so the reciprocal energy is
-// (1/2) sum_{k != 0} greens(k) |S(k)|^2 with S(k) = sum_j q_j exp(i k.r_j).
-
-function greens(kx, ky, alpha, C, area) {
-    const k = Math.hypot(kx, ky);
-    if (k === 0) return 0;
-    return C / area * 2 * Math.PI / k * erfc(k / (2 * alpha));
-}
-
-// The k = 0 term regularized for a net charge Q: the limit of (2 pi/k)(erfc(k/2a) - 1) is -2 sqrt(pi)/a.
-function backgroundEnergy(Q, alpha, C, area) {
-    return -C * Math.sqrt(Math.PI) * Q * Q / (area * alpha);
-}
-
-// Largest |k| kept: greens(k) falls as exp(-(k/2a)^2).
-function kCutoff(alpha, accuracy) {
-    return 2 * alpha * Math.sqrt(-Math.log(accuracy));
-}
-
-function checkPeriodicBox(sim, rc) {
-    const bc = sim.boundary;
-    if (!(bc?.periodicX && bc?.periodicY)) throw new RangeError('long-range Coulomb needs a boundary periodic in x and y');
-    if (!(rc < sim.width / 2 && rc < sim.height / 2)) throw new RangeError('the real-space cutoff must be below half the box width and height');
-}
-
-const signed$1 = (i, n) => (i < n / 2 ? i : i - n);
-
-// Reciprocal pair potential psi(dx, dy) = sum_{k != 0} greens(k) cos(k.r) on a grid from one inverse FFT per
-// derivative, read by bicubic Hermite interpolation with the exact (spectral) derivatives at the nodes.
-function reciprocalPairTable({ alpha, width, height, coupling, spacing = 0.25 }) {
-    const nx = nextPow2(Math.ceil(width / spacing)), ny = nextPow2(Math.ceil(height / spacing));
-    const area = width * height, N = nx * ny;
-    const grids = [];
-    for (const deriv of ['f', 'x', 'y', 'xy']) {
-        const re = new Float64Array(N), im = new Float64Array(N);
-        for (let i = 0; i < nx; i++) {
-            const kx = 2 * Math.PI * signed$1(i, nx) / width;
-            for (let j = 0; j < ny; j++) {
-                const ky = 2 * Math.PI * signed$1(j, ny) / height, g = greens(kx, ky, alpha, coupling, area) * N;
-                if (deriv === 'f') re[i * ny + j] = g;
-                else if (deriv === 'x') im[i * ny + j] = kx * g;
-                else if (deriv === 'y') im[i * ny + j] = ky * g;
-                else re[i * ny + j] = -kx * ky * g;
-            }
-        }
-        fft2d(re, im, nx, ny, true);
-        grids.push(re);
-    }
-    const [F, Fx, Fy, Fxy] = grids, hx = width / nx, hy = height / ny;
-    const h0 = t => (2 * t - 3) * t * t + 1, h1 = t => ((t - 2) * t + 1) * t, h2 = t => (3 - 2 * t) * t * t, h3 = t => (t - 1) * t * t;
-    return {
-        nx, ny,
-        at(dx, dy) {
-            let u = dx / hx, v = dy / hy;
-            u -= nx * Math.floor(u / nx); v -= ny * Math.floor(v / ny);
-            let i0 = Math.floor(u), j0 = Math.floor(v);
-            const t = u - i0, s = v - j0;
-            if (i0 >= nx) i0 -= nx;
-            if (j0 >= ny) j0 -= ny;
-            const i1 = i0 + 1 === nx ? 0 : i0 + 1, j1 = j0 + 1 === ny ? 0 : j0 + 1;
-            const a = [h0(t), h2(t)], da = [h1(t) * hx, h3(t) * hx], b = [h0(s), h2(s)], db = [h1(s) * hy, h3(s) * hy];
-            const I = [i0, i1], J = [j0, j1];
-            let sum = 0;
-            for (let p = 0; p < 2; p++) for (let q = 0; q < 2; q++) {
-                const k = I[p] * ny + J[q];
-                sum += a[p] * b[q] * F[k] + da[p] * b[q] * Fx[k] + a[p] * db[q] * Fy[k] + da[p] * db[q] * Fxy[k];
-            }
-            return sum;
-        },
-    };
-}
-
-const TWO_PI$1 = 2 * Math.PI;
-
-// Reciprocal, self and background terms of the quasi-2D Ewald sum by direct summation over k-vectors, the
-// reference solver (cost N times the number of k-vectors). The real-space part is a pair force with the same
-// EwaldKernel. kernel.probe ({ x, y, q }), if set, is a charge outside the store; its force is added to probe.fx, probe.fy.
-class EwaldForce extends Force {
-    constructor({ kernel, accuracy = kernel.accuracy ?? 1e-5 }) {
-        super();
-        if (!Number.isFinite(accuracy) || accuracy <= 0 || accuracy >= 1) throw new RangeError('accuracy must be in (0, 1)');
-        this.kernel = kernel;
-        this.accuracy = accuracy;
-        this._W = NaN;
-        this._H = NaN;
-        this.madelung = 0;
-    }
-
-    setup(sim) {
-        if (sim.width === this._W && sim.height === this._H) return;
-        checkPeriodicBox(sim, this.kernel.rc);
-        const W = sim.width, H = sim.height, { alpha, C } = this.kernel, A = W * H;
-        const kmax = kCutoff(alpha, this.accuracy);
-        const mmax = Math.floor(kmax * W / TWO_PI$1), nmax = Math.floor(kmax * H / TWO_PI$1);
-        const km = [], kn = [], kx = [], ky = [], g = [];
-        for (let m = 0; m <= mmax; m++) {
-            for (let n = m === 0 ? 1 : -nmax; n <= nmax; n++) {
-                const x = TWO_PI$1 * m / W, y = TWO_PI$1 * n / H;
-                if (x * x + y * y > kmax * kmax) continue;
-                km.push(m); kn.push(n); kx.push(x); ky.push(y); g.push(greens(x, y, alpha, C, A));
-            }
-        }
-        this.nk = g.length;
-        this.km = Int32Array.from(km);
-        this.kn = Int32Array.from(kn);
-        this.kx = Float64Array.from(kx);
-        this.ky = Float64Array.from(ky);
-        this.g = Float64Array.from(g);
-        this.mmax = mmax;
-        this.nmax = nmax;
-        this.Sr = new Float64Array(this.nk);
-        this.Si = new Float64Array(this.nk);
-        this._exr = new Float64Array(mmax + 1);
-        this._exi = new Float64Array(mmax + 1);
-        this._eyr = new Float64Array(2 * nmax + 1);
-        this._eyi = new Float64Array(2 * nmax + 1);
-        this._W = W;
-        this._H = H;
-        this._area = A;
-        this.madelung = this.pairPotential(0, 0) - 2 * C * alpha / Math.sqrt(Math.PI);
-    }
-
-    _phases(x, y) {
-        const { mmax, nmax, _exr: xr, _exi: xi, _eyr: yr, _eyi: yi } = this;
-        const ax = TWO_PI$1 * x / this._W, ay = TWO_PI$1 * y / this._H;
-        const c1 = Math.cos(ax), s1 = Math.sin(ax);
-        xr[0] = 1; xi[0] = 0;
-        for (let m = 1; m <= mmax; m++) { xr[m] = xr[m - 1] * c1 - xi[m - 1] * s1; xi[m] = xr[m - 1] * s1 + xi[m - 1] * c1; }
-        const c2 = Math.cos(ay), s2 = Math.sin(ay);
-        yr[nmax] = 1; yi[nmax] = 0;
-        for (let n = 1; n <= nmax; n++) {
-            const r = yr[nmax + n - 1] * c2 - yi[nmax + n - 1] * s2, i = yr[nmax + n - 1] * s2 + yi[nmax + n - 1] * c2;
-            yr[nmax + n] = r; yi[nmax + n] = i;
-            yr[nmax - n] = r; yi[nmax - n] = -i;
-        }
-    }
-
-    // S(k) over charged particles not skipped, plus the probe; returns their total charge.
-    _structure(store, skip = null) {
-        const { nk, km, kn, nmax, Sr, Si, _exr: xr, _exi: xi, _eyr: yr, _eyi: yi } = this;
-        Sr.fill(0); Si.fill(0);
-        const { x, y, charge, count } = store;
-        let Q = 0;
-        const add = (px, py, q) => {
-            this._phases(px, py);
-            Q += q;
-            for (let k = 0; k < nk; k++) {
-                const m = km[k], n = kn[k] + nmax;
-                Sr[k] += q * (xr[m] * yr[n] - xi[m] * yi[n]);
-                Si[k] += q * (xr[m] * yi[n] + xi[m] * yr[n]);
-            }
-        };
-        for (let i = 0; i < count; i++) if (charge[i] !== 0 && !(skip && skip[i])) add(x[i], y[i], charge[i]);
-        const p = this.kernel.probe;
-        if (p && p.q) add(p.x, p.y, p.q);
-        return Q;
-    }
-
-    // Force on a charge q at (px, py) from the current S(k), written to out[0], out[1].
-    _force(px, py, q, out) {
-        const { nk, km, kn, nmax, kx, ky, g, Sr, Si, _exr: xr, _exi: xi, _eyr: yr, _eyi: yi } = this;
-        this._phases(px, py);
-        let fx = 0, fy = 0;
-        for (let k = 0; k < nk; k++) {
-            const m = km[k], n = kn[k] + nmax;
-            const c = xr[m] * yr[n] - xi[m] * yi[n], s = xr[m] * yi[n] + xi[m] * yr[n];
-            const f = 2 * g[k] * q * (Sr[k] * s - Si[k] * c);
-            fx += f * kx[k]; fy += f * ky[k];
-        }
-        out[0] = fx; out[1] = fy;
-    }
-
-    apply(store, sim) {
-        this.setup(sim);
-        this._structure(store);
-        const { x, y, charge, count, fx, fy } = store, f = [0, 0];
-        for (let i = 0; i < count; i++) {
-            if (charge[i] === 0) continue;
-            this._force(x[i], y[i], charge[i], f);
-            fx[i] += f[0]; fy[i] += f[1];
-        }
-        const p = this.kernel.probe;
-        if (p && p.q) {
-            this._force(p.x, p.y, p.q, f);
-            p.fx = (p.fx ?? 0) + f[0];
-            p.fy = (p.fy ?? 0) + f[1];
-        }
-    }
-
-    potentialEnergy(store, sim) {
-        this.setup(sim);
-        const Q = this._structure(store);
-        let reciprocal = 0, q2 = 0;
-        for (let k = 0; k < this.nk; k++) reciprocal += this.g[k] * (this.Sr[k] ** 2 + this.Si[k] ** 2);
-        const { charge, count } = store;
-        for (let i = 0; i < count; i++) q2 += charge[i] * charge[i];
-        const p = this.kernel.probe;
-        if (p && p.q) q2 += p.q * p.q;
-        const { alpha, C, selfCoefficient } = this.kernel;
-        return { reciprocal, self: selfCoefficient * q2, background: backgroundEnergy(Q, alpha, C, this._area) };
-    }
-
-    // Reciprocal and background potential at each site from the charges not skipped (and the probe): the
-    // derivative of those energy terms with respect to the site's charge, excluding its own.
-    potentialAt(store, sim, sites, out, skip) {
-        this.setup(sim);
-        const Q = this._structure(store, skip);
-        const { nk, km, kn, nmax, g, Sr, Si, _exr: xr, _exi: xi, _eyr: yr, _eyi: yi } = this;
-        const { alpha, C } = this.kernel, bg = -2 * C * Math.sqrt(Math.PI) * Q / (this._area * alpha);
-        const { x, y } = store;
-        for (let a = 0; a < sites.length; a++) {
-            this._phases(x[sites[a]], y[sites[a]]);
-            let v = 0;
-            for (let k = 0; k < nk; k++) {
-                const m = km[k], n = kn[k] + nmax;
-                v += g[k] * ((xr[m] * yr[n] - xi[m] * yi[n]) * Sr[k] + (xr[m] * yi[n] + xi[m] * yr[n]) * Si[k]);
-            }
-            out[a] = 2 * v + bg;
-        }
-    }
-
-    // Reciprocal pair potential sum_{k != 0} greens(k) cos(k.d); setup(sim) must have run.
-    pairPotential(dx, dy) {
-        let v = 0;
-        for (let k = 0; k < this.nk; k++) v += this.g[k] * Math.cos(this.kx[k] * dx + this.ky[k] * dy);
-        return 2 * v;
-    }
-}
-
-const TWO_PI = 2 * Math.PI;
-const ALIASES = 2;
-const MIN_MESH = 8;
-const MAX_POINTS = 1 << 18;
-
-const sinc = x => (Math.abs(x) < 1e-12 ? 1 : Math.sin(x) / x);
-const signed = (i, n) => (i < n / 2 ? i : i - n);
-
-// Particle-particle particle-mesh for the reciprocal part of the quasi-2D Ewald sum (Hockney and Eastwood):
-// B-spline charge assignment of order P, the influence function optimal for ik-differentiation, and the
-// same weights to interpolate the mesh field back, so total momentum is conserved. Accuracy is the RMS force
-// error relative to the force between two unit charges 1 A apart, as LAMMPS: by default the mesh is the coarsest
-// power-of-two mesh, refined along the coarser spacing, whose Hockney-Eastwood error estimate meets it.
-class PPPMForce extends Force {
-    constructor({ kernel, accuracy = 1e-5, order = 5, mesh = null }) {
-        super();
-        if (!Number.isFinite(accuracy) || accuracy <= 0 || accuracy >= 1) throw new RangeError('accuracy must be in (0, 1)');
-        if (!Number.isInteger(order) || order < 2 || order > 7) throw new RangeError('order must be an integer from 2 to 7');
-        if (mesh !== null && !(Array.isArray(mesh) && mesh.length === 2)) throw new RangeError('mesh must be [mx, my] or null');
-        this.kernel = kernel;
-        this.accuracy = accuracy;
-        this.order = order;
-        this.mesh = mesh;
-        this._W = NaN;
-        this._H = NaN;
-        this._table = null;
-    }
-
-    // The mesh is chosen once per box from the charges present then (as LAMMPS does at init).
-    setup(sim, store = null) {
-        if (sim.width === this._W && sim.height === this._H) return;
-        let q2 = 0, nq = 0;
-        if (store) for (let i = 0; i < store.count; i++) if (store.charge[i] !== 0) { q2 += store.charge[i] ** 2; nq++; }
-        this._qScale = nq ? q2 / Math.sqrt(nq) : 1;
-        checkPeriodicBox(sim, this.kernel.rc);
-        const W = sim.width, H = sim.height;
-        this._W = W; this._H = H; this._area = W * H;
-        this._table = null;
-        this._madelung = null;
-        let mx, my;
-        if (this.mesh) {
-            [mx, my] = this.mesh;
-            this._influence(mx, my);
-        } else {
-            mx = MIN_MESH; my = MIN_MESH;
-            for (;;) {
-                this._influence(mx, my);
-                if (this.estimatedError <= this.accuracy) break;
-                if (mx * my >= MAX_POINTS) {
-                    throw new RangeError(`no PPPM mesh up to ${MAX_POINTS} points meets accuracy ${this.accuracy} `
-                        + `(estimate ${this.estimatedError.toExponential(1)}); raise the cutoff or the order, or pass mesh`);
-                }
-                if (W / mx >= H / my) mx *= 2; else my *= 2;
-            }
-        }
-        const N = mx * my;
-        this._re = new Float64Array(N); this._im = new Float64Array(N);
-        this._fr = new Float64Array(N); this._fi = new Float64Array(N);
-    }
-
-    // Optimal influence function G(k) and the RMS force error estimate: sqrt(Q) per unit charge pair times sum q^2 / sqrt(N).
-    _influence(mx, my) {
-        const W = this._W, H = this._H, A = this._area, { alpha, C } = this.kernel, P = this.order;
-        const hx = W / mx, hy = H / my, G = new Float64Array(mx * my);
-        let Q = 0;
-        for (let i = 0; i < mx; i++) {
-            const si = signed(i, mx), kx = TWO_PI * si / W;
-            for (let j = 0; j < my; j++) {
-                const sj = signed(j, my), ky = TWO_PI * sj / H, k2 = kx * kx + ky * ky;
-                if (k2 === 0) continue;
-                let sumU2 = 0, num = 0, ref = 0;
-                for (let a = -ALIASES; a <= ALIASES; a++) {
-                    const kxm = kx + TWO_PI * a / hx, ux = sinc(kxm * hx / 2) ** P;
-                    for (let b = -ALIASES; b <= ALIASES; b++) {
-                        const kym = ky + TWO_PI * b / hy, u2 = (ux * sinc(kym * hy / 2) ** P) ** 2, g = greens(kxm, kym, alpha, C, A);
-                        sumU2 += u2;
-                        num += u2 * (kx * kxm + ky * kym) * g;
-                        ref += (kxm * kxm + kym * kym) * g * g;
-                    }
-                }
-                const nyquist = 2 * si === -mx || 2 * sj === -my;
-                const Gk = nyquist ? 0 : num / (k2 * sumU2 * sumU2);
-                G[i * my + j] = Gk;
-                Q += ref - (nyquist ? 0 : num * num / (k2 * sumU2 * sumU2));
-            }
-        }
-        this.mx = mx; this.my = my; this.hx = hx; this.hy = hy;
-        this.G = G;
-        this.estimatedError = Math.sqrt(Math.max(0, Q)) * this._qScale / C;
-    }
-
-    // Cardinal B-spline weights M_P(f + j), j = 0..P-1, written at w[o..], raised from order 2 by the Cox-de Boor recurrence.
-    _weights(f, w, o) {
-        const P = this.order;
-        w[o] = f; w[o + 1] = 1 - f;
-        for (let k = 2; k < P; k++) {
-            w[o + k] = 0;
-            for (let j = k; j >= 0; j--) w[o + j] = ((f + j) * w[o + j] + (k + 1 - f - j) * (j > 0 ? w[o + j - 1] : 0)) / k;
-        }
-    }
-
-    // Stencil of charge slot n at (px, py): its P mesh rows (as offsets) and columns and their weights.
-    _place(n, px, py) {
-        const { mx, my, hx, hy, order: P } = this, o = n * P;
-        const u = px / hx, v = py / hy, gu = Math.floor(u), gv = Math.floor(v);
-        this._weights(u - gu, this._wx, o);
-        this._weights(v - gv, this._wy, o);
-        for (let a = 0; a < P; a++) {
-            let gx = (gu - a) % mx; if (gx < 0) gx += mx;
-            let gy = (gv - a) % my; if (gy < 0) gy += my;
-            this._gx[o + a] = gx * my;
-            this._gy[o + a] = gy;
-        }
-    }
-
-    // Stencils of the charged particles not skipped, then the probe (index -1), once per pass; returns their number.
-    _prepare(store, skip = null) {
-        const { x, y, charge, count } = store, P = this.order, cap = count + 1;
-        if (!this._q || this._q.length < cap) {
-            this._idx = new Int32Array(cap); this._q = new Float64Array(cap);
-            this._gx = new Int32Array(cap * P); this._gy = new Int32Array(cap * P);
-            this._wx = new Float64Array(cap * P); this._wy = new Float64Array(cap * P);
-        }
-        let n = 0;
-        for (let i = 0; i < count; i++) {
-            if (charge[i] === 0 || (skip && skip[i])) continue;
-            this._idx[n] = i; this._q[n] = charge[i]; this._place(n++, x[i], y[i]);
-        }
-        const p = this.kernel.probe;
-        if (p && p.q) { this._idx[n] = -1; this._q[n] = p.q; this._place(n++, p.x, p.y); }
-        return n;
-    }
-
-    // Mesh charge of the n prepared charges, transformed in place; returns their total charge.
-    _spread(n) {
-        const re = this._re.fill(0), im = this._im.fill(0), P = this.order;
-        const { _gx: gx, _gy: gy, _wx: wx, _wy: wy, _q: qs } = this;
-        let Q = 0;
-        for (let c = 0; c < n; c++) {
-            const q = qs[c], o = c * P;
-            Q += q;
-            for (let a = 0; a < P; a++) {
-                const row = gx[o + a], qa = q * wx[o + a];
-                for (let b = 0; b < P; b++) re[row + gy[o + b]] += qa * wy[o + b];
-            }
-        }
-        fft2d(re, im, this.mx, this.my);
-        return Q;
-    }
-
-    apply(store, sim) {
-        this.setup(sim, store);
-        const n = this._prepare(store);
-        this._spread(n);
-        const { mx, my, G, _re: re, _im: im, _fr: fr, _fi: fi, _W: W, _H: H } = this, N = mx * my, P = this.order;
-        // E(k) = -i k G rho(k); both field components are real, so Ex + i Ey goes through one inverse transform.
-        for (let i = 0; i < mx; i++) {
-            const kx = TWO_PI * signed(i, mx) / W;
-            for (let j = 0; j < my; j++) {
-                const k = i * my + j, ky = TWO_PI * signed(j, my) / H, g = G[k] * N;
-                fr[k] = g * (kx * im[k] + ky * re[k]);
-                fi[k] = g * (ky * im[k] - kx * re[k]);
-            }
-        }
-        fft2d(fr, fi, mx, my, true);
-        const { fx, fy } = store, { _gx: gx, _gy: gy, _wx: wx, _wy: wy, _q: qs, _idx: idx } = this, p = this.kernel.probe;
-        for (let c = 0; c < n; c++) {
-            const o = c * P;
-            let ex = 0, ey = 0;
-            for (let a = 0; a < P; a++) {
-                const row = gx[o + a], wa = wx[o + a];
-                for (let b = 0; b < P; b++) {
-                    const k = row + gy[o + b], w = wa * wy[o + b];
-                    ex += w * fr[k]; ey += w * fi[k];
-                }
-            }
-            const q = qs[c], i = idx[c];
-            if (i >= 0) { fx[i] += q * ex; fy[i] += q * ey; }
-            else { p.fx = (p.fx ?? 0) + q * ex; p.fy = (p.fy ?? 0) + q * ey; }
-        }
-    }
-
-    potentialEnergy(store, sim) {
-        this.setup(sim, store);
-        const Q = this._spread(this._prepare(store)), { G, _re: re, _im: im } = this;
-        let reciprocal = 0;
-        for (let k = 0; k < G.length; k++) reciprocal += G[k] * (re[k] * re[k] + im[k] * im[k]);
-        reciprocal *= 0.5;
-        const { charge, count } = store;
-        let q2 = 0;
-        for (let i = 0; i < count; i++) q2 += charge[i] * charge[i];
-        const p = this.kernel.probe;
-        if (p && p.q) q2 += p.q * p.q;
-        const { alpha, C, selfCoefficient } = this.kernel;
-        return { reciprocal, self: selfCoefficient * q2, background: backgroundEnergy(Q, alpha, C, this._area) };
-    }
-
-    potentialAt(store, sim, sites, out, skip) {
-        this.setup(sim, store);
-        const Q = this._spread(this._prepare(store, skip)), { mx, my, G, _re: re, _im: im } = this, N = mx * my, P = this.order;
-        for (let k = 0; k < N; k++) { const g = G[k] * N; re[k] *= g; im[k] *= g; }
-        fft2d(re, im, mx, my, true);
-        const { alpha, C } = this.kernel, bg = -2 * C * Math.sqrt(Math.PI) * Q / (this._area * alpha);
-        const { x, y } = store, { _gx: gx, _gy: gy, _wx: wx, _wy: wy } = this;
-        for (let a = 0; a < sites.length; a++) {
-            this._place(0, x[sites[a]], y[sites[a]]);
-            let v = 0;
-            for (let i = 0; i < P; i++) for (let j = 0; j < P; j++) v += wx[i] * wy[j] * re[gx[i] + gy[j]];
-            out[a] = v + bg;
-        }
-    }
-
-    _pairTable() {
-        this._table ??= reciprocalPairTable({ alpha: this.kernel.alpha, width: this._W, height: this._H, coupling: this.kernel.C });
-        return this._table;
-    }
-
-    // Reciprocal pair potential (exact, from a table); setup(sim) must have run.
-    pairPotential(dx, dy) { return this._pairTable().at(dx, dy); }
-
-    // Reciprocal pair potential at zero separation, by direct k-sum, less 2 C alpha / sqrt(pi); setup(sim) must have run.
-    get madelung() {
-        if (this._madelung === null) {
-            const { alpha, C } = this.kernel, W = this._W, H = this._H, kmax = kCutoff(alpha, 1e-14);
-            const mmax = Math.floor(kmax * W / TWO_PI), nmax = Math.floor(kmax * H / TWO_PI);
-            let v = 0;
-            for (let m = -mmax; m <= mmax; m++) {
-                for (let n = -nmax; n <= nmax; n++) {
-                    const kx = TWO_PI * m / W, ky = TWO_PI * n / H;
-                    if ((m || n) && kx * kx + ky * ky <= kmax * kmax) v += greens(kx, ky, alpha, C, this._area);
-                }
-            }
-            this._madelung = v - 2 * C * alpha / Math.sqrt(Math.PI);
-        }
-        return this._madelung;
-    }
-}
-
-// Holds the centre of mass of a group of atoms where it was at its first application, and its momentum at zero: once
-// a step, after the drifts and before the forces, the group is shifted back and its mean velocity removed. Non-holonomic, so it acts
-// once rather than in every drift; it removes the group's two centre-of-mass degrees of freedom.
-class GroupRecenter extends Constraint {
-    holonomic = false;
-
-    constructor({ indices }) {
-        super();
-        this.indices = indices;
-        this.x0      = null;
-        this.y0      = null;
-        this.yu      = null;
-        this.M       = 0;
-    }
-
-    _init(store) {
-        const n = this.indices.length;
-        this.x0 = new Float64Array(n);
-        this.y0 = new Float64Array(n);
-        this.yu = new Float64Array(n);
-        this.M  = 0;
-        for (let k = 0; k < n; k++) {
-            const i = this.indices[k];
-            this.x0[k] = store.x[i];
-            this.y0[k] = store.y[i];
-            this.yu[k] = store.y[i];
-            if (!store.fixed[i]) this.M += store.mass[i];
-        }
-    }
-
-    _measure(store, sim) {
-        let dx = 0, dy = 0, px = 0, py = 0;
-        this.M = 0;
-        for (let k = 0; k < this.indices.length; k++) {
-            const i = this.indices[k];
-            if (store.fixed[i]) continue;
-            const m = store.mass[i];
-            let ddy = store.y[i] - this.yu[k];
-            if (sim.boundary.isPeriodic) ddy = sim.boundary.minImage(0, ddy, sim)[1];
-            this.yu[k] += ddy;
-            this.M += m;
-            dx += m * (store.x[i] - this.x0[k]);
-            dy += m * (this.yu[k] - this.y0[k]);
-            px += m * store.vx[i];
-            py += m * store.vy[i];
-        }
-        if (this.M === 0) return [0, 0, 0, 0];
-        return [dx / this.M, dy / this.M, px / this.M, py / this.M];
-    }
-
-    dof(group = null) {
-        return !group || this.indices.every(i => group.has(i)) ? 2 : 0;
-    }
-
-    adjust(sim) {
-        this.apply(sim.store, sim);
-    }
-
-    apply(store, sim) {
-        if (!this.x0) this._init(store);
-        const [dx, dy, vcx, vcy] = this._measure(store, sim);
-        for (let k = 0; k < this.indices.length; k++) {
-            const i = this.indices[k];
-            if (store.fixed[i]) continue;
-            store.x[i] -= dx;
-            store.y[i] -= dy;
-            if (sim.boundary.isPeriodic) sim.boundary.applyPosition(store, i, sim);
-            this.yu[k] -= dy;
-            store.vx[i] -= vcx;
-            store.vy[i] -= vcy;
-        }
-    }
-
-    onRemove(i, last, store) {
-        const kept = [];
-        for (let k = 0; k < this.indices.length; k++) {
-            if (this.indices[k] !== i) kept.push(k);
-        }
-        this.indices = kept.map(k => this.indices[k] === last ? i : this.indices[k]);
-        if (this.x0) {
-            this.x0 = Float64Array.from(kept, k => this.x0[k]);
-            this.y0 = Float64Array.from(kept, k => this.y0[k]);
-            this.yu = Float64Array.from(kept, k => this.yu[k]);
-        }
-    }
-
-    onResize(sx, sy) {
-        if (!this.x0) return;
-        for (let k = 0; k < this.indices.length; k++) {
-            this.x0[k] *= sx;
-            this.y0[k] *= sy;
-            this.yu[k] *= sy;
-        }
-    }
-
-    offset(store, sim) {
-        if (!this.x0) this._init(store);
-        const [dx, dy] = this._measure(store, sim);
-        return Math.hypot(dx, dy);
-    }
-}
-
-const MODES = ['potential', 'charge', 'thermo'];
-
-// A_ii = e(selfRadius = 1 A) keeps A positive definite and sets the capacitance.
-// Add before the Coulomb force: the charges it solves make that force the exact derivative of E = U_coul - sum q V.
-// Each solve finds the charges the electrolyte induces at zero potential (s = -A^-1 phi) and each electrode's response to
-// a unit potential (A^-1 1_L, A^-1 1_R); their sums form the 2 x 2 macro capacitance (as LAMMPS fix electrode), from which
-// mode 'potential' fixes the potential difference, 'charge' the charge Q on the left electrode (-Q on the right), and
-// 'thermo' moves Q as the thermo-potentiostat of Deissenbeck et al. (PRL 126, 136803, 2021), as LAMMPS fix electrode/thermo.
-// With a k-space solver (EwaldForce or PPPMForce, box periodic in x and y) the matrix is dense: A_ij is the full periodic
-// pair potential, its reciprocal part read from a table, and the electrolyte potential comes from the solver. With a
-// FiniteFieldForce as well, the gold is one conductor (the halves meet through the x boundary): every site obeys
-// phi_i - E x_i = psi with x unwrapped by the image flags, the field E takes the place of psi_L - psi_R as the macro
-// variable (LAMMPS fix electrode ffield), and the potential difference is E times the box width. Mode 'charge' is
-// not offered under the field: solving E for a fixed left charge lets the field source do work E dM (in this planar
-// geometry the total dipole M does not follow W Q), and holding M instead does not hold the electrode charge.
-class ConstantPotential extends Force {
-    constructor({ coulomb, left, right, potential = 0, every = 1, tolerance = 1e-6,
-                  maxIterations = 200, selfRadius = 1.0, sites = 'surface', planeLeft, planeRight, invertEvery = 0,
-                  mode = 'potential', charge = 0, temperature = 300, thermoTau = 100, rng = createRng(), kspace = null, field = null }) {
-        super();
-        if (!MODES.includes(mode)) throw new RangeError(`Unknown constant-potential mode: ${mode}`);
-        if (!Number.isFinite(charge)) throw new RangeError('charge must be finite');
-        if (!Number.isFinite(thermoTau) || thermoTau <= 0) throw new RangeError('thermoTau must be finite and positive');
-        if (!Number.isInteger(every) || every <= 0) throw new RangeError('every must be a positive integer');
-        if (!Number.isInteger(invertEvery) || invertEvery < 0) throw new RangeError('invertEvery must be a non-negative integer');
-        if (!Number.isFinite(tolerance) || tolerance <= 0) throw new RangeError('tolerance must be finite and positive');
-        if (!Number.isInteger(maxIterations) || maxIterations <= 0) throw new RangeError('maxIterations must be a positive integer');
-        if (!Number.isFinite(selfRadius) || selfRadius <= 0) throw new RangeError('selfRadius must be finite and positive');
-        if (!['surface', 'all'].includes(sites)) throw new RangeError(`Unknown cpmSites: ${sites}`);
-        if (!Number.isFinite(planeLeft) || !Number.isFinite(planeRight)) throw new RangeError('planeLeft and planeRight must be finite');
-        if (field && !kspace) throw new RangeError('a finite field needs a k-space solver');
-        if (kspace && kspace.kernel !== coulomb) throw new RangeError('kspace must use the same kernel as coulomb, or the solved charges do not match the forces');
-        if (field && mode === 'charge') throw new RangeError("mode 'charge' is not available under a finite field; use 'potential' or 'thermo'");
-        this.coulomb       = coulomb;
-        this.kspace        = kspace;
-        this.field         = field;
-        this.selfRadius    = selfRadius;
-        this._diagLR       = 0;
-        this._table        = null;
-        this.mode          = mode;
-        this.targetCharge  = charge;
-        this.temperature   = temperature;
-        this.thermoTau     = thermoTau;
-        this.rng           = rng;
-        this.charge        = 0;
-        this.potentialDifference = 0;
-        this.vacuumCapacitance   = 0;
-        this._steps        = 0;
-        this.sites         = sites;
-        this.planeLeft     = planeLeft;
-        this.planeRight    = planeRight;
-        this.every         = every;
-        this.invertEvery   = invertEvery;
-        this.tolerance     = tolerance;
-        this.maxIterations = maxIterations;
-        this.diag          = coulomb.energy(selfRadius);
-        this.gold          = Int32Array.from([...left, ...right]);
-        this.nLeft         = left.length;
-        const n = this.gold.length;
-        this.n    = n;
-        this.volt = new Float64Array(n);
-        this.phi  = new Float64Array(n);
-        this.x    = new Float64Array(n);
-        this.yL   = new Float64Array(n);
-        this.yR   = new Float64Array(n);
-        this.active  = new Int32Array(n);
-        this.nActive = 0;
-        this.siteChanges = 0;
-        this._actA = new Int32Array(n);
-        this._mask = new Uint8Array(n);
-        this._cx = new Float64Array(n);
-        this._cl = new Float64Array(n);
-        this._cr = new Float64Array(n);
-        this._onesL = new Float64Array(n);
-        this._onesR = new Float64Array(n);
-        this._xt = new Float64Array(n);
-        this._cw = new Float64Array(n);
-        this._phiK = new Float64Array(n);
-        this._r   = new Float64Array(n);
-        this._p   = new Float64Array(n);
-        this._Ap  = new Float64Array(n);
-        this._b   = new Float64Array(n);
-        this._rowStart = new Int32Array(n + 1);
-        this._cols = new Int32Array(n * 64);
-        this._vals = new Float64Array(n * 64);
-        this._since = 0;
-        this._stale = true;
-        this.solves = 0;
-        this.iterations = 0;
-        this.failures = 0;
-        this._ys = new Int32Array(3);
-        this._chol = null;
-        this._cholN = 0;
-        this._cholL = null;
-        this._cholR = null;
-        this._factorAge = 0;
-        this._needFactor = true;
-        this.factorizations = 0;
-        this.setPotential(potential);
-    }
-
-    setPotential(dV) {
-        if (!Number.isFinite(dV)) throw new RangeError('potential must be finite');
-        this.potential = dV;
-        this.volt.fill(dV / 2, 0, this.nLeft);
-        this.volt.fill(-dV / 2, this.nLeft);
-        this._stale = true;
-    }
-
-    setCharge(Q) {
-        if (!Number.isFinite(Q)) throw new RangeError('charge must be finite');
-        if (this.field) throw new RangeError("mode 'charge' is not available under a finite field; use 'potential' or 'thermo'");
-        this.mode = 'charge';
-        this.targetCharge = Q;
-        this._stale = true;
-    }
-
-    // Electrostatic energy of the electrode charges beyond the pair terms: self energy, and the work of the potentiostat
-    // (-sum q V) at constant potential. Pair energy plus this is conserved when the charges are solved every step.
-    energy(store) {
-        const { charge } = store;
-        // The solver's energy already holds each charge's interaction with its own images, (1/2) madelung q^2.
-        const diag = this.kspace ? this._diagLR - this.kspace.madelung : this.diag, volt = this.mode === 'potential' && !this.field;
-        let e = 0;
-        for (let a = 0; a < this.n; a++) {
-            const q = charge[this.gold[a]];
-            e += 0.5 * diag * q * q;
-            if (volt) e -= q * this.volt[a];
-        }
-        return e;
-    }
-
-    setSites(mode) {
-        if (!['surface', 'all'].includes(mode)) throw new RangeError(`Unknown cpmSites: ${mode}`);
-        this.sites = mode;
-        this._stale = true;
-        this._needFactor = true;
-    }
-
-    invalidate() { this._stale = true; }
-
-    apply(store, sim) {
-        this._factorAge++;
-        this._steps++;
-        if (this._stale || ++this._since >= this.every) this.update(store, sim);
-    }
-
-    update(store, sim) {
-        const bc = sim.boundary, lr = !!this.kspace;
-        if (!lr && (bc?.periodicX ?? bc?.isPeriodic)) {
-            throw new Error('ConstantPotential needs a boundary that is not periodic in x');
-        }
-        if (lr) this._setupLR(store, sim);
-        const m = this._selectSites(store, sim);
-        const { charge } = store;
-        for (let a = 0; a < this.n; a++) if (!this._mask[a]) charge[this.gold[a]] = 0;
-        if (m === 0) {
-            for (let a = 0; a < this.n; a++) charge[this.gold[a]] = 0;
-            this._stale = false;
-            this._since = 0;
-            return;
-        }
-        const direct = (lr || this.invertEvery > 0) && this._refactor(store, sim, m);
-        if (lr && !direct) { this.failures++; return; }
-        if (!direct) this._assemble(store, sim);
-        if (lr) this._electrolytePotentialLR(store, sim); else this._electrolytePotential(store, sim);
-        const { nLeft, _cx: cs, _cl: cl, _cr: cr, _b, _onesL, _onesR, phi, volt, _actA: actA } = this;
-        let q0 = 0;
-        for (let c = 0; c < m; c++) {
-            const a = actA[c], left = a < nLeft;
-            if (left) q0 += charge[this.gold[a]];
-            _b[c] = -phi[c];
-            _onesL[c] = left ? 1 : 0;
-            _onesR[c] = left ? 0 : 1;
-            cs[c] = this.x[a];
-            cl[c] = this.yL[a];
-            cr[c] = this.yR[a];
-        }
-        const elapsed = this._steps * sim.dt;
-        this._steps = 0;
-        this._since = 0;
-        if (direct) {
-            this._cholSolve(_b, cs);
-            cl.set(this._cholL.subarray(0, m));
-            cr.set(this._cholR.subarray(0, m));
-        } else {
-            const is = this._solve(cs, _b), il = this._solve(cl, _onesL), ir = this._solve(cr, _onesR);
-            if (is < 0 || il < 0 || ir < 0) {
-                this.failures++;
-                this.x.fill(0); this.yL.fill(0); this.yR.fill(0);
-                return;
-            }
-            this.iterations += is + il + ir;
-        }
-        if (this.field) { this._solveField(store, sim, m, q0, elapsed); return; }
-        let sL = 0, sR = 0, LL = 0, LR = 0, RL = 0, RR = 0;
-        for (let c = 0; c < m; c++) {
-            if (actA[c] < nLeft) { sL += cs[c]; LL += cl[c]; LR += cr[c]; } else { sR += cs[c]; RL += cl[c]; RR += cr[c]; }
-        }
-        if (!Number.isFinite(sL + sR + LL + LR + RL + RR)) { this.failures++; return; }
-        const CLR = 0.5 * (LR + RL), det = LL * RR - CLR * CLR;
-        this.vacuumCapacitance = det > 0 ? det / (LL + RR + 2 * CLR) : 0;
-        let psiL, psiR;
-        const atCharge = Q => {
-            psiL = ((Q - sL) * RR - CLR * (-Q - sR)) / det;
-            psiR = (LL * (-Q - sR) - CLR * (Q - sL)) / det;
-        };
-        if (this.mode === 'potential' || !(det > 0)) {
-            const vL = volt[0], vR = volt[this.n - 1];
-            const mu = (sL + sR + vL * (LL + RL) + vR * (LR + RR)) / (LL + LR + RL + RR);
-            psiL = vL - mu;
-            psiR = vR - mu;
-        } else if (this.mode === 'charge') {
-            atCharge(this.targetCharge);
-        } else {
-            atCharge(q0);
-            const C0 = this.vacuumCapacitance, c = Math.exp(-elapsed / this.thermoTau);
-            const kT = KB * this.temperature;
-            const Q = q0 - C0 * (psiL - psiR - this.potential) * (1 - c) + Math.sqrt(Math.max(0, kT * C0 * (1 - c * c))) * this.rng.gaussian();
-            atCharge(Q);
-        }
-        this.solves++;
-        let qL = 0;
-        for (let a = 0; a < this.n; a++) charge[this.gold[a]] = 0;
-        for (let c = 0; c < m; c++) {
-            const a = actA[c], q = cs[c] + psiL * cl[c] + psiR * cr[c];
-            this.x[a] = cs[c];
-            this.yL[a] = cl[c];
-            this.yR[a] = cr[c];
-            charge[this.active[c]] = q;
-            if (a < nLeft) qL += q;
-        }
-        this.charge = qL;
-        this.potentialDifference = psiL - psiR;
-        this._stale = false;
-    }
-
-    _selectSites(store, sim) {
-        const { n, gold, nLeft, _mask: mask, _actA: actA, active } = this;
-        const { x, imageX } = store, W = this.field ? sim.width : 0;
-        const xt = this._xt;
-        for (let a = 0; a < n; a++) xt[a] = this.field ? x[gold[a]] + imageX[gold[a]] * W : x[gold[a]];
-        let comL = 0, comR = 0;
-        if (this.sites === 'surface') {
-            for (let a = 0; a < nLeft; a++) comL += xt[a];
-            for (let a = nLeft; a < n; a++) comR += xt[a];
-            comL = comL / nLeft + this.planeLeft;
-            comR = comR / (n - nLeft) + this.planeRight;
-        }
-        const all = this.sites === 'all';
-        let m = 0, changed = false;
-        for (let a = 0; a < n; a++) {
-            const xi = xt[a];
-            const on = (all || (a < nLeft ? xi > comL : xi < comR)) ? 1 : 0;
-            if (on !== mask[a]) {
-                changed = true;
-                mask[a] = on;
-                this.x[a] = 0;
-                this.yL[a] = 0;
-                this.yR[a] = 0;
-            }
-            if (on) { actA[m] = a; active[m++] = gold[a]; }
-        }
-        if (changed) this._needFactor = true;
-        if (changed && this._selected) this.siteChanges++;
-        this._selected = true;
-        this.nActive = m;
-        return m;
-    }
-
-    onResize() { this._stale = true; this._needFactor = true; }
-
-    _solve(q, b) {
-        const it = this._cg(q, b);
-        if (it >= 0) return it;
-        q.fill(0);
-        return this._cg(q, b);
-    }
-
-    // Between factorizations the inverse is that of the gold positions at the last one, so the charges lag the gold motion slightly.
-    _refactor(store, sim, m) {
-        if (!this._needFactor && this._factorAge < this.invertEvery && this._cholN === m) return true;
-        if (!this._chol || this._chol.length < m * m) { this._chol = new Float64Array(m * m); this._cholL = new Float64Array(m); this._cholR = new Float64Array(m); }
-        const L = this._chol.fill(0, 0, m * m);
-        if (this.kspace) this._fillDense(L, store, sim, m);
-        else {
-            this._assemble(store, sim);
-            const { diag, _rowStart, _cols, _vals } = this;
-            for (let a = 0; a < m; a++) {
-                L[a * m + a] = diag;
-                for (let k = _rowStart[a], e = _rowStart[a + 1]; k < e; k++) L[_cols[k] * m + a] = _vals[k];
-            }
-        }
-        for (let j = 0; j < m; j++) {
-            const rj = j * m;
-            let d = L[rj + j];
-            for (let k = 0; k < j; k++) d -= L[rj + k] * L[rj + k];
-            if (!(d > 0)) { this._cholN = 0; this._needFactor = true; return false; }
-            const ljj = Math.sqrt(d);
-            L[rj + j] = ljj;
-            for (let i = j + 1; i < m; i++) {
-                const ri = i * m;
-                let v = L[ri + j];
-                for (let k = 0; k < j; k++) v -= L[ri + k] * L[rj + k];
-                L[ri + j] = v / ljj;
-            }
-        }
-        this._cholN = m;
-        this._factorAge = 0;
-        this._needFactor = false;
-        this.factorizations++;
-        const { _onesL, _onesR, _actA, nLeft } = this;
-        for (let c = 0; c < m; c++) { _onesL[c] = _actA[c] < nLeft ? 1 : 0; _onesR[c] = 1 - _onesL[c]; }
-        this._cholSolve(_onesL, this._cholL);
-        this._cholSolve(_onesR, this._cholR);
-        return true;
-    }
-
-    _setupLR(store, sim) {
-        const W = sim.width, H = sim.height, k = this.coulomb;
-        if (!this._table || this._tableW !== W || this._tableH !== H) {
-            this._table = reciprocalPairTable({ alpha: k.alpha, width: W, height: H, coupling: k.C });
-            this._tableW = W; this._tableH = H;
-            this._needFactor = true;
-        }
-        this.kspace.setup(sim, store);
-        this._diagLR = k.energy(this.selfRadius) + this._table.at(this.selfRadius, 0);
-    }
-
-    // Lower triangle of the dense matrix: real space at the minimum image plus the tabulated reciprocal part.
-    _fillDense(L, store, sim, m) {
-        const { x, y } = store, { active, coulomb, _table: table, _diagLR: diag } = this;
-        const W = sim.width, H = sim.height, rc2 = coulomb.rc2;
-        for (let a = 0; a < m; a++) {
-            const i = active[a], xi = x[i], yi = y[i];
-            L[a * m + a] = diag;
-            for (let b = a + 1; b < m; b++) {
-                const j = active[b];
-                let dx = xi - x[j], dy = yi - y[j];
-                dx -= W * Math.round(dx / W); dy -= H * Math.round(dy / H);
-                const r2 = dx * dx + dy * dy;
-                L[b * m + a] = (r2 < rc2 ? coulomb.energy(Math.sqrt(r2)) : 0) + table.at(dx, dy);
-            }
-        }
-    }
-
-    // Real-space potential of the non-gold charges and the probe at the active sites (minimum image in x and y),
-    // plus the solver's reciprocal and background part.
-    _electrolytePotentialLR(store, sim) {
-        const { x, y, charge, count } = store;
-        const { n, gold, active, nActive, coulomb, phi, _phiK: phiK } = this;
-        const rc = coulomb.rc, rc2 = coulomb.rc2, W = sim.width, H = sim.height;
-        if (!this._isGold || this._isGold.length < count) this._isGold = new Uint8Array(count);
-        const isGold = this._isGold.fill(0);
-        for (let a = 0; a < n; a++) isGold[gold[a]] = 1;
-        const nx = Math.max(1, Math.floor(W / rc)), ny = Math.max(1, Math.floor(H / rc));
-        if (!this._head || this._head.length !== nx * ny) this._head = new Int32Array(nx * ny);
-        if (!this._next || this._next.length < count) this._next = new Int32Array(count);
-        const head = this._head.fill(-1), next = this._next, cw = W / nx, ch = H / ny;
-        const cx = v => Math.min(nx - 1, Math.max(0, (v / cw) | 0)), cy = v => Math.min(ny - 1, Math.max(0, (v / ch) | 0));
-        for (let j = 0; j < count; j++) {
-            if (isGold[j] || charge[j] === 0) continue;
-            const c = cx(x[j]) * ny + cy(y[j]);
-            next[j] = head[c]; head[c] = j;
-        }
-        const cols = [], rows = [];
-        for (let a = 0; a < nActive; a++) {
-            const i = active[a], xi = x[i], yi = y[i], ci = cx(xi), cj = cy(yi);
-            cols.length = 0; rows.length = 0;
-            for (let o = -1; o <= 1; o++) {
-                const ax = (ci + o + nx) % nx, ay = (cj + o + ny) % ny;
-                if (!cols.includes(ax)) cols.push(ax);
-                if (!rows.includes(ay)) rows.push(ay);
-            }
-            let v = 0;
-            for (const ax of cols) for (const ay of rows) {
-                for (let j = head[ax * ny + ay]; j !== -1; j = next[j]) {
-                    let dx = xi - x[j], dy = yi - y[j];
-                    dx -= W * Math.round(dx / W); dy -= H * Math.round(dy / H);
-                    const d2 = dx * dx + dy * dy;
-                    if (d2 < rc2) v += charge[j] * coulomb.energyR2(d2);
-                }
-            }
-            const p = coulomb.probe;
-            if (p && p.q) {
-                const pk = coulomb.probeKernel ?? coulomb;
-                let dx = xi - p.x, dy = yi - p.y;
-                dx -= W * Math.round(dx / W); dy -= H * Math.round(dy / H);
-                const d2 = dx * dx + dy * dy;
-                if (d2 < pk.rc2) v += p.q * pk.energyR2(d2);
-            }
-            phi[a] = v;
-        }
-        this.kspace.potentialAt(store, sim, active.subarray(0, nActive), phiK, isGold);
-        for (let a = 0; a < nActive; a++) phi[a] += phiK[a];
-    }
-
-    // One conductor under a field E: q = s + psi u + E w with u = A^-1 1 and w = A^-1 x (unwrapped); neutrality fixes psi,
-    // so the left charge is Q0 + K E. The modes pick E: from the potential, from the charge, or by the thermo-potentiostat.
-    _solveField(store, sim, m, q0, elapsed) {
-        const { nLeft, _cx: cs, _cl: cl, _cr: cr, _cw: cw, _b: b, _xt: xt, _actA: actA } = this, Wd = sim.width;
-        for (let c = 0; c < m; c++) b[c] = xt[actA[c]];
-        this._cholSolve(b, cw);
-        let S = 0, U = 0, Wt = 0, SL = 0, UL = 0, WL = 0;
-        for (let c = 0; c < m; c++) {
-            const u = cl[c] + cr[c];
-            S += cs[c]; U += u; Wt += cw[c];
-            if (actA[c] < nLeft) { SL += cs[c]; UL += u; WL += cw[c]; }
-        }
-        const K = WL - Wt * UL / U, Q0 = SL - S * UL / U;
-        if (!Number.isFinite(K + Q0) || !(K > 0)) { this.failures++; return; }
-        const C0 = K / Wd;
-        this.vacuumCapacitance = C0;
-        let E;
-        if (this.mode === 'potential') E = this.potential / Wd;
-        else {
-            const c = Math.exp(-elapsed / this.thermoTau), kT = KB * this.temperature, dPsi = Wd * (q0 - Q0) / K;
-            const Q = q0 - C0 * (dPsi - this.potential) * (1 - c) + Math.sqrt(Math.max(0, kT * C0 * (1 - c * c))) * this.rng.gaussian();
-            E = (Q - Q0) / K;
-        }
-        const psi = -(S + E * Wt) / U, { charge } = store;
-        this.solves++;
-        let qL = 0;
-        for (let a = 0; a < this.n; a++) charge[this.gold[a]] = 0;
-        for (let c = 0; c < m; c++) {
-            const a = actA[c], q = cs[c] + psi * (cl[c] + cr[c]) + E * cw[c];
-            this.x[a] = cs[c]; this.yL[a] = cl[c]; this.yR[a] = cr[c];
-            charge[this.active[c]] = q;
-            if (a < nLeft) qL += q;
-        }
-        this.field.field = E;
-        this.charge = qL;
-        this.potentialDifference = E * Wd;
-        this._stale = false;
-    }
-
-    _cholSolve(b, out) {
-        const L = this._chol, m = this._cholN;
-        for (let i = 0; i < m; i++) {
-            const ri = i * m;
-            let v = b[i];
-            for (let k = 0; k < i; k++) v -= L[ri + k] * out[k];
-            out[i] = v / L[ri + i];
-        }
-        for (let i = m - 1; i >= 0; i--) {
-            let v = out[i];
-            for (let k = i + 1; k < m; k++) v -= L[k * m + i] * out[k];
-            out[i] = v / L[i * m + i];
-        }
-    }
-
-    _assemble(store, sim) {
-        const { x, y } = store;
-        const { nActive: n, active: gold, coulomb, _rowStart } = this;
-        const rc2 = coulomb.rc2, H = sim.height;
-        const bc = sim.boundary, wrap = bc?.isPeriodic ?? false;
-        let cols = this._cols, vals = this._vals, nnz = 0;
-        for (let a = 0; a < n; a++) {
-            _rowStart[a] = nnz;
-            const i = gold[a], xi = x[i], yi = y[i];
-            if (nnz + n > cols.length) {
-                const grown = new Int32Array(cols.length * 2), grownV = new Float64Array(cols.length * 2);
-                grown.set(cols); grownV.set(vals);
-                this._cols = cols = grown; this._vals = vals = grownV;
-            }
-            for (let b = a + 1; b < n; b++) {
-                const j = gold[b];
-                const dx = xi - x[j];
-                if (dx * dx >= rc2) continue;
-                let dy = yi - y[j];
-                if (wrap) dy -= H * Math.round(dy / H);
-                const d2 = dx * dx + dy * dy;
-                if (d2 < rc2) { cols[nnz] = b; vals[nnz++] = coulomb.energyR2(d2); }
-            }
-        }
-        _rowStart[n] = nnz;
-    }
-
-    _electrolytePotential(store, sim) {
-        const { x, y, charge, count } = store;
-        const { n, gold, active, nActive, coulomb, phi } = this;
-        const rc = coulomb.rc, rc2 = coulomb.rc2, H = sim.height;
-        const bc = sim.boundary, wrap = bc?.isPeriodic ?? false;
-
-        if (!this._isGold || this._isGold.length < count) this._isGold = new Uint8Array(count);
-        const isGold = this._isGold.fill(0);
-        for (let a = 0; a < n; a++) isGold[gold[a]] = 1;
-
-        const nx = Math.max(1, Math.floor(sim.width / rc));
-        const ny = Math.max(1, Math.floor(sim.height / rc));
-        const cellW = sim.width / nx, cellH = sim.height / ny;
-        if (!this._head || this._head.length !== nx * ny) this._head = new Int32Array(nx * ny);
-        if (!this._next || this._next.length < count) this._next = new Int32Array(count);
-        const head = this._head.fill(-1), next = this._next;
-        const cx = v => Math.min(nx - 1, Math.max(0, (v / cellW) | 0));
-        const cy = v => Math.min(ny - 1, Math.max(0, (v / cellH) | 0));
-        // Only sites within rc of an active gold atom contribute: skip the band between the electrodes.
-        const mid = 0.5 * sim.width;
-        let reachL = -Infinity, reachR = Infinity;
-        for (let a = 0; a < nActive; a++) {
-            const xa = x[active[a]];
-            if (xa < mid) reachL = Math.max(reachL, xa + rc); else reachR = Math.min(reachR, xa - rc);
-        }
-        for (let j = 0; j < count; j++) {
-            if (isGold[j] || charge[j] === 0) continue;
-            if (x[j] > reachL && x[j] < reachR) continue;
-            const c = cx(x[j]) * ny + cy(y[j]);
-            next[j] = head[c];
-            head[c] = j;
-        }
-
-        const ys = this._ys;
-        for (let a = 0; a < nActive; a++) {
-            const i = active[a], xi = x[i], yi = y[i];
-            const ci = cx(xi), cj = cy(yi);
-            let nys = 0;
-            if (wrap && ny < 3) for (let k = 0; k < ny; k++) ys[nys++] = k;
-            else for (let o = -1; o <= 1; o++) {
-                const ay = wrap ? (cj + o + ny) % ny : cj + o;
-                if (ay >= 0 && ay < ny) ys[nys++] = ay;
-            }
-            let v = 0;
-            for (let ox = -1; ox <= 1; ox++) {
-                const ax = ci + ox;
-                if (ax < 0 || ax >= nx) continue;
-                for (let m = 0; m < nys; m++) {
-                    const ay = ys[m];
-                    for (let j = head[ax * ny + ay]; j !== -1; j = next[j]) {
-                        const dx = xi - x[j];
-                        let dy = yi - y[j];
-                        if (wrap) dy -= H * Math.round(dy / H);
-                        const d2 = dx * dx + dy * dy;
-                        if (d2 < rc2) v += charge[j] * coulomb.energyR2(d2);
-                    }
-                }
-            }
-            const p = coulomb.probe;
-            if (p) {
-                const pk = coulomb.probeKernel ?? coulomb;
-                const dx = xi - p.x;
-                let dy = yi - p.y;
-                if (wrap) dy -= H * Math.round(dy / H);
-                const d2 = dx * dx + dy * dy;
-                if (d2 < pk.rc2) v += p.q * pk.energyR2(d2);
-            }
-            phi[a] = v;
-        }
-    }
-
-    _matvec(v, out) {
-        const { nActive: n, diag, _rowStart, _cols, _vals } = this;
-        for (let a = 0; a < n; a++) out[a] = diag * v[a];
-        for (let a = 0; a < n; a++) {
-            const va = v[a];
-            let s = 0;
-            for (let k = _rowStart[a], e = _rowStart[a + 1]; k < e; k++) {
-                const b = _cols[k], w = _vals[k];
-                s += w * v[b];
-                out[b] += w * va;
-            }
-            out[a] += s;
-        }
-    }
-
-    _cg(q, b) {
-        const { nActive: n, _r: r, _p: p, _Ap: Ap } = this;
-        this._matvec(q, Ap);
-        let rr = 0, bb = 0;
-        for (let a = 0; a < n; a++) {
-            r[a] = b[a] - Ap[a];
-            p[a] = r[a];
-            rr += r[a] * r[a];
-            bb += b[a] * b[a];
-        }
-        if (!Number.isFinite(rr + bb)) return -1;
-        const target = this.tolerance * this.tolerance * bb;
-        let it = 0;
-        while (rr > target && rr > 1e-300 && it < this.maxIterations) {
-            this._matvec(p, Ap);
-            let pAp = 0;
-            for (let a = 0; a < n; a++) pAp += p[a] * Ap[a];
-            if (!(pAp > 0) || !Number.isFinite(pAp)) return -1;
-            const alpha = rr / pAp;
-            let rn = 0;
-            for (let a = 0; a < n; a++) {
-                q[a] += alpha * p[a];
-                r[a] -= alpha * Ap[a];
-                rn += r[a] * r[a];
-            }
-            const beta = rn / rr;
-            for (let a = 0; a < n; a++) p[a] = r[a] + beta * p[a];
-            if (!Number.isFinite(rn)) return -1;
-            rr = rn;
-            it++;
-        }
-        return rr > target && rr > 1e-300 ? -1 : it;
-    }
-}
-
-// Uniform electric field along +x (kcal/(mol A e)) on every charge, as LAMMPS fix efield; with a box periodic
-// in x it applies a potential drop field * width across the cell (finite-field method, Dufils et al., PRL 123,
-// 195501, 2019). The energy -field * sum q x uses each charge's unwrapped x, x + imageX * width, so the sawtooth of
-// -field * x lies where no charge crosses (a scene can start atoms one image on to place it).
-// probe ({ x, y, q }), if given, is a charge outside the store; its force is added to probe.fx.
-class FiniteFieldForce extends Force {
-    constructor({ field = 0, probe = null } = {}) {
-        super();
-        if (!Number.isFinite(field)) throw new RangeError('field must be finite');
-        this.field = field;
-        this.probe = probe;
-    }
-
-
-    apply(store) {
-        const E = this.field;
-        if (E === 0) return;
-        const { charge, count, fx } = store;
-        for (let i = 0; i < count; i++) if (charge[i] !== 0) fx[i] += charge[i] * E;
-        const p = this.probe;
-        if (p && p.q) p.fx = (p.fx ?? 0) + p.q * E;
-    }
-
-    energy(store, sim) {
-        const { x, imageX, charge, count } = store, W = sim.width;
-        let m = 0;
-        for (let i = 0; i < count; i++) if (charge[i] !== 0) m += charge[i] * (x[i] + imageX[i] * W);
-        const p = this.probe;
-        if (p && p.q) m += p.q * p.x;
-        return -this.field * m;
     }
 }
 
@@ -5743,6 +5938,14 @@ class GravityForce extends Force {
             fx[i] += gx * mass[i] / FORCE_CONV;
             fy[i] += gy * mass[i] / FORCE_CONV;
         }
+    }
+
+    // -sum m (gx x + gy y), in kcal/mol: the work its force does is the energy it loses.
+    potentialEnergy(store) {
+        const { x, y, mass, count } = store, { gx, gy } = this;
+        let u = 0;
+        for (let i = 0; i < count; i++) u -= mass[i] * (gx * x[i] + gy * y[i]);
+        return u / FORCE_CONV;
     }
 }
 
@@ -6489,9 +6692,10 @@ function fluidSlots({ xMin, xMax, height, waterDensity, pairsPerWater, rng }) {
 }
 
 // 'anchored' fixes the back layers, 'frozen' all gold, 'recenter' none but holds each electrode's centre of mass
-// with a GroupRecenter constraint added to sim. anchored, when given, flags the fixed gold for the pair force.
-function electrodeModes({ sim, store, electrodes, back, anchored = null }) {
-    let constraints = [];
+// with a GroupRecenter constraint added to sim. anchored, when given, flags the fixed gold for the pair force;
+// constraints are recenter constraints already in sim that set() replaces.
+function electrodeModes({ sim, store, electrodes, back, anchored = null, constraints: initial = [] }) {
+    let constraints = [...initial];
     const gold = [...electrodes.left, ...electrodes.right];
     return {
         get constraints() { return constraints; },
@@ -6548,17 +6752,6 @@ function electrodeCharges({ sim, store, cpm, surfL, surfR, onChange = () => {} }
     };
 }
 
-// Runs advance() steps times with each [object, key, value] of overrides applied, restoring them even if a step throws.
-function relaxWith(overrides, steps, advance) {
-    const saved = overrides.map(([obj, key]) => obj[key]);
-    for (const [obj, key, value] of overrides) obj[key] = value;
-    try {
-        for (let k = 0; k < steps; k++) advance();
-    } finally {
-        overrides.forEach(([obj, key], n) => { obj[key] = saved[n]; });
-    }
-}
-
 const WATER_SLAB_OPTIONS = [
     'width', 'height', 'dt', 'temperature', 'thermostat', 'tau', 'gamma', 'ionGamma', 'maxSpeed', 'waterDensity', 'pairsPerWater',
     'forceField', 'coulomb', 'accuracy', 'pppmOrder', 'pppmMesh', 'coulombCutoff', 'coulombAlpha', 'ljCutoff', 'skin', 'shellEvery',
@@ -6580,7 +6773,7 @@ function resolveForceField(given) {
 
 const PROFILE_INSET = 1.5; // Å from each electrode surface
 
-function createWaterSlab({
+function resolveOptions({
     width, height,
     dt = 2.0, temperature = 300, thermostat: thermostatKind = 'csvr', tau = 100, gamma = 0.005, ionGamma = 0.01, maxSpeed = 0.05,
     waterDensity = 0.08, pairsPerWater = 1 / 22,
@@ -6603,7 +6796,6 @@ function createWaterSlab({
     const ff = resolveForceField(givenForceField);
     const LJ_TYPES = [ff.Au, ff.Na, ff.Cl, { epsilon: ff.water.epsilon, sigma: ff.water.sigma }];
     const charges = { Na: ff.Na.q, Cl: ff.Cl.q, O: ff.water.qO };
-    const rng = createRng(seed);
     for (const [name, v] of Object.entries({ width, height, dt, coulombCutoff, ljCutoff, maxSpeed, cursorSigma, cursorCutoff })) positive$1(name, v);
     positiveInt('auLayers', auLayers);
     if (latticeA === null) latticeA = relaxGoldSlab({ auLayers: 2 * auLayers, ljCutoff, gold: ff.Au }).spacing;
@@ -6633,8 +6825,29 @@ function createWaterSlab({
     if (height < 3 * (Math.max(coulombCutoff, ljCutoff) + skin)) {
         throw new RangeError('height must be at least 3 times (largest cutoff + skin)');
     }
+    // Under long range the two halves are one slab joined through the x boundary; recentering each would fold gold across it.
+    if (longRange && electrodeMode === 'recenter') throw new RangeError("electrodeMode 'recenter' is not available with a long-range coulomb; use 'anchored' or 'frozen'");
+    if (cursorCutoff > height / 2) throw new RangeError('cursorCutoff must not exceed height / 2');
+    for (const t of LJ_TYPES) {
+        if (0.5 * (t.sigma + cursorSigma) * 2 ** (1 / 6) >= cursorCutoff) throw new RangeError('cursorSigma puts the repulsive core beyond cursorCutoff');
+    }
+    return {
+        width, height, dt, temperature, thermostatKind, tau, gamma, ionGamma, maxSpeed, waterDensity, pairsPerWater, coulombKind, accuracy,
+        pppmOrder, pppmMesh, coulombCutoff, coulombAlpha, ljCutoff, skin, shellEvery, thermostatEvery, auLayers, latticeA, electrodeMode,
+        charge, chargeMode, potential, electrodeCharge, thermoTau, cpmEvery, cpmSites, cpmInvertEvery, ionBin, waterBin, window, selfRadius,
+        cursorSigma, cursorEpsilon, cursorCharge, cursorCutoff, cursorGrowSteps, start, healSteps, seed, region,
+        ff, LJ_TYPES, charges, custom, longRange, pairSigma,
+    };
+}
 
-    const nRows = Math.max(3, Math.round(height / latticeA));
+// The water slab as a createSystem input (real units), and the layout the scene layer needs: gold (left electrode then
+// right, back layer first), ions, the cursor (species P), then each rigid water's O, H, H. Custom Thermostat instances
+// are not part of the input; createWaterSlab adds them.
+function waterSlabInput(options) {
+    const o = resolveOptions(options);
+    const { width, height, auLayers, ljCutoff, ff, longRange, chargeMode, electrodeMode, start } = o;
+    const rng = createRng(o.seed);
+    const nRows = Math.max(3, Math.round(height / o.latticeA));
     const ySp = height / nRows;
     // The two electrodes are halves of one slab of 2 * auLayers layers that continues through the
     // x boundary, in ABAB stacking, so the back layers face each other across the relaxed central gap.
@@ -6645,112 +6858,117 @@ function createWaterSlab({
     const surfXL = layerX[auLayers - 1], surfXR = width - surfXL;
     if (surfXR - surfXL - 5.2 <= 0) throw new RangeError('Electrode geometry leaves no positive fluid extent');
 
-    // Long range: the box is periodic in x as well, the gold halves meet through the x boundary, and the voltage is a
-    // uniform field across the cell (finite-field method).
-    const sim = new Simulation({ count: 0, width, height, boundary: longRange ? new PeriodicBoundary() : new SlabBoundary(), dt, maxSpeed, rng });
-    const store = sim.store;
-    const { electrodes, surfL, surfR, backL, backR } = addElectrodes(store, {
+    const atoms = [];
+    const { electrodes, surfL, surfR, backL, backR } = addElectrodes({ add: a => atoms.push({ species: 'Au', x: a.x, y: a.y }) - 1 }, {
         auLayers, nRows, ySp, gold: ff.Au, charge: 0,
         layerX: (layer, side) => side === 'left' ? layerX[layer] : width - layerX[layer],
         staggered: (layer, side) => (layer + (side === 'right' ? 1 : 0)) % 2 === 1,
     });
-    const nAu = store.count;
+    const nAu = atoms.length;
+    // The left gold half sits one box width on (image flag 1), so the field's sawtooth lies inside the gold; image
+    // flags then keep every charge's x unwrapped and the field energy continuous.
+    if (longRange) for (const i of electrodes.left) atoms[i].ix = 1;
+    if (chargeMode === 'uniform') {
+        for (const i of surfL) atoms[i].q = o.charge;
+        for (const i of surfR) atoms[i].q = -o.charge;
+    }
 
     let waterPos, ionList;
     if (start) {
-        const gold = [];
-        for (let i = 0; i < nAu; i++) gold.push({ x: store.x[i], y: store.y[i] });
-        ({ waterPos, ionList } = cropStart(start, { width, height, xMin: surfXL, xMax: surfXR, gold, pairSigma, ljIndex: LJ_INDEX }));
+        ({ waterPos, ionList } = cropStart(start, { width, height, xMin: surfXL, xMax: surfXR, gold: atoms.slice(), pairSigma: o.pairSigma, ljIndex: LJ_INDEX }));
     } else {
         waterPos = [];
         ionList = [];
-        for (const slot of fluidSlots({ xMin: surfXL + 2.6, xMax: surfXR - 2.6, height, waterDensity, pairsPerWater, rng })) {
+        for (const slot of fluidSlots({ xMin: surfXL + 2.6, xMax: surfXR - 2.6, height, waterDensity: o.waterDensity, pairsPerWater: o.pairsPerWater, rng })) {
             (slot.kind === 'W' ? waterPos : ionList).push(slot);
         }
     }
-    const nW = waterPos.length;
-    for (const { kind, x: ix, y: iy } of ionList) {
-        store.add({
-            x: ix, y: iy, mass: ff[kind].mass, species: kind, radius: ff[kind].sigma / 2,
-            charge: ff[kind].q, fixed: false,
-        });
-    }
-    const nIon = store.count - nAu;
-    const cur = store.add({
-        x: 0, y: 0, mass: 1, species: 'P', radius: cursorSigma / 2,
-        charge: 0, fixed: true,
-    });
-    const nPoint = store.count;
+    for (const { kind, x, y } of ionList) atoms.push({ species: kind, x, y });
+    const nIon = atoms.length - nAu;
+    const cursor = atoms.length;
+    atoms.push({ species: 'P', x: 0, y: 0 });
+    const nPoint = atoms.length, nW = waterPos.length;
+    const molecules = waterPos.map(p => ({ template: 'water', x: p.x, y: p.y, theta: p.theta ?? rng.random() * 2 * Math.PI }));
 
-    const { rOH, angle, mO, mH } = TIP3P;
-    const qO = ff.water.qO, qH = -qO / 2;
-    const M = mO + 2 * mH;
-    const hx = rOH * Math.cos(angle / 2), hy = rOH * Math.sin(angle / 2);
-    const com = 2 * mH * hx / M;
-    const offX = Float64Array.of(-com, hx - com, hx - com), offY = Float64Array.of(0, hy, -hy);
-    const Iz = mO * com * com + 2 * mH * ((hx - com) ** 2 + hy * hy);
-
-    const oIndex = new Int32Array(nW), hIndex = new Int32Array(2 * nW);
-    for (let b = 0; b < nW; b++) {
-        oIndex[b] = store.add({ x: 0, y: 0, mass: mO, species: 'O', radius: ff.water.sigma / 2, charge: qO, fixed: true });
-    }
-    for (let b = 0; b < nW; b++) {
-        for (let k = 0; k < 2; k++) {
-            hIndex[2 * b + k] = store.add({ x: 0, y: 0, mass: mH, species: 'H', radius: 0.5, charge: qH, fixed: true });
-        }
-    }
-    const total = store.count;
-    const molId = new Int32Array(total).fill(-1);
-    for (let b = 0; b < nW; b++) molId[oIndex[b]] = molId[hIndex[2 * b]] = molId[hIndex[2 * b + 1]] = b;
-    const ljType = new Int32Array(total).fill(-1);
-    for (let i = 0; i < total; i++) ljType[i] = LJ_INDEX[store.species[i]] ?? -1;
-    const alwaysCharged = new Uint8Array(total);
-    for (let i = 0; i < nAu; i++) alwaysCharged[i] = 1;
-    const anchored = new Uint8Array(total);
-
-    const water = new RigidBodySet({
-        template: [
-            { species: 'O', mass: mO, charge: qO, radius: ff.water.sigma / 2, dx: offX[0], dy: offY[0] },
-            { species: 'H', mass: mH, charge: qH, radius: 0.5, dx: offX[1], dy: offY[1] },
-            { species: 'H', mass: mH, charge: qH, radius: 0.5, dx: offX[2], dy: offY[2] },
-        ],
-        mass: M, inertia: Iz, maxOmega: 0.3,
-    });
-    waterPos.forEach((p, b) => water.add(store, { x: p.x, y: p.y, theta: p.theta ?? rng.random() * 2 * Math.PI }, [oIndex[b], hIndex[2 * b], hIndex[2 * b + 1]]));
-    sim.addRigidBodies(water);
-    const body = {
-        count: nW, mass: M, inertia: Iz, o: oIndex, h: hIndex,
-        x: water.x.subarray(0, nW), y: water.y.subarray(0, nW), theta: water.theta.subarray(0, nW),
-        vx: water.vx.subarray(0, nW), vy: water.vy.subarray(0, nW), omega: water.omega.subarray(0, nW),
+    const ions = Int32Array.from({ length: nIon }, (_, k) => nAu + k);
+    const oIndex = Int32Array.from({ length: nW }, (_, b) => nPoint + 3 * b);
+    const hIndex = Int32Array.from({ length: 2 * nW }, (_, k) => nPoint + 3 * (k >> 1) + 1 + (k & 1));
+    const gold = [...electrodes.left, ...electrodes.right];
+    const groups = {
+        gold, fluid: [...ions, ...oIndex], waters: [...oIndex], ionsAndGold: [...gold, ...ions],
+        left: electrodes.left, right: electrodes.right, back: [...backL, ...backR],
     };
 
-    if (cursorCutoff > height / 2) throw new RangeError('cursorCutoff must not exceed height / 2');
-    for (const t of LJ_TYPES) {
-        if (0.5 * (t.sigma + cursorSigma) * 2 ** (1 / 6) >= cursorCutoff) throw new RangeError('cursorSigma puts the repulsive core beyond cursorCutoff');
-    }
-    const coulomb = longRange ? new EwaldKernel({ cutoff: coulombCutoff, accuracy }) : new DSFKernel({ cutoff: coulombCutoff, alpha: coulombAlpha });
+    const fixes = [];
+    if (electrodeMode !== 'recenter') fixes.push({ style: 'freeze', group: electrodeMode === 'frozen' ? 'gold' : 'back' });
+    const constraints = electrodeMode === 'recenter' ? [{ style: 'recenter', group: 'left' }, { style: 'recenter', group: 'right' }] : [];
+    const t = { temperature: o.temperature, every: o.thermostatEvery };
+    if (!o.custom) fixes.push(...{
+        csvr: () => [{ style: 'temp/csvr', ...t, damp: o.tau, group: 'gold' }, { style: 'temp/csvr', ...t, damp: o.tau, group: 'fluid' }],
+        // gamma 0 is no thermostat
+        langevin: () => [[o.gamma, 'waters'], [o.ionGamma, 'ionsAndGold']].filter(([g]) => g > 0).map(([g, group]) => ({ style: 'langevin', ...t, damp: 1 / g, group })),
+        'csvr/regional': () => [{ style: 'temp/csvr/regional', ...t, damp: o.tau, region: o.region }],
+        'nose-hoover': () => [{ style: 'nvt', ...t, damp: o.tau }],
+    }[o.thermostatKind]());
+    if (longRange) fixes.push({ style: 'efield', field: 0 });
+    const meanX = list => list.reduce((s, i) => s + atoms[i].x, 0) / list.length;
+    if (chargeMode !== 'uniform') fixes.push({
+        style: 'electrode/conp', left: 'left', right: 'right', potential: o.potential, mode: chargeMode, charge: o.electrodeCharge,
+        sites: o.cpmSites, every: o.cpmEvery, selfRadius: o.selfRadius, invertEvery: o.cpmInvertEvery, temperature: o.temperature, thermoTau: o.thermoTau,
+        planeLeft: surfXL - surfGap / 2 - meanX(electrodes.left), planeRight: surfXR + surfGap / 2 - meanX(electrodes.right),
+    });
+
+    const { rOH, angle, mO, mH } = TIP3P, qO = ff.water.qO;
+    const hx = rOH * Math.cos(angle / 2), hy = rOH * Math.sin(angle / 2);
+    const lj = e => ({ epsilon: e.epsilon, sigma: e.sigma });
+    const pair = { cutoff: ljCutoff, coulCutoff: o.coulombCutoff, shellEvery: o.shellEvery, clamp: Math.sqrt(3) };
+    const input = {
+        units: 'real', box: { width, height }, boundary: longRange ? 'p p' : 'f p', timestep: o.dt,
+        ...(o.seed !== undefined && { seed: Math.floor(rng.random() * 2 ** 31) }),
+        forceField: {
+            Au: { mass: ff.Au.mass, ...lj(ff.Au) }, Na: { mass: ff.Na.mass, q: ff.Na.q, ...lj(ff.Na) }, Cl: { mass: ff.Cl.mass, q: ff.Cl.q, ...lj(ff.Cl) },
+            O: { mass: mO, q: qO, ...lj(ff.water) }, H: { mass: mH, q: -qO / 2 }, P: { mass: 1 },
+            pairs: Object.fromEntries(Object.entries(ff.pairs ?? {}).map(([k, p]) => [k, lj(p)])),
+        },
+        atoms, groups, fixes, constraints,
+        rigid: { templates: { water: [{ species: 'O', dx: 0, dy: 0 }, { species: 'H', dx: hx, dy: hy }, { species: 'H', dx: hx, dy: -hy }] }, molecules },
+        pair: longRange ? { style: 'lj/sf/coul/long', ...pair } : { style: 'lj/sf/coul/dsf', ...pair, alpha: o.coulombAlpha },
+        ...(longRange && { kspace: { style: o.coulombKind, accuracy: o.accuracy, ...(o.coulombKind === 'pppm' && { order: o.pppmOrder, ...(o.pppmMesh !== null && { mesh: o.pppmMesh }) }) } }),
+        neighbor: { skin: o.skin },
+        limit: { speed: o.maxSpeed, omega: 0.3 },
+    };
+    const layout = {
+        options: o, nAu, nIon, nWater: nW, cursor, surfXL, surfXR, layerX, electrodes, surfL, surfR, back: groups.back, ions, o: oIndex, h: hIndex,
+    };
+    return { input, layout };
+}
+
+function createWaterSlab(options) {
+    const { input, layout } = waterSlabInput(options);
+    const {
+        width, height, temperature, thermostatKind, gamma, auLayers, latticeA, longRange, electrodeMode, charge, ionBin, waterBin, window,
+        cursorSigma, cursorEpsilon, cursorCharge, cursorCutoff, cursorGrowSteps, start, healSteps, thermostatEvery, ff, LJ_TYPES, charges, custom,
+    } = layout.options;
+    const { nAu, nIon, nWater: nW, cursor: cur, surfXL, surfXR, layerX, electrodes, surfL, surfR, o: oIndex, h: hIndex } = layout;
+    const nPoint = nAu + nIon + 1;
+    const sim = createSystem(input);
+    const store = sim.store, rng = sim.rng;
+    const find = (...types) => sim.forces.find(f => types.some(T => f instanceof T)) ?? null;
+    const pairs = find(PackedPairForce), cpm = find(ConstantPotential), kspace = find(EwaldForce, PPPMForce), field = find(FiniteFieldForce);
+    const coulomb = pairs.k;
+    // Every gold atom stays in the Coulomb lists: setCharge charges the surface after the lists are built.
+    for (let i = 0; i < nAu; i++) pairs.alwaysCharged[i] = 1;
+    sim.refresh();
+    const water = sim.sets.find(s => s instanceof RigidBodySet) ?? null;
+    const M = water?.bodyMass ?? 0, Iz = water?.bodyInertia ?? 0;
+    const view = k => (water ? water[k].subarray(0, nW) : new Float64Array(0));
+    const body = {
+        count: nW, mass: M, inertia: Iz, o: oIndex, h: hIndex,
+        x: view('x'), y: view('y'), theta: view('theta'), vx: view('vx'), vy: view('vy'), omega: view('omega'),
+    };
+
     const cursorKernel = longRange ? new EwaldKernel({ cutoff: cursorCutoff, alpha: coulomb.alpha }) : new DSFKernel({ cutoff: cursorCutoff });
     coulomb.probeKernel = cursorKernel;
-    const kspace = !longRange ? null : coulombKind === 'ewald'
-        ? new EwaldForce({ kernel: coulomb, accuracy })
-        : new PPPMForce({ kernel: coulomb, accuracy, order: pppmOrder, mesh: pppmMesh });
-    // The left gold half sits one box width on (image flag 1), so the field's sawtooth lies inside the gold; image
-    // flags then keep every charge's x unwrapped and the field energy continuous.
-    if (longRange) for (const i of electrodes.left) store.imageX[i] = 1;
-    const field = longRange ? new FiniteFieldForce() : null;
-    const pairs = new PackedPairForce({
-        kernel: coulomb, ljCutoff, skin, shellEvery, ljType, ljTypes: LJ_TYPES, ljPairs, molId, alwaysCharged, anchored,
-    });
-    const meanX = list => list.reduce((t, i) => t + store.x[i], 0) / list.length;
-    const cpm = chargeMode !== 'uniform'
-        ? new ConstantPotential({
-            coulomb, left: electrodes.left, right: electrodes.right, potential, every: cpmEvery, sites: cpmSites, selfRadius, invertEvery: cpmInvertEvery,
-            mode: chargeMode, charge: electrodeCharge, temperature, thermoTau, rng, kspace, field,
-            planeLeft: surfXL - surfGap / 2 - meanX(electrodes.left),
-            planeRight: surfXR + surfGap / 2 - meanX(electrodes.right),
-        })
-        : null;
-
     const profiles = {
         ions: new RollingProfile({
             width, bin: ionBin, window, groups: ['Na', 'Cl'],
@@ -6768,7 +6986,7 @@ function createWaterSlab({
     const chargeSamples = new Float64Array(window), fieldSamples = new Float64Array(window);
     let chargeSampled = 0, potentialTable = null;
 
-    const ionSlots = Int32Array.from({ length: nIon }, (_, k) => nAu + k);
+    const ionSlots = layout.ions;
     const ionsOf = sp => ionSlots.filter(i => store.species[i] === sp);
     const gold = Int32Array.from([...electrodes.left, ...electrodes.right]);
     const indices = { Au: gold, Na: ionsOf('Na'), Cl: ionsOf('Cl'), O: oIndex, H: hIndex };
@@ -6779,10 +6997,9 @@ function createWaterSlab({
     const bump = () => sim.ledger.bump();
     const { x, y, vx, vy, mass, fixed } = store;
 
-    const modes = electrodeModes({ sim, store, electrodes, back: [...backL, ...backR], anchored });
+    const modes = electrodeModes({ sim, store, electrodes, back: layout.back, anchored: pairs.anchored, constraints: sim.constraints.filter(c => c instanceof GroupRecenter) });
     const setElectrodeMode = mode => {
         bump();
-        // Under long range the two halves are one slab joined through the x boundary; recentering each would fold gold across it.
         if (longRange && mode === 'recenter') throw new RangeError("electrodeMode 'recenter' is not available with a long-range coulomb; use 'anchored' or 'frozen'");
         modes.set(mode);
         pairs.invalidate();
@@ -6791,34 +7008,19 @@ function createWaterSlab({
     // The cursor is a kinematic site; under long range it is also a charge the k-space solver and the field see
     // (its probe), whose push from them is taken off the cursor's own force.
     const site = new KinematicSite({
-        index: cur, cutoff: cursorCutoff, sigma: cursorSigma, epsilon: cursorEpsilon, types: LJ_TYPES, ljType, kernel: cursorKernel,
+        index: cur, cutoff: cursorCutoff, sigma: cursorSigma, epsilon: cursorEpsilon, types: LJ_TYPES, ljType: pairs.ljType, kernel: cursorKernel,
         charge: cursorCharge, growSteps: cursorGrowSteps, minR2: 3,
         onActivate: s => { coulomb.probe = s.probe; if (field) field.probe = s.probe; cpm?.invalidate(); },
         onDeactivate: () => { coulomb.probe = null; if (field) field.probe = null; cpm?.invalidate(); },
     });
     if (kspace) site.extraForce = site.probe;
 
-    // Forces in the order the water slab has always applied them, then setBias's function
-    if (cpm) sim.addForce(cpm);
-    sim.addForce(pairs);
-    if (kspace) sim.addForce(kspace).addForce(field);
+    // After the input's forces (electrodes, pairs, k-space, field), then setBias's function
     sim.addForce(site);
     let bias = null;
     sim.hooks.postForce.push(() => { if (bias) bias(store, sim); });
 
-    const fluid = [...ionSlots, ...oIndex];
-    sim.addGroup('gold', gold);
-    sim.addGroup('fluid', fluid);
-    sim.addGroup('waters', oIndex);
-    sim.addGroup('ionsAndGold', [...gold, ...ionSlots]);
-    const scope = { temperature, every: thermostatEvery, rng };
-    const thermostats = custom ? [thermostatKind].flat() : {
-        csvr: () => [new CSVRThermostat({ ...scope, tau, group: 'gold' }), new CSVRThermostat({ ...scope, tau, group: 'fluid' })],
-        langevin: () => [new LangevinThermostat({ ...scope, gamma, group: 'waters' }), new LangevinThermostat({ ...scope, gamma: ionGamma, group: 'ionsAndGold' })],
-        'csvr/regional': () => [new RegionalCSVRThermostat({ ...scope, tau, region })],
-        'nose-hoover': () => [new NoseHooverChainThermostat({ ...scope, tau })],
-    }[thermostatKind]();
-    for (const t of thermostats) sim.addThermostat(t);
+    if (custom) for (const t of [thermostatKind].flat()) sim.addThermostat(t);
 
     const { setCharge, setPotential, setElectrodeCharge, setCpmSites } = electrodeCharges({ sim, store, cpm, surfL, surfR, onChange: bump });
     let currentTemperature = temperature;
@@ -6844,10 +7046,10 @@ function createWaterSlab({
     // Pair energy, the electrode self and potentiostat terms, and the cursor's interaction with every site.
     const potentialEnergy = () => {
         const e = pairs.potentialEnergy(store, sim);
-        let u = e.coulomb + e.lj + (cpm ? cpm.energy(store) : 0) + site.potentialEnergy(store, sim);
+        let u = e.coulomb + e.lj + (cpm ? cpm.potentialEnergy(store) : 0) + site.potentialEnergy(store, sim);
         if (kspace) {
             const k = kspace.potentialEnergy(store, sim);
-            u += k.reciprocal + k.self + k.background + field.energy(store, sim);
+            u += k.reciprocal + k.self + k.background + field.potentialEnergy(store, sim);
         }
         return u;
     };
@@ -6862,33 +7064,14 @@ function createWaterSlab({
     setElectrodeMode(electrodeMode);
     if (!cpm) setCharge(charge);
     initVelocities();
-    water.afterDrift(sim);
+    water?.afterDrift(sim);
     if (cpm) cpm.update(store, sim);
     sim.computeForces();
-    water.afterKick(sim);
+    water?.afterKick(sim);
 
     // Relaxes with a strong Langevin thermostat on everything, a short step and tight speed caps, restoring the
     // thermostats, step, caps and clock afterwards.
-    const relax = (steps = 3000) => {
-        bump();
-        const saved = { thermostats: sim.thermostats, dt: sim.dt, maxSpeed: sim.maxSpeed, maxOmega: water.maxOmega, timeFs: sim.timeFs };
-        const strong = new LangevinThermostat({ temperature: currentTemperature, gamma: 0.1, every: thermostatEvery, rng });
-        sim.thermostats = [strong];
-        sim.dt = 0.5;
-        sim.maxSpeed = 0.02;
-        water.maxOmega = 0.1;
-        try {
-            for (let k = 0; k < steps; k++) sim.step();
-        } finally {
-            sim.thermostats = saved.thermostats;
-            sim.ledger.retire(strong);
-            sim.dt = saved.dt;
-            sim.maxSpeed = saved.maxSpeed;
-            water.maxOmega = saved.maxOmega;
-            sim.timeFs = saved.timeFs;
-        }
-        stats.speedCaps = stats.omegaCaps = stats.bodyResets = 0;
-    };
+    const relax = (steps = 3000) => { sim.relax({ steps, temperature: currentTemperature, every: thermostatEvery }); };
 
     const step = () => sim.step();
 
@@ -6898,7 +7081,7 @@ function createWaterSlab({
         if (steps > 0) {
             relax(steps);
             initVelocities();
-            water.afterKick(sim);
+            water?.afterKick(sim);
         }
     }
 
@@ -6909,7 +7092,7 @@ function createWaterSlab({
             const e = 0.5 * mass[i] * (vx[i] * vx[i] + vy[i] * vy[i]);
             if (i < nAu) { gold += e; nGold++; } else ions += e;
         }
-        const { vx: bvx, vy: bvy, omega: om } = water;
+        const { vx: bvx, vy: bvy, omega: om } = body;
         for (let b = 0; b < nW; b++) {
             trans += 0.5 * M * (bvx[b] * bvx[b] + bvy[b] * bvy[b]);
             rot += 0.5 * Iz * om[b] * om[b];
@@ -6923,12 +7106,12 @@ function createWaterSlab({
     });
 
     return {
-        sim, store, coulomb, pairs, cpm, thermostat: sim.thermostats[0], profiles, stats, forceField: ff,
+        sim, store, coulomb, pairs, cpm, thermostat: sim.thermostats[0] ?? null, profiles, stats, forceField: ff,
         state: {
             get thermostat() { return custom ? 'custom' : thermostatKind; },
             get gamma() { return gamma; },
-            get maxOmega() { return water.maxOmega; },
-            set maxOmega(v) { water.maxOmega = v; },
+            get maxOmega() { return water?.maxOmega ?? 0.3; },
+            set maxOmega(v) { if (water) water.maxOmega = v; },
         },
         water: body, electrodes, cursor: {
             index: cur, sigma: cursorSigma,
@@ -7110,15 +7293,7 @@ function createElectrodeSlab(options = {}) {
         setCpmSites,
         setElectrodeMode,
         setProbe(p) { coulomb.probe = p; },
-        relax(steps = 500) {
-            const timeFs = sim.timeFs;
-            sim.ledger.bump();
-            try {
-                relaxWith([[sim, 'dt', 0.5], [thermostat, 'gamma', 0.2], [sim, 'maxSpeed', 0.05]], steps, () => sim.step());
-            } finally {
-                sim.timeFs = timeFs;
-            }
-        },
+        relax(steps = 500) { sim.relax({ steps, gamma: 0.2, maxSpeed: 0.05 }); },
         sample() {
             profiles.ions.sample(store);
             profiles.water.sample(store);
@@ -8650,4 +8825,4 @@ function mount(canvas, {
     };
 }
 
-export { AU_ION_2D, AU_ION_3D, AbsorbingBoundary, AndersenThermostat, AtomSet, AttractorForce, BAOABIntegrator, BerendsenThermostat, BondedForce, BoundaryForce, BuckinghamForce, COULOMB_K, CSVRThermostat, CanvasRenderer, CellGrid, Channel, ConstantPotential, Constraint, CoulombPairForce, DSFKernel, ELECTRODE_FF, EnergyLedger, EwaldForce, EwaldKernel, FENEBondForce, FORCE_CONV, FiniteFieldForce, FlockForce, Force, GravityForce, Group, GroupRecenter, HarmonicAngleForce, HarmonicBondForce, IntegrableSet, Integrator, IsingModel, KB, KCAL_PER_VOLT, KinematicSite, LATTICE_THEME, LJForce, LangevinThermostat, Lattice, LatticeGasModel, LatticeModel, LatticeSimulation, MeanSquaredDisplacement, MorseForce, MouseForce, MouseLJForce, NoseHooverChainThermostat, PPPMForce, PackedPairForce, PairForce, ParticleStore, PeriodicBoundary, PottsModel, RadialDistribution, RattleConstraint, ReflectiveBoundary, RegionalCSVRThermostat, RepulsionForce, RigidBodySet, RollingProfile, ScreenedCoulomb2DForce, Simulation, SimulationClock, SlabBoundary, SoftForce, SpecialPairs, SpringForce, TIP3P, Thermostat, UNIT_STYLES, VelocityVerletIntegrator, VortexForce, WATER_SLAB_FF, WATER_SLAB_SIZES, WATER_SLAB_THEME, YukawaForce, createElectrodeSlab, createLattice, createLatticeRenderer, createScene as createLatticeScene, createRng, createSystem, createUnits, createWaterSlab, createWaterSlabRenderer, glauber, harmonicRestraint, honeycombLattice, kawasaki, metropolis, mount, potentialProfile, registerAngleStyle, registerBondStyle, registerFixStyle, registerLatticeStyle, registerModelStyle, registerPairStyle, registerSweepStyle, relaxGoldSlab, squareLattice, swendsenWang, triangularLattice, layout as waterSlabLayout, wham, wolff, yAveragedKernel };
+export { AU_ION_2D, AU_ION_3D, AbsorbingBoundary, AndersenThermostat, AtomSet, AttractorForce, BAOABIntegrator, BerendsenThermostat, BondedForce, BoundaryForce, BuckinghamForce, COULOMB_K, CSVRThermostat, CanvasRenderer, CellGrid, Channel, ConstantPotential, Constraint, CoulombPairForce, DSFKernel, ELECTRODE_FF, EnergyLedger, EwaldForce, EwaldKernel, FENEBondForce, FORCE_CONV, FiniteFieldForce, FlockForce, Force, GravityForce, Group, GroupRecenter, HarmonicAngleForce, HarmonicBondForce, IntegrableSet, Integrator, IsingModel, KB, KCAL_PER_VOLT, KinematicSite, LATTICE_THEME, LJForce, LangevinThermostat, Lattice, LatticeGasModel, LatticeModel, LatticeSimulation, MeanSquaredDisplacement, MorseForce, MouseForce, MouseLJForce, NoseHooverChainThermostat, PPPMForce, PackedPairForce, PairForce, ParticleStore, PeriodicBoundary, PottsModel, RadialDistribution, RattleConstraint, ReflectiveBoundary, RegionalCSVRThermostat, RepulsionForce, RigidBodySet, RollingProfile, ScreenedCoulomb2DForce, Simulation, SimulationClock, SlabBoundary, SoftForce, SpecialPairs, SpringForce, TIP3P, Thermostat, UNIT_STYLES, VelocityVerletIntegrator, VortexForce, WATER_SLAB_FF, WATER_SLAB_SIZES, WATER_SLAB_THEME, YukawaForce, createElectrodeSlab, createLattice, createLatticeRenderer, createScene as createLatticeScene, createRng, createSystem, createUnits, createWaterSlab, createWaterSlabRenderer, glauber, harmonicRestraint, honeycombLattice, kawasaki, metropolis, mount, potentialProfile, registerAngleStyle, registerBondStyle, registerFixStyle, registerLatticeStyle, registerModelStyle, registerPairStyle, registerSweepStyle, relaxGoldSlab, squareLattice, swendsenWang, triangularLattice, waterSlabInput, layout as waterSlabLayout, wham, wolff, yAveragedKernel };

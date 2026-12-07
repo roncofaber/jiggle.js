@@ -1,5 +1,26 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+- Breaking: `FiniteFieldForce.energy` and `ConstantPotential.energy` are renamed `potentialEnergy`, so `sim.energy()` includes them.
+- Breaking: the water slab is built by `createSystem` from `waterSlabInput(options)`; each water's sites are stored together (O, H, H), so its trajectories match the old scene statistically, not bit for bit, and its `thermostat` member is `null` when `'langevin'` has `gamma` and `ionGamma` 0.
+- `createSystem` thermostat fixes accept `temperature: 0`.
+
+### Added
+- `waterSlabInput(options)`, the water slab as a `createSystem` input.
+- `sim.relax({ steps, temperature, gamma, every, dt, maxSpeed, maxOmega })`, damped steps that restore everything afterwards; both slab scenes use it.
+- `createSystem` fix styles `freeze`, `efield` and `electrode/conp`, and the constraint style `recenter`.
+- `createSystem` pair styles `lj/sf/coul/dsf` and `lj/sf/coul/long` on the packed pair force, and the top-level `kspace` (`ewald`, `pppm`).
+- `createSystem` atom fields `ix`, `iy` and `q`, and the top-level `limit: { speed, omega }`.
+- `GravityForce.potentialEnergy`.
+- `PackedPairForce` option `clamp`.
+- Fix styles may declare `topology: true` to run before the pair style; pair styles may declare `longRange`; the build context carries `frozen`, `charged`, `molecules`, `weights`, `bonded`, `coulomb`, `kspace` and `field`.
+
+### Upgrade notes
+- Rename calls to `FiniteFieldForce.energy` and `ConstantPotential.energy` to `potentialEnergy`.
+- Check `scene.thermostat` for `null` when running the water slab without a thermostat.
+
 ## [0.23.0]
 
 ### Changed

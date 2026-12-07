@@ -80,9 +80,10 @@ export function fluidSlots({ xMin, xMax, height, waterDensity, pairsPerWater, rn
 }
 
 // 'anchored' fixes the back layers, 'frozen' all gold, 'recenter' none but holds each electrode's centre of mass
-// with a GroupRecenter constraint added to sim. anchored, when given, flags the fixed gold for the pair force.
-export function electrodeModes({ sim, store, electrodes, back, anchored = null }) {
-    let constraints = [];
+// with a GroupRecenter constraint added to sim. anchored, when given, flags the fixed gold for the pair force;
+// constraints are recenter constraints already in sim that set() replaces.
+export function electrodeModes({ sim, store, electrodes, back, anchored = null, constraints: initial = [] }) {
+    let constraints = [...initial];
     const gold = [...electrodes.left, ...electrodes.right];
     return {
         get constraints() { return constraints; },

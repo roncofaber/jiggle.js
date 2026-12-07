@@ -7,7 +7,7 @@ import { ELECTRODE_FF } from '../src/scenes/forcefields.js';
 import { readFileSync } from 'node:fs';
 import { runStatistics, summarize, file as statisticsFile, THERMOSTATS as STAT_THERMOSTATS } from './fixtures/golden/statistics.mjs';
 import { CSVRThermostat, LangevinThermostat, BerendsenThermostat } from '../src/index.js';
-import { createSystem } from '../src/index.js';
+import { createSystem, waterSlabInput } from '../src/index.js';
 import { slabAsInput } from './fixtures/slabAsInput.mjs';
 
 const BOX = { width: 70, height: 34 };
@@ -647,4 +647,15 @@ test('lj/sf/coul/dsf on the water slab\'s atoms gives the scene\'s forces and en
     const e = f => { const u = f.potentialEnergy(f === pairs ? sim.store : scene.store, f === pairs ? sim : scene.sim); return u.coulomb + u.lj; };
     const e0 = e(scene.pairs);
     assert.ok(Math.abs(e(pairs) - e0) < 1e-9 * Math.abs(e0), `energy ${e(pairs)} vs ${e0}`);
+});
+
+test('the water slab is built from its createSystem input', () => {
+    const options = { width: 70, height: 34, seed: 3 };
+    const { input } = waterSlabInput(options);
+    const sim = createSystem(input), scene = createWaterSlab(options);
+    const counts = s => { const c = {}; for (let i = 0; i < s.count; i++) c[s.species[i]] = (c[s.species[i]] ?? 0) + 1; return c; };
+    assert.equal(scene.store.count, sim.store.count);
+    assert.deepEqual(counts(scene.store), counts(sim.store));
+    assert.deepEqual(scene.sim.forces.map(f => f.constructor.name), [...sim.forces.map(f => f.constructor.name), 'KinematicSite']);
+    assert.ok(createWaterSlab({ ...options, temperature: 0 }).sim.thermostats.every(t => t.temperature === 0));
 });
