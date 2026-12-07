@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-07
+
 ### Changed
 - Breaking: `CanvasRenderer` draws a look description (marks, selections, encodings) on WebGL2, or on the 2D canvas where WebGL2 is missing or software-rendered; its old options, `viewX`, `viewY`, callbacks and mouse links are removed, and `render` takes the simulation.
 - Breaking: `createWaterSlabRenderer`, `WATER_SLAB_THEME`, `createLatticeRenderer` and `LATTICE_THEME` are removed; the scenes draw with `CanvasRenderer` and `waterSlabLook` or `latticeLook`.
