@@ -19,6 +19,8 @@ export class ParticleStore {
         this.imageY  = new Int32Array(capacity);
         this.body    = new Int32Array(capacity).fill(-1);   // the rigid body an atom belongs to, -1 for none
         this.kinematic = new Uint8Array(capacity);          // moved by code (KinematicSite), never integrated
+        this.id      = new Int32Array(capacity);            // stable atom id, kept through swap-removal
+        this.nextId  = 0;
         this.species = new Array(capacity).fill('');
         this.properties = {};
         this._props     = [];
@@ -54,6 +56,7 @@ export class ParticleStore {
         this.imageY  = grow(this.imageY);
         this.body    = grow(this.body);
         this.kinematic = grow(this.kinematic);
+        this.id      = grow(this.id);
         for (const { name } of this._props) this.properties[name] = grow(this.properties[name]);
         this.species.length = cap2;
         this.species.fill('', this._cap);
@@ -78,6 +81,7 @@ export class ParticleStore {
         this.imageY[i]  = 0;
         this.body[i]    = -1;
         this.kinematic[i] = 0;
+        this.id[i]      = this.nextId++;
         this.species[i] = species;
         for (const { name, value } of this._props) this.properties[name][i] = descriptor[name] ?? value;
         return i;
@@ -101,6 +105,7 @@ export class ParticleStore {
         this.imageY[i]  = this.imageY[last];
         this.body[i]    = this.body[last];
         this.kinematic[i] = this.kinematic[last];
+        this.id[i]      = this.id[last];
         this.species[i] = this.species[last];
         for (const { name } of this._props) this.properties[name][i] = this.properties[name][last];
     }

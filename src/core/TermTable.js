@@ -1,0 +1,81 @@
+// Bonded terms of one kind (bonds: arity 2, angles: arity 3 with the vertex in the middle) as flat typed arrays,
+// with per-atom incidence. Holds type indices only; coefficients live with the force field.
+export class TermTable {
+    constructor({ kind, arity }) {
+        if (arity !== 2 && arity !== 3) throw new RangeError(`TermTable: arity must be 2 or 3, got ${arity}`);
+        this.kind    = kind;
+        this.arity   = arity;
+        this.count   = 0;
+        this.version = 0;
+        this.atoms   = new Int32Array(64 * arity);
+        this.type    = new Int32Array(64);
+        this._inc    = [];
+    }
+
+    add(type, atoms) {
+        const n = this.arity;
+        if (atoms.length !== n) throw new RangeError(`TermTable '${this.kind}': expected ${n} atoms, got ${atoms.length}`);
+        if (this.count * n >= this.atoms.length) {
+            const a = new Int32Array(this.atoms.length * 2); a.set(this.atoms); this.atoms = a;
+            const t = new Int32Array(this.type.length * 2);  t.set(this.type);  this.type  = t;
+        }
+        const t = this.count++;
+        this.type[t] = type;
+        for (let k = 0; k < n; k++) { this.atoms[t * n + k] = atoms[k]; this._list(atoms[k]).push(t); }
+        this.version++;
+        return t;
+    }
+
+    _list(i) { return this._inc[i] ??= []; }
+
+    _unlink(i, t) {
+        const l = this._inc[i], at = l.indexOf(t);
+        l[at] = l[l.length - 1];
+        l.pop();
+    }
+
+    removeAt(t) {
+        const n = this.arity, last = --this.count;
+        for (let k = 0; k < n; k++) this._unlink(this.atoms[t * n + k], t);
+        if (t !== last) {
+            for (let k = 0; k < n; k++) {
+                const a = this.atoms[last * n + k];
+                this.atoms[t * n + k] = a;
+                this._inc[a][this._inc[a].indexOf(last)] = t;
+            }
+            this.type[t] = this.type[last];
+        }
+        this.version++;
+    }
+
+    find(atoms) {
+        const n = this.arity, A = this.atoms;
+        for (const t of this._inc[atoms[0]] ?? []) {
+            const o = t * n;
+            if (n === 2 ? (A[o] === atoms[0] && A[o + 1] === atoms[1]) || (A[o] === atoms[1] && A[o + 1] === atoms[0])
+                        : A[o + 1] === atoms[1] && ((A[o] === atoms[0] && A[o + 2] === atoms[2]) || (A[o] === atoms[2] && A[o + 2] === atoms[0]))) return t;
+        }
+        return -1;
+    }
+
+    termsOf(i) { return (this._inc[i] ?? []).slice(); }
+
+    // Atom index `from` becomes `to`; atom `to` must have no terms left.
+    renumber(from, to) {
+        const l = this._inc[from];
+        if (!l) return;
+        for (const t of l) for (let k = 0; k < this.arity; k++) if (this.atoms[t * this.arity + k] === from) this.atoms[t * this.arity + k] = to;
+        this._inc[to] = l;
+        this._inc[from] = [];
+        this.version++;
+    }
+
+    removeAtom(i) {
+        const out = [], n = this.arity;
+        for (const t of this.termsOf(i)) out.push({ type: this.type[t], atoms: Array.from(this.atoms.subarray(t * n, t * n + n)) });
+        // indices shift under swap-removal, so re-query until the atom is clear
+        let l;
+        while ((l = this._inc[i]) && l.length) this.removeAt(l[0]);
+        return out;
+    }
+}
