@@ -12,7 +12,7 @@ import { ConstantPotential } from '../src/fix/ConstantPotential.js';
 import { KB } from '../src/utils/units.js';
 import { reciprocalPairTable } from '../src/kspace/ewald2d.js';
 import { fft2d } from '../src/utils/fft.js';
-import { Simulation, PeriodicBoundary, createRng } from '../src/index.js';
+import { Simulation, PeriodicBoundary, SpecialPairs, createRng } from '../src/index.js';
 
 const rel = (a, b) => Math.abs(a - b) / Math.abs(b);
 
@@ -208,6 +208,13 @@ test('PackedPairForce matches CoulombPairForce with periodic x and exclusions', 
     const f1 = kspaceForces(packed, store, sim), f2 = kspaceForces(ref, store, sim);
     const fmax = Math.max(...f2.fx.map(Math.abs), ...f2.fy.map(Math.abs));
     for (let i = 0; i < n; i++) assert.ok(Math.abs(f1.fx[i] - f2.fx[i]) < 1e-9 * fmax && Math.abs(f1.fy[i] - f2.fy[i]) < 1e-9 * fmax, `force ${i}`);
+});
+
+test('CoulombPairForce corrects a special pair of coul weight 0 as an exclusion, whatever its lj weight', () => {
+    const { sim, store } = chargedBox({ width: 23, height: 31, n: 12, seed: 3 });
+    const kernel = new EwaldKernel({ cutoff: 10 }), special = new SpecialPairs(store.count, [[0, 1], [2, 3], [4, 5]]);
+    const energy = lj => new CoulombPairForce({ kernel }).setSpecial(special, { coul: [0, 0, 0], lj }).potentialEnergy(store, sim);
+    assert.equal(energy([1, 1, 1]), energy([0, 0, 0]));
 });
 
 test('PackedPairForce rejects a periodic box too narrow for its cells', () => {

@@ -2,10 +2,14 @@ import { TermTable }    from './TermTable.js';
 import { SpecialPairs, specialRow } from './SpecialPairs.js';
 import { rejectUnknown } from '../utils/validate.js';
 import { RigidBodySet } from '../integrate/RigidBodySet.js';
-import { ConstantPotential } from '../fix/ConstantPotential.js';
+import { jointly } from '../constrain/Constraint.js';
 import { FORCE_CONV } from '../utils/units.js';
 
 const SPECIES_UNITS = { mass: 'mass', q: 'charge' };
+const DEFAULT_RADIUS = 1; // Å, for drawing and placement when the pair style has no sigma
+
+// The drawn radius of an atom of a species (internal units): half its sigma, or the default.
+export const speciesRadius = sp => (Number.isFinite(sp.sigma) ? sp.sigma / 2 : DEFAULT_RADIUS);
 const POSE_UNITS    = { x: 'length', y: 'length', theta: null, vx: 'velocity', vy: 'velocity', omega: 'frequency' };
 
 // The simulation's bonded terms, rigid membership and special pairs. Special levels are kept as per-atom rows
@@ -14,11 +18,11 @@ export class Topology {
     constructor(sim) {
         this.sim            = sim;
         this.tables         = { bond: new TermTable({ kind: 'bond', arity: 2 }), angle: new TermTable({ kind: 'angle', arity: 3 }) };
-        this.weights        = { lj: [0, 0, 0], coul: [0, 0, 0] };
         this.version        = 0;
         this.specialVersion = 0;
         this.speciesVersion = 0;
         this._styles        = { bond: null, angle: null, pair: null };
+        this._listed        = { bond: null, angle: null };
         this._types         = { bond: { names: [], index: new Map(), rows: [] }, angle: { names: [], index: new Map(), rows: [] } };
         this._species       = new Map();
         this._tx            = null;
@@ -30,6 +34,24 @@ export class Topology {
         this._rigidAtoms    = 0;
         this._snapshot      = null;
         this._compiled      = { version: -1, count: -1 };
+        this.weights        = { lj: [0, 0, 0], coul: [0, 0, 0] };
+    }
+
+    // The special weights { lj, coul } of levels 1 to 3, checked and frozen when set; a change advances specialVersion,
+    // so that the forces that cache them (PackedPairForce) read them again.
+    get weights() { return this._weights; }
+
+    set weights(w) {
+        const where = 'topology.weights';
+        if (!w || typeof w !== 'object') throw new RangeError(`${where}: must be { lj, coul }`);
+        rejectUnknown(where, w, ['lj', 'coul']);
+        const next = Object.freeze({
+            lj: Object.freeze([...SpecialPairs.checkWeights(`${where} lj`, w.lj)]),
+            coul: Object.freeze([...SpecialPairs.checkWeights(`${where} coul`, w.coul)]),
+        });
+        if (this.tables.bond.count) this._canWeight(where, false, next);
+        this._weights = next;
+        this.specialVersion++;
     }
 
     special() {
@@ -151,10 +173,19 @@ export class Topology {
         return () => forces.forEach((f, k) => f.adoptTypes(made[k]));
     }
 
+    // A bonded force a createSystem style built from its list of terms rather than on the topology (force.topology): it
+    // would not see terms added or removed, so the commands refuse them.
+    _keepsList(kind, style, force) { this._listed[kind] = { style, force: force.constructor.name }; }
+
+    _refuseListed(where, kind) {
+        const l = this._listed[kind];
+        if (l) throw new RangeError(`${where}: ${kind} style '${l.style}' made a ${l.force} that keeps its own list of ${kind}s, so ${kind}s cannot change during a run`);
+    }
+
     // Bonded pairs and pairs within a rigid body need special levels, which a pair force without setSpecial ignores.
-    _canWeight(where, rigid) {
+    _canWeight(where, rigid, weights = this.weights) {
         const f = this._pair?.forces.find(force => typeof force.setSpecial !== 'function');
-        if (!f || (!rigid && [...this.weights.lj, ...this.weights.coul].every(w => w === 1))) return;
+        if (!f || (!rigid && [...weights.lj, ...weights.coul].every(w => w === 1))) return;
         throw new RangeError(`${where}: pair style '${this._pair.style}' made a ${f.constructor.name} without setSpecial, so it cannot ${rigid ? 'leave out pairs within a rigid body' : 'weight bonded pairs'}`);
     }
 
@@ -201,6 +232,7 @@ export class Topology {
 
     _removeAtomTerms(i) {
         if (this._rigid[i]) throw new RangeError(`topology: cannot remove atom ${i}, a member of a rigid body; dissolve the body first`);
+        for (const [kind, table] of Object.entries(this.tables)) if (table.termsOf(i).length) this._refuseListed('topology', kind);
         this._syncIds();
         let removed = false;
         for (const [kind, table] of Object.entries(this.tables)) {
@@ -300,17 +332,21 @@ class Transaction {
         this._undo = [];
         this._open = true;
         this._atomsChanged = false;
-        this._solvers = sim.forces.filter(f => f instanceof ConstantPotential && f.enabled !== false);
+        // Solvers of charges the other forces read (ConstantPotential): forces with resolve(store, sim) and gold.
+        this._solvers = sim.forces.filter(f => typeof f.resolve === 'function' && f.enabled !== false);
         this._electrodes = this._solvers.map(s => ({ charge: Float64Array.from(s.gold, i => charge[i]), field: s.field?.field }));
+        this._states = energy ? this._solvers.map(s => s.saveState?.() ?? null) : null;
+        this._forces = { stale: sim._forcesStale, evaluations: sim._forceEvaluations };
         this._before = energy ? this._energy(true) : null;
     }
 
-    // Potential energy with the electrode charges solved for the current topology, and total energy (kinetic plus
-    // potential) before that solve, so that the ledger also takes in a jump of the solve itself; kcal/mol.
+    // Potential energy with the electrode charges solved for the current topology, and total energy (kinetic, potential
+    // and the thermostat reservoirs) before that solve, so that the ledger also takes in a jump of the solve itself;
+    // kcal/mol.
     _energy(solve) {
         const sim = this._top.sim, kinetic = sim.kineticEnergy() / FORCE_CONV;
         let potential = sim._potentialEnergy();
-        const total = kinetic + potential;
+        const total = kinetic + potential + sim.ledger.reservoir(sim.thermostats);
         if (solve && this._solvers.length) {
             for (const s of this._solvers) s.resolve(sim.store, sim);
             sim._forcesStale = true;
@@ -339,6 +375,7 @@ class Transaction {
     _add(command, kind, type, atoms, exists) {
         const where = this._where(command), top = this._top;
         this._atoms(where, atoms);
+        top._refuseListed(where, kind);
         const typeIndex = this._type(where, kind, type);
         if (top.tables[kind].find(atoms) >= 0) throw new RangeError(`${where}: ${exists}`);
         const body = this._body(atoms[0]);
@@ -363,6 +400,7 @@ class Transaction {
     _remove(command, kind, atoms, missing) {
         const where = this._where(command), top = this._top, table = top.tables[kind], n = table.arity;
         this._atoms(where, atoms);
+        top._refuseListed(where, kind);
         if (table.find(atoms) < 0) throw new RangeError(`${where}: ${missing}`);
         for (let t; (t = table.find(atoms)) >= 0;) {
             const type = table.type[t], stored = Array.from(table.atoms.subarray(t * n, t * n + n));
@@ -384,12 +422,13 @@ class Transaction {
         if (!sp) throw new RangeError(`${where}: unknown species '${name}'; defined: ${[...this._top._species.keys()].join(', ') || 'none'}`);
         const body = this._body(i);
         if (body && sp.mass !== store.mass[i]) throw new RangeError(`${where}: atom ${i} is a member of rigid body ${body.b}, whose mass the new species would change; dissolve the body first`);
-        const old = { species: store.species[i], mass: store.mass[i], charge: store.charge[i] };
+        const old = { species: store.species[i], mass: store.mass[i], charge: store.charge[i], radius: store.radius[i] };
         store.species[i] = name;
         store.mass[i] = sp.mass;
+        store.radius[i] = speciesRadius(sp);
         if (!keepCharge) store.charge[i] = sp.q;
         this._atomsChanged = true;
-        this._undo.push(() => { store.species[i] = old.species; store.mass[i] = old.mass; store.charge[i] = old.charge; });
+        this._undo.push(() => { store.species[i] = old.species; store.mass[i] = old.mass; store.charge[i] = old.charge; store.radius[i] = old.radius; });
         this._changed(true);
     }
 
@@ -397,6 +436,8 @@ class Transaction {
         const where = this._where('setCharge'), sim = this._top.sim, store = sim.store;
         this._atoms(where, [i]);
         if (!Number.isFinite(q)) throw new RangeError(`${where}: charge must be a finite number`);
+        const pair = this._top._pair;
+        if (q !== 0 && pair && !pair.spec.coulomb) throw new RangeError(`${where}: pair style '${pair.style}' has no Coulomb, so atom ${i} cannot be charged`);
         const old = store.charge[i];
         store.charge[i] = sim.units.toInternal('charge', q);
         this._atomsChanged = true;
@@ -504,8 +545,8 @@ class Transaction {
     }
 
     // Without { energy: true } at begin, a new epoch. With it, as dU, and the change of the energy the integrator conserves
-    // (the potential, plus the kinetic energy that mass changes, adopt, dissolve and the projection move) goes to the
-    // ledger's topology term; if the constraints cannot be applied, the commit rolls back.
+    // (the potential, plus the kinetic energy that mass changes, adopt, dissolve and the projection move, and the
+    // Nose-Hoover reservoirs, which follow the degrees of freedom) goes to the ledger's topology term; if the constraints cannot be applied, the commit rolls back.
     commit(...args) {
         const where = this._where('commit');
         this._noArguments(where, args);
@@ -518,7 +559,9 @@ class Transaction {
         this._close();
         if (!this._before) { if (this._undo.length) this._top._committed(); return; }
         if (this._undo.length) this._top._committed({ epoch: false });
-        const after = this._after(), sim = this._top.sim;
+        const sim = this._top.sim;
+        for (const t of sim.thermostats) t.followDof?.(sim);
+        const after = this._after();
         sim.ledger.topology += after.total - this._before.total;
         return { dU: after.dU };
     }
@@ -548,14 +591,14 @@ class Transaction {
         this._noArguments(where, args);
         this._close();
         for (let k = this._undo.length - 1; k >= 0; k--) this._undo[k]();
-        this._restoreElectrodes();
-        // Caches built while the transaction was open saw its edits. No new epoch: the state is the one before begin().
+        const top = this._top, sim = top.sim, invalidated = this._restoreElectrodes();
+        // The forces of the state before begin() still hold unless they were evaluated since. Caches built while the
+        // transaction was open saw its edits. No new epoch: the state is the one before begin().
+        sim._forcesStale = this._forces.stale || invalidated || sim._forceEvaluations !== this._forces.evaluations;
         if (!this._undo.length) return;
-        const top = this._top;
         top.version++;
         if (this._atomsChanged) top.speciesVersion++;
-        top.sim.markTopologyStale();
-        top.sim._forcesStale = true;
+        sim.markTopologyStale();
     }
 
     _noArguments(where, args) {
@@ -567,7 +610,7 @@ class Transaction {
         if (!holonomic.length) return;
         const store = sim.store, keys = ['x', 'y', 'vx', 'vy'], kept = keys.map(k => store[k].slice(0, store.count));
         const put = () => keys.forEach((k, n) => store[k].set(kept[n]));
-        try { for (const c of holonomic) c.project(sim); } catch (e) { put(); throw e; }
+        try { jointly(holonomic, c => c.project(sim)); } catch (e) { put(); throw e; }
         if (keys.every((k, n) => kept[n].every((v, i) => store[k][i] === v))) return;
         sim._forcesStale = true;
         this._undo.push(put);
@@ -578,16 +621,19 @@ class Transaction {
         this._top._tx = null;
     }
 
-    // A solver that ran while the transaction was open (begin({ energy: true }) solves them) solves again at the next
-    // step from the restored charges.
+    // A solver that ran while the transaction was open (begin({ energy: true }) solves them) gets back the state it had
+    // at begin, or without saveState solves again at the next step from the restored charges.
     _restoreElectrodes() {
-        const sim = this._top.sim, charge = sim.store.charge;
+        const charge = this._top.sim.store.charge;
+        let invalidated = false;
         this._solvers.forEach((s, n) => {
-            const kept = this._electrodes[n];
+            const kept = this._electrodes[n], state = this._states?.[n];
             let changed = !!this._before;
             s.gold.forEach((i, a) => { if (charge[i] !== kept.charge[a]) { charge[i] = kept.charge[a]; changed = true; } });
             if (s.field && s.field.field !== kept.field) { s.field.field = kept.field; changed = true; }
-            if (changed) { s.invalidate(); sim._forcesStale = true; }
+            if (state) s.restoreState(state);
+            else if (changed) { s.invalidate(); invalidated = true; }
         });
+        return invalidated;
     }
 }

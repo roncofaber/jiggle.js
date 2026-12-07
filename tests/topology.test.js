@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ParticleStore, TermTable, Simulation, SpecialPairs, createRng, createSystem, registerPairStyle } from '../src/index.js';
+import { ParticleStore, TermTable, Simulation, SpecialPairs, createRng, createSystem, registerPairStyle, registerBondStyle, HarmonicBondForce } from '../src/index.js';
 import { bondStyle, angleStyle, pairStyle } from '../src/input/registry.js';
 import { createUnits } from '../src/utils/units.js';
 
@@ -206,6 +206,11 @@ test('bonded exclusions in lj/sf/coul/dsf match the input-built system', () => {
     for (let i = 0; i < atoms.length; i++) for (let j = i + 1; j <= i + 3 && j < atoms.length; j++) expected -= pairEnergy(createSystem({ ...input, atoms: [atoms[i], atoms[j]], bonds: [] }));
     const got = pairEnergy(a);
     assert.ok(Math.abs(got - expected) <= 1e-9 * Math.abs(expected), `pair energy ${got} vs ${expected}`);
+    // Weights are checked when set, frozen, and checked again by the force that needs 0 or 1.
+    assert.throws(() => { a.topology.weights = { lj: [0, 0, 2], coul: [0, 0, 0] }; }, /^RangeError: topology\.weights lj: special weights must be three numbers from 0 to 1/);
+    assert.throws(() => { a.topology.weights.lj[0] = 1; }, TypeError);
+    a.topology.weights = { lj: [0, 0, 0.5], coul: [0, 0, 0.5] };
+    assert.throws(() => a.energy(), /^RangeError: PackedPairForce: special lj weights must be 0 or 1/);
 });
 
 test('a bond or angle inside one rigid body is refused', () => {
@@ -296,7 +301,7 @@ test('commands act at once: the energy inside a transaction and the species vers
     assert.ok(top.speciesVersion > version, 'a committed charge change advances speciesVersion');
 });
 
-test('a pair style whose forces cannot weight bonded pairs refuses a bond added at runtime', () => {
+test('a pair style refuses the runtime edits its forces cannot take: bonds without setSpecial, charges without Coulomb', () => {
     class Plain { apply() {} }
     registerPairStyle('test/plain', { keys: {}, make: () => new Plain() }, { replace: true });
     const sim = createSystem({
@@ -305,10 +310,21 @@ test('a pair style whose forces cannot weight bonded pairs refuses a bond added 
     });
     assert.throws(() => sim.topology.addBond('b', 0, 1), /^RangeError: topology\.addBond: pair style 'test\/plain' made a Plain without setSpecial, so it cannot weight bonded pairs/);
     assert.equal(sim.topology.has('bond', 0, 1), false);
+    assert.throws(() => sim.topology.setCharge(0, 0.5), /^RangeError: topology\.setCharge: pair style 'test\/plain' has no Coulomb, so atom 0 cannot be charged/);
+    sim.topology.setCharge(0, 0);
+
+    registerBondStyle('test/list', { coeffs: { K: 'energy/length^2', r0: 'length' }, make: (params, { bonds }) => new HarmonicBondForce({ bonds }) }, { replace: true });
+    const listed = createSystem({
+        box: { width: 30, height: 30 }, forceField: { A: { mass: 12, epsilon: 0.1, sigma: 1 }, bonds: { b: { K: 1, r0: 1 } } },
+        atoms: [{ species: 'A', x: 10, y: 10 }, { species: 'A', x: 11, y: 10 }, { species: 'A', x: 12, y: 10 }], pair: { style: 'lj/cut', cutoff: 8 },
+        bond: { style: 'test/list' }, bonds: [['b', 0, 1]],
+    });
+    assert.throws(() => listed.topology.addBond('b', 1, 2), /^RangeError: topology\.addBond: bond style 'test\/list' made a HarmonicBondForce that keeps its own list of bonds, so bonds cannot change during a run/);
+    assert.throws(() => listed.topology.removeBond(0, 1), /keeps its own list of bonds/);
 });
 
 // Two gold electrodes (left x = 2, 5; right x = 35, 38) at a potential difference of 2 V, and four ions between them.
-const CELL = (extra = {}) => {
+const CELL = (extra = {}, fix = {}) => {
     const atoms = [], left = [], right = [];
     for (const [x, side] of [[2, left], [5, left], [35, right], [38, right]]) {
         for (let r = 0; r < 8; r++) { side.push(atoms.length); atoms.push({ species: 'Au', x, y: 3 * r + (x === 5 || x === 35 ? 1.5 : 0) }); }
@@ -317,8 +333,8 @@ const CELL = (extra = {}) => {
     return createSystem({
         box: { width: 40, height: 24 }, boundary: 'f p', seed: 1, ...extra,
         forceField: { Au: { mass: 197, epsilon: 0.5, sigma: 2.6 }, Na: { mass: 23, q: 1, epsilon: 0.1, sigma: 2.4 }, Cl: { mass: 35.5, q: -1, epsilon: 0.1, sigma: 4 }, ...extra.forceField },
-        atoms, groups: { left, right }, pair: { style: 'lj/sf/coul/dsf', cutoff: 6 },
-        fixes: [{ style: 'electrode/conp', left: 'left', right: 'right', potential: 2, planeLeft: 0, planeRight: 0 }],
+        atoms, groups: { left, right }, pair: extra.pair ?? { style: 'lj/sf/coul/dsf', cutoff: 6 },
+        fixes: [{ style: 'electrode/conp', left: 'left', right: 'right', potential: 2, planeLeft: 0, planeRight: 0, ...fix }],
     });
 };
 
@@ -344,6 +360,19 @@ test('dU at constant potential uses re-solved electrode charges, and rollback re
     next.setCharge(33, -0.5);
     next.rollback();
     assert.deepEqual(gold(), stale);
+});
+
+test('a rolled-back energy transaction leaves the thermo-potentiostat stepping as if it never began', () => {
+    // A pair style without neighbor lists, which a rollback rebuilds at other positions than the twin's (round-off).
+    const cell = () => CELL({ velocity: { temperature: 300, seed: 2 }, pair: { style: 'lj/cut/coul/dsf', cutoff: 6 } }, { mode: 'thermo', every: 3 });
+    const a = cell(), b = cell(), n = a.store.count;
+    for (let k = 0; k < 4; k++) { a.step(); b.step(); }
+    const tx = b.topology.begin({ energy: true });
+    tx.setCharge(32, 0.5);
+    tx.dU();
+    tx.rollback();
+    for (let k = 0; k < 6; k++) { a.step(); b.step(); }
+    for (const key of ['x', 'y', 'vx', 'vy', 'charge']) assert.deepEqual([...b.store[key].subarray(0, n)], [...a.store[key].subarray(0, n)], key);
 });
 
 test('dU() reads the change with the transaction open; a rollback after it restores the state bit for bit', () => {
@@ -386,5 +415,20 @@ test('a constrained bond added in an energy commit acts at once and keeps conser
     for (let k = 0; k < 5; k++) sim.step();
     const { x, y } = sim.store;
     assert.ok(Math.abs(Math.hypot(x[1] - x[0], y[1] - y[0]) - 1.5) < 1e-8);
+    assert.ok(Math.abs(sim.energy().conserved - before) < 1e-4, `conserved ${sim.energy().conserved}, before ${before}`);
+});
+
+test('a constrained bond added in an energy commit under Nose-Hoover chains keeps conserved flat', () => {
+    const sim = createSystem({
+        box: { width: 40, height: 40 }, boundary: 'p p', timestep: 0.5, seed: 2, velocity: { temperature: 300 },
+        forceField: { A: { mass: 12, epsilon: 0.01, sigma: 1 }, bonds: { C: { K: 100, r0: 1.5 } } },
+        atoms: [[10, 20], [11.6, 20.1], [25, 20], [26.5, 20], [18, 30], [30, 8]].map(([x, y]) => ({ species: 'A', x, y })),
+        pair: { style: 'lj/cut', cutoff: 8 }, bond: { style: 'harmonic' }, bonds: [['C', 2, 3]], constraints: [{ style: 'shake', bonds: ['C'] }],
+        fixes: [{ style: 'nvt', temperature: 300, damp: 10 }],
+    });
+    for (let k = 0; k < 100; k++) sim.step();
+    const before = sim.energy().conserved;
+    sim.topology.edit(tx => tx.addBond('C', 0, 1), { energy: true });
+    for (let k = 0; k < 5; k++) sim.step();
     assert.ok(Math.abs(sim.energy().conserved - before) < 1e-4, `conserved ${sim.energy().conserved}, before ${before}`);
 });

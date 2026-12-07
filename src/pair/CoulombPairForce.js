@@ -21,9 +21,10 @@ export class CoulombPairForce extends Force {
     }
 
     // special: a SpecialPairs; coul and lj: the weights of its 1-2, 1-3 and 1-4 levels. As LAMMPS coul/dsf and
-    // coul/long, a special pair gets the kernel's term less (1 - coul) times the bare Coulomb, and is left out (or,
-    // with exclusion tables, corrected as an exclusion) only when its lj weight is 0 too. Or a Topology alone, followed
-    // on every call: its special() snapshot and its weights.
+    // coul/long, a special pair gets the kernel's term less (1 - coul) times the bare Coulomb; with coul 0 it is left
+    // out when its lj weight is 0 too, and with exclusion tables (EwaldKernel) corrected as an exclusion whatever its lj
+    // weight, as PackedPairForce does. Or a Topology alone, followed on every call: its special() snapshot and its
+    // weights.
     setSpecial(special, { coul, lj = coul } = {}) {
         this._topology = special instanceof Topology ? special : null;
         if (this._topology) ({ coul, lj } = special.weights);
@@ -57,7 +58,7 @@ export class CoulombPairForce extends Force {
         const check = (i, j) => {
             const mi = bc.minImage(x[i] - x[j], y[i] - y[j], sim), dx = mi[0], dy = mi[1], r2 = dx * dx + dy * dy;
             const level = special ? special.level(i, j) : 0;
-            if ((level && wc[level] === 0 && wl[level] === 0) || (exclude && exclude(i, j))) { if (corrected) visit(i, j, dx, dy, r2, true, 1); return; }
+            if ((level && wc[level] === 0 && (corrected || wl[level] === 0)) || (exclude && exclude(i, j))) { if (corrected) visit(i, j, dx, dy, r2, true, 1); return; }
             if (r2 < rc2) visit(i, j, dx, dy, r2, false, level ? wc[level] : 1);
         };
         if (nx < 3 || ny < 3) {

@@ -528,12 +528,13 @@ export function createWaterSlab(options) {
             };
         },
         potentialEnergy,
-        // The conserved energy is kinetic + potential - heat - work; it is defined for the 'uniform', 'potential' and
-        // 'charge' modes with charges solved every step, and excludes setBias forces.
+        // The conserved energy is kinetic + potential - heat - work + reservoir - topology, as Simulation.energy(); it is
+        // defined for the 'uniform', 'potential' and 'charge' modes with charges solved every step, and excludes setBias
+        // forces.
         energy() {
             const k = kinetic().total, u = potentialEnergy(), ledger = sim.ledger;
             const heat = ledger.heat(sim.thermostats), work = ledger.work, reservoir = ledger.reservoir(sim.thermostats);
-            return { kinetic: k, potential: u, heat, work, conserved: k + u - heat - work + reservoir, epoch: ledger.epoch };
+            return { kinetic: k, potential: u, heat, work, conserved: k + u - heat - work + reservoir - ledger.topology, epoch: ledger.epoch };
         },
         get timeFs() { return sim.timeFs; },
     };

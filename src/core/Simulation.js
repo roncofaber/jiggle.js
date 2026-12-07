@@ -5,7 +5,7 @@ import { createRng }         from '../utils/random.js';
 import { rejectUnknown }     from '../utils/validate.js';
 import { jitteredGrid }      from '../utils/placement.js';
 import { Group }             from './Group.js';
-import { Constraint }        from '../constrain/Constraint.js';
+import { Constraint, jointly } from '../constrain/Constraint.js';
 import { EnergyLedger }      from './EnergyLedger.js';
 import { Topology }          from './Topology.js';
 import { AtomSet }           from '../integrate/AtomSet.js';
@@ -46,6 +46,7 @@ export class Simulation {
         this.topologyVersion = 0;
         this.zeroCOMVelocity = false; // subtract COM drift every step (only meaningful without periodic boundaries)
         this._forcesStale    = true;
+        this._forceEvaluations = 0;
         this._userSets       = [];
         this._atoms          = null;
         this._topologyStale  = true;
@@ -216,8 +217,11 @@ export class Simulation {
         return this;
     }
 
+    // Also advances topologyVersion at once, so that what is compiled from the atoms (a renderer's marks) follows an
+    // edit made between steps.
     markTopologyStale() {
         this._topologyStale = true;
+        this.topologyVersion++;
         return this;
     }
 
@@ -256,6 +260,7 @@ export class Simulation {
         for (const hook of this.hooks.postForce) hook(this);
         for (const set of this.sets) set.gatherForces(this);
         this._forcesStale = false;
+        this._forceEvaluations++;
     }
 
     // Subtracts the centre-of-mass velocity of the free atoms and, in a box with no periodic direction, their rigid
@@ -391,7 +396,7 @@ export class Simulation {
 
     // Removes the velocity components the holonomic constraints forbid; thermostats call it after acting.
     projectVelocities() {
-        for (const c of this.constraints) if (c.holonomic) c.velocities(this);
+        jointly(this.constraints.filter(c => c.holonomic), c => c.velocities(this));
     }
 
     // Instantaneous temperature from 2D equipartition, KE = dof kBT / 2, in the units style (K for real).

@@ -122,7 +122,7 @@ export class Simulation {
     ledger: EnergyLedger;
     /** Bonds, angles, species, special levels and rigid membership; edited by commands and transactions. */
     readonly topology: Topology;
-    /** Advances when the atom sets are rebuilt (atoms added, removed or fixed, a committed topology edit); thermostats and renderers watch it. */
+    /** Advances when the atom sets are rebuilt (atoms added, removed or fixed), on addGroup, and at once on markTopologyStale, which every topology command and rollback calls; thermostats and renderers watch it. */
     topologyVersion: number;
     integrator: Integrator;
     /** Simulated time in fs. */
@@ -161,6 +161,7 @@ export class Simulation {
     setFixed(indices: number | ArrayLike<number>, on?: boolean): this;
     /** Rebuilds the default atom set after a topology change; integrators call it. */
     refresh(): void;
+    /** Marks the atom sets for a rebuild at the next refresh and advances topologyVersion now. */
     markTopologyStale(): this;
     computeForces(context?: object): void;
     addParticle(descriptor: ParticleDescriptor): this;
@@ -307,6 +308,8 @@ export abstract class Thermostat {
     run(sim: Simulation): void;
     /** Energy stored in the thermostat's own variables, kcal/mol. */
     reservoir(): number;
+    /** Called by an energy commit after the degrees of freedom changed; a no-op except for Nose-Hoover chains, whose first mass and reservoir follow them. */
+    followDof(sim: Simulation): void;
 }
 export class LangevinThermostat extends Thermostat {
     constructor(options?: ThermostatOptions & { gamma?: number });
@@ -340,10 +343,11 @@ export class AndersenThermostat extends Thermostat {
 /** Holonomic constraints act inside the step (positions after each drift, velocities after each kick and thermostat); others adjust after the drifts. */
 export abstract class Constraint {
     holonomic: boolean;
-    positions(sim: Simulation, reference: { x: Float64Array; y: Float64Array } | null, h: number): void;
-    velocities(sim: Simulation): void;
+    /** Each returns whether it moved anything; with several holonomic constraints the passes repeat until none does. */
+    positions(sim: Simulation, reference: { x: Float64Array; y: Float64Array } | null, h: number): boolean | void;
+    velocities(sim: Simulation): boolean | void;
     /** Puts positions and then velocities on the constraint at once, as at setup (a no-op by default); a topology commit with energy calls it. */
-    project(sim: Simulation): void;
+    project(sim: Simulation): boolean | void;
     adjust(sim: Simulation): void;
     /** Degrees of freedom it removes from a group (all atoms when null). */
     dof(group: Group | null): number;
@@ -1226,9 +1230,9 @@ export interface TopologyTransaction {
     /** j is the vertex. */
     addAngle(type: string, i: number, j: number, k: number): void;
     removeAngle(i: number, j: number, k: number): void;
-    /** The atom takes the species' mass and charge (keepCharge keeps its charge); throws on a rigid-body member whose mass would change. */
+    /** The atom takes the species' mass, charge (keepCharge keeps its charge) and drawn radius (sigma / 2, or 1 Å); throws on a rigid-body member whose mass would change. */
     setSpecies(i: number, name: string, options?: { keepCharge?: boolean }): void;
-    /** Charge in the units style. */
+    /** Charge in the units style; a nonzero charge under a createSystem pair style without Coulomb throws. */
     setCharge(i: number, q: number): void;
     /** Body b becomes free atoms with the velocities they had in the body. The set must be registered (sim.addRigidBodies) with mass and inertia equal to its template's sums, and the members' masses must equal the template's. */
     dissolve(set: RigidBodySet, b: number): void;
@@ -1252,8 +1256,9 @@ export interface TopologyEnergyTransaction extends TopologyTransaction {
 export class Topology {
     readonly sim: Simulation;
     tables: { bond: TermTable; angle: TermTable };
-    /** Weights of the 1-2, 1-3 and 1-4 pairs, as LAMMPS special_bonds. */
-    weights: { lj: number[]; coul: number[] };
+    /** Weights of the 1-2, 1-3 and 1-4 pairs, as LAMMPS special_bonds; assigning checks and freezes them and advances specialVersion. */
+    get weights(): { readonly lj: readonly number[]; readonly coul: readonly number[] };
+    set weights(w: { lj: number[]; coul: number[] });
     /** Advances once per committed or rolled-back transaction. */
     version: number;
     /** Advances when special levels change, at the command. */
@@ -1507,6 +1512,9 @@ export class ConstantPotential {
     invalidate(): void;
     /** Solves the charges now for the present positions, charges and topology; mode 'thermo' keeps its charge instead of stepping its thermostat. */
     resolve(store: ParticleStore, sim: Simulation): void;
+    /** The solver's whole state (charges solved, warm starts, factorization, schedule), for restoreState. */
+    saveState(): object;
+    restoreState(state: object): void;
     update(store: ParticleStore, sim: Simulation): void;
     apply(store: ParticleStore, sim: Simulation): void;
 }

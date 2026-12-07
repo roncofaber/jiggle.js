@@ -193,6 +193,22 @@ test('shake constrains the named bond types', () => {
     assert.throws(() => createSystem(input([{ style: 'rattle', bonds: ['OO'] }])), /shake/);
 });
 
+test('shake constraints that share atoms hold every length together, in steps and in an energy commit', () => {
+    const sim = createSystem({
+        box: { width: 30, height: 30 }, timestep: 1, seed: 4, velocity: { temperature: 300 }, integrator: 'verlet',
+        forceField: { O: { mass: 16, epsilon: 0.15, sigma: 3.1 }, H: { mass: 1, epsilon: 0, sigma: 1 }, bonds: { OH: { K: 450, r0: 1 }, HH: { K: 10, r0: 1.633 } } },
+        atoms: [[10, 10, 'O'], [10.8, 10.6, 'H'], [9.2, 10.6, 'H'], [20, 20, 'O'], [20.8, 20.6, 'H'], [19.2, 20.6, 'H']].map(([x, y, species]) => ({ species, x, y })),
+        pair: { style: 'lj/cut', cutoff: 9 }, bond: { style: 'harmonic' }, bonds: [['OH', 0, 1], ['OH', 0, 2], ['HH', 1, 2]],
+        constraints: [{ style: 'shake', bonds: ['OH'] }, { style: 'shake', bonds: ['HH'] }],
+    });
+    const { x, y } = sim.store;
+    const held = o => [[o, o + 1, 1], [o, o + 2, 1], [o + 1, o + 2, 1.633]].forEach(([i, j, d]) => assert.ok(Math.abs(Math.hypot(x[i] - x[j], y[i] - y[j]) / d - 1) < 1e-9, `${i}-${j}`));
+    for (let k = 0; k < 20; k++) sim.step();
+    held(0);
+    sim.topology.edit(tx => { tx.addBond('OH', 3, 4); tx.addBond('OH', 3, 5); tx.addBond('HH', 4, 5); }, { energy: true });
+    held(3);
+});
+
 test('a species may leave out pair coefficients its explicit pairs cover', () => {
     const sim = createSystem({
         box: { width: 30, height: 30 }, atoms: [{ species: 'O', x: 5, y: 5 }, { species: 'L', x: 8, y: 5 }, { species: 'L', x: 5, y: 7.5 }], pair: { style: 'buck', cutoff: 8 },

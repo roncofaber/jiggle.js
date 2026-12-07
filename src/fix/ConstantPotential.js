@@ -145,6 +145,22 @@ export class ConstantPotential extends Force {
 
     invalidate() { this._stale = true; }
 
+    // Its whole state (solved charges, warm starts, factorization, schedule), so that a rolled-back topology
+    // transaction that re-solved it leaves the next steps as they would have been.
+    saveState() {
+        const own = {};
+        for (const [key, v] of Object.entries(this)) {
+            if (ArrayBuffer.isView(v)) own[key] = v.slice();
+            else if (v === null || (typeof v !== 'object' && typeof v !== 'function')) own[key] = v;
+        }
+        return { own, field: this.field?.field };
+    }
+
+    restoreState({ own, field }) {
+        Object.assign(this, own);
+        if (this.field) this.field.field = field;
+    }
+
     // Re-solves the charges now, for the current positions, charges and topology. Mode 'thermo' keeps its dynamical
     // state: the sites share the present electrode charge Q, without a thermostat step or using up the elapsed time.
     resolve(store, sim) { this.update(store, sim, true); }

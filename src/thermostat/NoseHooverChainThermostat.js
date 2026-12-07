@@ -35,6 +35,17 @@ export class NoseHooverChainThermostat extends Thermostat {
         return e / FORCE_CONV;
     }
 
+    // The first mass and the reservoir follow the degrees of freedom at once, as the next apply would set them.
+    followDof(sim) {
+        if (!this._nf) return;
+        sim.refresh();
+        let nf = 0;
+        for (const ch of this.channels(sim)) nf += this.dof(ch, sim);
+        if (nf <= 0) return;
+        this._Q[0] = nf * this._kT * (this.tau * this.tau);
+        this._nf = nf;
+    }
+
     apply(channels, dt, sim) {
         let ke2 = 0, nf = 0;
         for (const ch of channels) { ke2 += 2 * ch.kinetic(); nf += this.dof(ch, sim); }

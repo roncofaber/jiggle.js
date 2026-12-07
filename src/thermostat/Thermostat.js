@@ -25,6 +25,10 @@ export class Thermostat {
 
     reservoir() { return 0; }
 
+    // Called when a topology edit changes the degrees of freedom; a thermostat whose reservoir depends on them
+    // updates it here, so that the energy commit takes in the jump.
+    followDof(sim) {}
+
     // The degrees of freedom of one of its channels, less those the constraints remove from the atoms and, for a
     // thermostat on the whole system, the momentum degrees of freedom, as Simulation.temperature() counts them.
     dof(channel, sim) {

@@ -152,6 +152,7 @@ export class PackedPairForce extends Force {
         this._special = special;
         if (!special) return;
         const mol = this._buf('_mol', Int32Array, count), bonded = this._buf('_bonded', Uint8Array, count);
+        checkWeights('PackedPairForce', top.weights);
         const { lj, coul } = top.weights, wl = this._wl = [1, ...lj, 0], wc = this._wc = [1, ...coul, 0];
         const out = [false, wl[1] === 0 || wc[1] === 0, wl[2] === 0 || wc[2] === 0, wl[3] === 0 || wc[3] === 0, false];
         const { start, partners, levels } = special;

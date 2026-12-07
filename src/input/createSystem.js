@@ -20,6 +20,7 @@ import { ConstantPotential }   from '../fix/ConstantPotential.js';
 const KSPACE_STYLES = ['ewald', 'pppm'];
 import { RigidBodySet }        from '../integrate/RigidBodySet.js';
 import { TERMS, findTermStyle, readTerms, readSpecial } from './topology.js';
+import { speciesRadius }       from '../core/Topology.js';
 
 const TOP = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'bond', 'angle', 'bonds', 'angles', 'special', 'neighbor', 'velocity', 'fixes', 'seed', 'properties', 'integrator', 'groups', 'constraints', 'rigid', 'limit', 'kspace', 'dielectric'];
 const INTEGRATORS = { baoab: BAOABIntegrator, verlet: VelocityVerletIntegrator };
@@ -27,7 +28,6 @@ const BASE_SPECIES = { mass: 'mass', q: 'charge' };
 const ATOM_FIELDS = { x: 'length', y: 'length', vx: 'velocity', vy: 'velocity', q: 'charge' };
 const IMAGE_FIELDS = ['ix', 'iy'];
 const BOUNDARIES = { 'p p': PeriodicBoundary, 'f p': SlabBoundary, 'f f': ReflectiveBoundary };
-const DEFAULT_RADIUS = 1; // Å, for drawing and placement when the pair style has no sigma
 
 function makeBoundary(boundary) {
     if (typeof boundary !== 'string') {
@@ -79,7 +79,7 @@ function addProperties(store, properties) {
 function placeAtoms(sim, atoms, species, box, rng, props) {
     const add = (name, x, y, vx = 0, vy = 0, values, q) => {
         const sp = species[name];
-        return sim.store.add({ ...values, x, y, vx, vy, species: name, mass: sp.mass, charge: q ?? sp.q ?? 0, radius: Number.isFinite(sp.sigma) ? sp.sigma / 2 : DEFAULT_RADIUS });
+        return sim.store.add({ ...values, x, y, vx, vy, species: name, mass: sp.mass, charge: q ?? sp.q ?? 0, radius: speciesRadius(sp) });
     };
     if (Array.isArray(atoms)) {
         const allowed = ['species', ...Object.keys(ATOM_FIELDS), ...IMAGE_FIELDS, ...props];
@@ -293,6 +293,7 @@ export function createSystem(input = {}) {
         for (const [name, coeffs] of Object.entries(input.forceField[list] ?? {})) top._defineType(kind, `createSystem forceField.${list}`, name, coeffs);
         const index = top._types[kind].index;
         for (const e of t.entries) top._addTerm(kind, index.get(e.type), TERMS[kind].atoms.map(a => e[a]));
+        if (force && force.topology !== top) top._keepsList(kind, input[kind].style, force);
         if (force) sim.addForce(force);
     }
 
@@ -332,7 +333,7 @@ function addRigid(sim, rigid, species, maxOmega = Infinity) {
         sets[name] = new RigidBodySet({
             template: members.map(m => {
                 const sp = species[m.species];
-                return { species: m.species, mass: sp.mass, charge: sp.q ?? 0, radius: Number.isFinite(sp.sigma) ? sp.sigma / 2 : DEFAULT_RADIUS, dx: m.dx - cx, dy: m.dy - cy };
+                return { species: m.species, mass: sp.mass, charge: sp.q ?? 0, radius: speciesRadius(sp), dx: m.dx - cx, dy: m.dy - cy };
             }),
             maxOmega,
         });

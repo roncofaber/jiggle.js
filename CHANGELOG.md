@@ -6,8 +6,8 @@
 - `createSystem` `dielectric`, as LAMMPS `dielectric`: a relative permittivity dividing every Coulomb interaction, for implicit solvent.
 - `sim.topology` (`Topology`), which owns the bond and angle tables (`TermTable`), their types, the species, the special levels and the rigid membership; the bonded forces, the pair forces and SHAKE read it.
 - Topology commands `addBond`, `removeBond`, `addAngle`, `removeAngle`, `defineBondType`, `defineAngleType`, `defineSpecies`, `setSpecies` and `setCharge`, and queries `partners`, `bondCount`, `has`, `terms`, `indexOf` and `special()`.
-- `topology.begin()`, `commit()`, `rollback()` and `edit(fn, options)`: transactions that undo exactly; with `{ energy: true }`, `tx.dU()` gives the energy change with the transaction still open and the commit returns `{ dU }`, re-solving a `ConstantPotential` first.
-- `sim.ledger.topology`, which `conserved` subtracts, so `conserved` stays flat across a committed edit with `energy`; an edit without it starts a new epoch.
+- `topology.begin()`, `commit()`, `rollback()` and `edit(fn, options)`: transactions that undo exactly; with `{ energy: true }`, `tx.dU()` gives the energy change with the transaction still open and the commit returns `{ dU }`, re-solving a `ConstantPotential` first; a rollback gives the solver back its whole state (`ConstantPotential.saveState()` and `restoreState(state)`), so the next steps are as if the transaction had never begun.
+- `sim.ledger.topology`, which `conserved` subtracts, so `conserved` stays flat across a committed edit with `energy`, including the jump of a Nose-Hoover chain's reservoir when the degrees of freedom change (`Thermostat.followDof(sim)`); an edit without it starts a new epoch.
 - `topology.dissolve(set, b)` and `adopt(set, members, pose?)`, with `RigidBodySet.remove(b)` and `RigidBodySet.fit(sim, atoms)`.
 - `store.id`, a stable atom id carried through removals, and `topology.indexOf(id)`.
 - `ConstantPotential.resolve(store, sim)` and `Constraint.project(sim)`, used by an energy commit.
@@ -15,6 +15,8 @@
 - `PackedPairForce` (the `lj/sf/coul/*` styles) follows topology, species and atom count changes.
 - A species defined with `topology.defineSpecies` in a `createSystem` system pairs as if it had been in `forceField`: the pair style makes its forces again and they take the new type tables (`adoptTypes`); a species the style cannot take throws.
 - Bond and angle style `check(coeffs, where)`, run on `forceField` types and on `defineBondType` and `defineAngleType`.
+- `topology.setSpecies` sets the atom's drawn radius as `createSystem` does; `setCharge` refuses a nonzero charge under a pair style without Coulomb; terms of a kind whose `createSystem` force keeps its own list (`force.topology` is not the topology) cannot be added or removed during a run.
+- `topology.weights` is checked and frozen when assigned, which advances `specialVersion`.
 
 ### Changed
 - Breaking: `createSystem` refuses a bond or angle given twice, in either order.
@@ -25,8 +27,12 @@
 - Breaking: special level 4 (the same rigid body) excludes Lennard-Jones as well as Coulomb in `PackedPairForce`.
 - Breaking: special weights other than 0 and 1 are refused for `lj/sf/coul/*` even without bonds.
 - Breaking: removing a bonded atom no longer throws; its terms go with it and the atom that takes its slot is renumbered through the topology.
+- `sim.markTopologyStale()` advances `sim.topologyVersion` at once, so a renderer redraws a topology edit without a step.
+- `Constraint.positions`, `velocities` and `project` return whether they moved anything.
 
 ### Fixed
+- Holonomic constraints that share atoms (two `shake` entries over one molecule) are iterated together until every length is within tolerance, in the step and in an energy commit; before, the later one left the earlier one off by its own correction.
+- `CoulombPairForce` with an `EwaldKernel` corrects a special pair of Coulomb weight 0 as an exclusion whatever its Lennard-Jones weight, as `PackedPairForce` does.
 - Special levels follow the shortest bond path through every atom, rigid-body members included, and are symmetric, as LAMMPS `special_bonds`; level 4 overrides them only between members of one body. Before, another member of a body cut the path, so levels differed by direction when bonds joined members of a body.
 
 ### Upgrade notes

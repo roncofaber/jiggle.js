@@ -4,6 +4,7 @@ import { normalizeLook } from '../src/renderers/look.js';
 import { spriteFor, packAtlas, SpriteSet } from '../src/renderers/sprites.js';
 import { compileMarks, buildFrame, createFrame } from '../src/renderers/frame.js';
 import { ParticleStore } from '../src/core/ParticleStore.js';
+import { createSystem } from '../src/index.js';
 import { makeCanvas, fakeContext } from './helpers/canvas.js';
 
 test('rejects unknown keys, marks, channels and encodings', () => {
@@ -395,6 +396,29 @@ test('a different store with the same count and topology version recompiles', ()
     c.ctx.calls.length = 0;
     r.render(sourceOf([{ x: 5, y: 5, species: 'B' }, { x: 10, y: 5, species: 'B' }]));
     assert.deepEqual(fills(), ['#00f', '#00f']);
+});
+
+test('a species changed by the topology redraws at once, without a step, and again after a rollback', () => {
+    const c = canvas2d();
+    const look = { marks: [{ mark: 'disc', fill: { by: 'species', values: { A: '#f00', B: '#00f' } } }] };
+    const r = new CanvasRenderer(c, { look, scale: 10, makeCanvas });
+    const fills = () => draws(c.ctx).map(d => d.args[0].contexts[0].calls.find(k => k.name === 'fill').fill);
+    const sim = createSystem({
+        box: { width: 20, height: 10 }, pair: { style: 'lj/cut', cutoff: 4 },
+        forceField: { A: { mass: 12, epsilon: 0.1, sigma: 3 }, B: { mass: 14, epsilon: 0.1, sigma: 2 } }, atoms: [{ species: 'A', x: 5, y: 5 }, { species: 'A', x: 12, y: 5 }],
+    });
+    r.render(sim);
+    const draw = () => { c.ctx.calls.length = 0; r.render(sim); return fills(); };
+    const radius = () => [...sim.store.radius.subarray(0, 2)];
+    sim.topology.setSpecies(0, 'B');
+    assert.deepEqual(draw(), ['#00f', '#f00']);
+    assert.deepEqual(radius(), [1, 1.5]);
+    const tx = sim.topology.begin();
+    tx.setSpecies(1, 'B');
+    assert.deepEqual(draw(), ['#00f', '#00f']);
+    tx.rollback();
+    assert.deepEqual(draw(), ['#00f', '#f00']);
+    assert.deepEqual(radius(), [1, 1.5]);
 });
 
 test('a property the store does not have is refused', () => {

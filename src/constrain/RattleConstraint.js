@@ -79,7 +79,7 @@ export class RattleConstraint extends Constraint {
                 vx[i] += g * wi * rx / h; vy[i] += g * wi * ry / h;
                 vx[j] -= g * wj * rx / h; vy[j] -= g * wj * ry / h;
             }
-            if (done) return;
+            if (done) return iter > 0;
         }
         throw new Error(`RattleConstraint did not converge in ${this.maxIter} iterations; reduce the time step or loosen the tolerance`);
     }
@@ -88,8 +88,8 @@ export class RattleConstraint extends Constraint {
     // leaves the velocities to RATTLE.
     project(sim) {
         const { x, y, count } = sim.store;
-        this.positions(sim, { x: x.slice(0, count), y: y.slice(0, count) }, Infinity);
-        this.velocities(sim);
+        const moved = this.positions(sim, { x: x.slice(0, count), y: y.slice(0, count) }, Infinity);
+        return this.velocities(sim) || moved;
     }
 
     velocities(sim) {
@@ -108,7 +108,7 @@ export class RattleConstraint extends Constraint {
                 vx[i] -= k * wi * dx; vy[i] -= k * wi * dy;
                 vx[j] += k * wj * dx; vy[j] += k * wj * dy;
             }
-            if (done) return;
+            if (done) return iter > 0;
         }
         throw new Error(`RattleConstraint did not converge in ${this.maxIter} iterations; reduce the time step or loosen the tolerance`);
     }

@@ -1,4 +1,5 @@
 import { Integrator } from './Integrator.js';
+import { jointly } from '../constrain/Constraint.js';
 
 // BAOAB (Leimkuhler and Matthews), with constraints as in their constrained scheme (Proc. R. Soc. A 472, 20160138,
 // 2016): half kick, half drift, thermostats, half drift, forces, half kick, with holonomic constraints projecting the
@@ -38,7 +39,7 @@ export class BAOABIntegrator extends Integrator {
 
     kick(sim, h, holonomic) {
         for (const set of sim.sets) set.kick(h, sim);
-        for (const c of holonomic) c.velocities(sim);
+        jointly(holonomic, c => c.velocities(sim));
     }
 
     drift(sim, h, holonomic) {
@@ -51,7 +52,7 @@ export class BAOABIntegrator extends Integrator {
             ref = this._ref;
         }
         for (const set of sim.sets) set.drift(h, sim);
-        for (const c of holonomic) c.positions(sim, ref, h);
+        jointly(holonomic, c => c.positions(sim, ref, h));
     }
 
     thermostats(sim) {
