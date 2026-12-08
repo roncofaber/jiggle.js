@@ -243,6 +243,16 @@ test('a switch step patches the forces to those of a full evaluation, rigid bodi
     }
 });
 
+test('a switch leaves the forces a postForce hook set', () => {
+    const sim = waterDimer();
+    sim.hooks.postForce.push(s => { s.store.fx[3] = 0; s.store.fy[3] = 0; });
+    sim.addSwitch(new Switch({ duration: 50, blends: [{ atom: 1, species: 'Hx', from: 0, to: 1 }] }));
+    for (let n = 0; n < 3; n++) {
+        sim.step();
+        assert.deepEqual([sim.store.fx[3], sim.store.fy[3]], [0, 0], `step ${n}`);
+    }
+});
+
 test('the work a switch books equals the potential change at fixed positions', () => {
     for (const style of ['lj/cut/coul/dsf', 'lj/sf/coul/dsf']) {
         const sim = waterDimer({ style, temperature: 0 });
@@ -267,7 +277,9 @@ test('the work a switch books equals the potential change at fixed positions', (
 });
 
 test('a switch refuses held atoms, foreign blends and an open transaction, and a work transaction only soft edits', () => {
-    const sim = waterDimer(), top = sim.topology;
+    const sim = waterDimer(), top = sim.topology, ring = kind => [{ kind, atoms: [0, 1, 2], from: 1, to: 0 }, { kind, atoms: [1, 0, 2], from: 1, to: 0 }];
+    assert.doesNotThrow(() => new Switch({ duration: 10, terms: ring('angle') }));
+    assert.throws(() => new Switch({ duration: 10, terms: [...ring('angle'), { kind: 'angle', atoms: [2, 1, 0], from: 1, to: 0 }] }), /^RangeError: Switch: angle 2-1-0 is set by two entries/);
     sim.addSwitch(new Switch({ duration: 10, terms: [{ kind: 'bond', atoms: [0, 1], from: 1, to: 0 }] }));
     assert.throws(() => sim.addSwitch(new Switch({ duration: 10, charges: [{ atom: 1, from: 0.415, to: 0 }] })), /^RangeError: addSwitch: atom 1 is held by another active Switch/);
     top.setBlend(4, 'Hx', 0.5);

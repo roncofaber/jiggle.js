@@ -57,6 +57,7 @@ export class Simulation {
         this._atoms          = null;
         this._topologyStale  = true;
         this._seen           = { count: -1, vx: null, sets: 0 };
+        this._relaxing       = false;
         this.store           = new ParticleStore(Math.max(count, 32));
         this.topology        = new Topology(this);
         for (let i = 0; i < count; i++) this.store.add(this._mkDesc());
@@ -507,9 +508,11 @@ export class Simulation {
         this.dt = dt;
         this.maxSpeed = maxSpeed;
         for (const s of spun) s.maxOmega = maxOmega;
+        this._relaxing = true;
         try {
             for (let k = 0; k < steps; k++) this.step();
         } finally {
+            this._relaxing = false;
             this.integrator = saved.integrator;
             this.thermostats = saved.thermostats;
             this.ledger.retire(strong);

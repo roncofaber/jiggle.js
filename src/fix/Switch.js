@@ -96,13 +96,23 @@ export class Switch {
         return { force: e.force, index: e.index, from, to };
     }
 
+    // A term's atoms as TermTable.find names it: an angle by its vertex and its ends either way, a trigonal by its centre
+    // and its ligands in any order, others in order or reversed.
+    static _termKey({ kind, atoms: a }) {
+        const sorted = l => [...l].sort((x, y) => x - y);
+        if (kind === 'angle' && a.length === 3) return [a[1], ...sorted([a[0], a[2]])];
+        if (kind === 'trigonal' && a.length) return [a[0], ...sorted(a.slice(1))];
+        const r = [...a].reverse();
+        return r.join() < a.join() ? r : a;
+    }
+
     // Two entries setting one quantity would fight over it.
     _unique() {
         const seen = new Set(), once = (key, what) => {
             if (seen.has(key)) throw new RangeError(`Switch: ${what} is set by two entries`);
             seen.add(key);
         };
-        this.terms.forEach(e => once(`${e.kind} ${[...e.atoms].sort((a, b) => a - b)}`, `${e.kind} ${e.atoms.join('-')}`));
+        this.terms.forEach(e => once(`${e.kind} ${Switch._termKey(e)}`, `${e.kind} ${e.atoms.join('-')}`));
         this.charges.forEach(e => once(`q ${e.atom}`, `the charge of atom ${e.atom}`));
         this.blends.forEach(e => once(`blend ${e.atom}`, `the blend of atom ${e.atom}`));
         const forces = [];
@@ -156,6 +166,7 @@ export class Switch {
     }
 
     _step(sim) {
+        if (sim._relaxing) return;
         if (sim.topology.inTransaction) throw new RangeError('Switch: a topology transaction is open during a step; commit or roll it back before stepping');
         const elapsed = this._elapsed + sim.dt;
         // Within rounding of the duration, so that a duration a whole number of steps long takes that many.
@@ -169,12 +180,13 @@ export class Switch {
 
     // Sets every quantity to its value at progress s, and at s = 1 completes, in one transaction. With patch, in a step
     // without charges or species changes whose forces are current, the forces are brought to the new values locally
-    // instead of evaluated again: the forces of what the Switch sets, after minus before, which is exact.
+    // instead of evaluated again: the forces of what the Switch sets, after minus before, which is exact. A postForce hook
+    // could set or cap forces in ways a patch would undo, so with one the forces are evaluated again instead.
     _apply(sim, s, patch = false) {
         const top = sim.topology, store = sim.store, w = SHAPES[this.shape](s), end = s >= 1;
         const mix = (a, b) => (end ? b : a + w * (b - a)), at = e => mix(e.from, e.to);
         const measured = this.charges.length > 0 || (end && this.blends.some(e => e.to === 1));
-        const patched = patch && !measured && !sim._forcesStale ? this._before(sim) : null;
+        const patched = patch && !measured && !sim._forcesStale && !sim.hooks.postForce.length ? this._before(sim) : null;
         const tx = top.begin(measured ? { energy: true } : { work: true });
         try {
             let dU = measured ? 0 : -this._local(sim);

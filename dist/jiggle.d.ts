@@ -150,7 +150,7 @@ export class Simulation {
     }): Simulation;
 
     step(): void;
-    /** Damped steps under a temporary strong Langevin thermostat, shorter dt and tighter caps, all restored afterwards; starts a new energy epoch. */
+    /** Damped steps under a temporary strong Langevin thermostat, shorter dt and tighter caps, all restored afterwards; starts a new energy epoch. Running Switches do not advance during it. */
     relax(options?: { steps?: number; temperature?: number; gamma?: number; every?: number; dt?: number; maxSpeed?: number; maxOmega?: number }): this;
     resize(width: number, height: number): void;
     addForce(force: object): this;
