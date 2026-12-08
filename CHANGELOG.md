@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.30.1] - 2026-12-07
+
+### Changed
+- `DSFKernel` and `EwaldKernel` size their tables by default with the square of the cutoff past 20, so the force stays the gradient of the energy, and refuse a cutoff past 226 without an explicit `tableSize`.
+- `CellGrid` clears and visits only the cells that hold atoms, so a few atoms in a large box no longer pay for every cell; pairs come in the same order as before.
+
+### Fixed
+- A Coulomb cutoff of tens to hundreds of angstroms no longer heats the system: its table was too coarse for the force to match the energy at short range.
+
 ## [0.30.0] - 2026-12-07
 
 ### Changed

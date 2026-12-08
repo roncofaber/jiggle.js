@@ -4337,6 +4337,8 @@
     // Uniform cell list for O(n) spatial neighbour queries.
     // build() assigns particle indices to grid cells; forEachPair() visits each
     // unique pair exactly once using the half-space neighbour stencil.
+    const STENCIL_X = [1, -1, 0, 1], STENCIL_Y = [0, 1, 1, 1];
+
     class CellGrid {
         constructor() {
             this._cells = null;
@@ -4344,6 +4346,8 @@
             this._ny    = 0;
             this._cellW = 0;
             this._cellH = 0;
+            this._occupied = [];
+            this._sparse = true;
         }
 
         // store: ParticleStore. A boundary periodic in x or y folds that coordinate into the box, so an atom outside it
@@ -4359,19 +4363,26 @@
             const total = nx * ny;
             if (!this._cells || this._cells.length !== total) {
                 this._cells = new Array(total);
-                for (let i = 0; i < total; i++) this._cells[i] = [];
+                this._occupied = [];
             } else {
-                for (let i = 0; i < total; i++) this._cells[i].length = 0;
+                for (const c of this._occupied) this._cells[c].length = 0;
+                this._occupied.length = 0;
             }
 
             const { x, y, count } = store, foldX = !!boundary?.periodicX, foldY = !!boundary?.periodicY;
+            const cells = this._cells, occupied = this._occupied;
             for (let k = 0; k < count; k++) {
                 const xk = foldX ? x[k] - width * Math.floor(x[k] / width) : x[k];
                 const yk = foldY ? y[k] - height * Math.floor(y[k] / height) : y[k];
                 const ci = Math.max(0, Math.min(nx - 1, (xk / this._cellW) | 0));
                 const cj = Math.max(0, Math.min(ny - 1, (yk / this._cellH) | 0));
-                this._cells[cj * nx + ci].push(k);
+                const c = cj * nx + ci, cell = cells[c] ??= [];
+                if (!cell.length) occupied.push(c);
+                cell.push(k);
             }
+            // Pairs are visited in ascending cell order: a sparse grid sorts its occupied cells, a dense one scans them all.
+            this._sparse = occupied.length * 8 < total;
+            if (this._sparse) occupied.sort((a, b) => a - b);
         }
 
         // Calls cb(i, j) for each unique unordered pair of particle indices whose
@@ -4388,42 +4399,35 @@
             }
 
             // Half-space stencil: each unordered cell pair visited exactly once.
-            for (let cy = 0; cy < ny; cy++) {
-                for (let cx = 0; cx < nx; cx++) {
-                    const cellA = cells[cy * nx + cx];
-                    if (!cellA.length) continue;
+            const sparse = this._sparse, occupied = this._occupied, m = sparse ? occupied.length : nx * ny;
+            for (let k = 0; k < m; k++) {
+                const c = sparse ? occupied[k] : k, cellA = cells[c];
+                if (!cellA?.length) continue;
+                const cy = (c / nx) | 0, cx = c - cy * nx;
 
-                    // (0,0) - same cell, upper triangle only
-                    for (let a = 0; a < cellA.length; a++)
-                        for (let b = a + 1; b < cellA.length; b++)
-                            cb(cellA[a], cellA[b]);
+                // (0,0) - same cell, upper triangle only
+                for (let a = 0; a < cellA.length; a++)
+                    for (let b = a + 1; b < cellA.length; b++)
+                        cb(cellA[a], cellA[b]);
 
-                    // Cross-cell neighbours
-                    const neighbours = [
-                        [cx + 1, cy    ],
-                        [cx - 1, cy + 1],
-                        [cx,     cy + 1],
-                        [cx + 1, cy + 1],
-                    ];
+                // Cross-cell neighbours (+1,0), (-1,+1), (0,+1), (+1,+1)
+                for (let d = 0; d < 4; d++) {
+                    let ncx = cx + STENCIL_X[d];
+                    let ncy = cy + STENCIL_Y[d];
 
-                    for (let d = 0; d < 4; d++) {
-                        let ncx = neighbours[d][0];
-                        let ncy = neighbours[d][1];
-
-                        if (periodic) {
-                            ncx = ((ncx % nx) + nx) % nx;
-                            ncy = ((ncy % ny) + ny) % ny;
-                        } else if (ncx < 0 || ncx >= nx || ncy < 0 || ncy >= ny) {
-                            continue;
-                        }
-
-                        const cellB = cells[ncy * nx + ncx];
-                        if (!cellB.length) continue;
-
-                        for (let a = 0; a < cellA.length; a++)
-                            for (let b = 0; b < cellB.length; b++)
-                                cb(cellA[a], cellB[b]);
+                    if (periodic) {
+                        ncx = ((ncx % nx) + nx) % nx;
+                        ncy = ((ncy % ny) + ny) % ny;
+                    } else if (ncx < 0 || ncx >= nx || ncy < 0 || ncy >= ny) {
+                        continue;
                     }
+
+                    const cellB = cells[ncy * nx + ncx];
+                    if (!cellB?.length) continue;
+
+                    for (let a = 0; a < cellA.length; a++)
+                        for (let b = 0; b < cellB.length; b++)
+                            cb(cellA[a], cellB[b]);
                 }
             }
         }
@@ -5016,6 +5020,7 @@
 
     function erfc(x) {
         if (x < 0) return 2 - erfc(-x);
+        if (x === 0) return 1;
         if (x < 2.5) {
             let term = x, sum = x;
             for (let n = 1; n < 80; n++) {
@@ -5031,13 +5036,24 @@
         return Math.exp(-x * x) / Math.sqrt(Math.PI) / (x + f);
     }
 
+    // The tables are uniform in r^2, so their default size grows with the cutoff past 20 (A in the real styles): consecutive
+    // r^2 then stay at most 400 / 16384 apart, where linear interpolation of the 1/r^3 force is within 3e-4 at r = 1 and the
+    // force within that of the energy's gradient. A cutoff up to 20 keeps 16384 entries; past 226, which would need more
+    // than 2^21, the default is refused.
+    const BASE_SIZE = 16384, BASE_R2 = 400, MAX_SIZE = 2 ** 21;
+    function tableSizeFor(cutoff, where) {
+        const n = Math.max(BASE_SIZE, Math.ceil(cutoff * cutoff / BASE_R2 * BASE_SIZE));
+        if (n > MAX_SIZE) throw new RangeError(`${where}: a cutoff of ${cutoff} needs a table of ${n} entries for accurate forces, more than the ${MAX_SIZE} allowed; use a cutoff of at most ${Math.floor(Math.sqrt(MAX_SIZE / BASE_SIZE * BASE_R2))}, or give tableSize`);
+        return n;
+    }
 
     // Damped shifted force 1/r Coulomb (Fennell and Gezelter, J. Chem. Phys. 124, 234104, 2006):
     // U(r) = C [erfc(a r)/r - erfc(a rc)/rc + F(rc) (r - rc)], zero energy and force at rc.
     // Energy and force/r are tabulated against r^2 with zeroed tails, so a pair loop needs no sqrt or erfc and no cutoff branch.
     class DSFKernel {
-        constructor({ cutoff = 6, alpha = 2 / cutoff, coupling = COULOMB_K, tableSize = 16384, rMin = 0.3 } = {}) {
+        constructor({ cutoff = 6, alpha = 2 / cutoff, coupling = COULOMB_K, tableSize, rMin = 0.3 } = {}) {
             if (!Number.isFinite(cutoff) || cutoff <= 0) throw new RangeError('cutoff must be finite and positive');
+            tableSize ??= tableSizeFor(cutoff, 'DSFKernel');
             if (!Number.isFinite(alpha) || alpha < 0) throw new RangeError('alpha must be finite and non-negative');
             if (!Number.isFinite(coupling) || coupling <= 0) throw new RangeError('coupling must be finite and positive');
             if (!Number.isInteger(tableSize) || tableSize < 16) throw new RangeError('tableSize must be an integer of at least 16');
@@ -6035,8 +6051,9 @@
             return 0.5 * (lo + hi);
         }
 
-        constructor({ cutoff = 6, accuracy = 1e-5, alpha = EwaldKernel.alphaFor(cutoff, accuracy), coupling = COULOMB_K, tableSize = 16384, rMin = 0.3 } = {}) {
+        constructor({ cutoff = 6, accuracy = 1e-5, alpha = EwaldKernel.alphaFor(cutoff, accuracy), coupling = COULOMB_K, tableSize, rMin = 0.3 } = {}) {
             if (!Number.isFinite(cutoff) || cutoff <= 0) throw new RangeError('cutoff must be finite and positive');
+            tableSize ??= tableSizeFor(cutoff, 'EwaldKernel');
             if (!Number.isFinite(accuracy) || accuracy <= 0 || accuracy >= 1) throw new RangeError('accuracy must be in (0, 1)');
             if (!Number.isFinite(alpha) || alpha <= 0) throw new RangeError('alpha must be finite and positive');
             if (!Number.isFinite(coupling) || coupling <= 0) throw new RangeError('coupling must be finite and positive');
