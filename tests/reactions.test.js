@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Simulation, LJForce, RattleConstraint, VelocityVerletIntegrator, PeriodicBoundary, ReflectiveBoundary, SlabBoundary, RestraintForce, Switch, Reaction, VelocityLimit, LangevinThermostat, bondBreak, bondCreate, createRng, createSystem } from '../src/index.js';
+import { Simulation, LJForce, RattleConstraint, VelocityVerletIntegrator, PeriodicBoundary, ReflectiveBoundary, SlabBoundary, RestraintForce, Switch, Reaction, VelocityLimit, LangevinThermostat, NoseHooverChainThermostat, bondBreak, bondCreate, createRng, createSystem } from '../src/index.js';
 import { FORCE_CONV } from '../src/utils/units.js';
 
 function box(boundary, seed) {
@@ -189,6 +189,18 @@ test('conserved stays flat across a switch in NVE', () => {
     };
     const base = drift(false), switched = drift(true);
     assert.ok(switched < 2 * base, `conserved drifted ${switched} across the switch against ${base} without it`);
+});
+
+test('removeSwitch stops a running switch where it is, also from an earlier hook of the step', () => {
+    const sim = waterDimer(), sw = new Switch({ duration: 100, terms: [{ kind: 'bond', atoms: [0, 1], from: 1, to: 0 }] });
+    let stop = false;
+    sim.hooks.endOfStep.push(s => { if (stop) s.removeSwitch(sw); });
+    sim.addSwitch(sw);
+    for (let k = 0; k < 100; k++) sim.step();
+    const kept = [sw.progress, sim.topology.tables.bond.weight[0], sim.ledger.topology];
+    stop = true;
+    for (let k = 0; k < 50; k++) sim.step();
+    assert.deepEqual([sw.progress, sim.topology.tables.bond.weight[0], sim.ledger.topology, sim.switches.length, sw.holds(0)], [...kept, 0, false]);
 });
 
 test('a finished switch leaves the same state as instant edits', () => {
@@ -533,4 +545,20 @@ test('a velocity limit on constrained atoms keeps conserved flat and the displac
     const free = run(0), limited = run(0.002);
     assert.ok(limited.heat < -1 && limited.drift < 10 * free.drift + 1e-5, `drift ${limited.drift} against ${free.drift} unlimited, heat ${limited.heat}`);
     assert.ok(limited.moved <= 0.002 * 1.001, `moved ${limited.moved}`);
+});
+
+test('a stabilization thermostat keeps conserved continuous beside a global Nose-Hoover chain', () => {
+    const sim = waters([{ style: 'nvt', temperature: 300, damp: 50 }]);
+    sim.addReaction(new Reaction({
+        every: 100, candidates: () => [15], apply: (tx, o) => tx.setVelocity(o + 1, 0.05, 0), rng: 1,
+        stabilize: { steps: 50, maxDisplacement: 1, thermostat: group => new NoseHooverChainThermostat({ temperature: 1000, tau: 20, group }) },
+    }));
+    let prev = sim.energy().conserved, worst = 0;
+    for (let k = 0; k < 500; k++) {
+        sim.step();
+        const c = sim.energy().conserved;
+        worst = Math.max(worst, Math.abs(c - prev));
+        prev = c;
+    }
+    assert.ok(worst < 0.5, `conserved jumped by ${worst} in one step`);
 });

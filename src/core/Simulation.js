@@ -218,14 +218,24 @@ export class Simulation {
     }
 
     addThermostat(thermostat) {
-        this.thermostats.push(thermostat);
+        this._setThermostats([...this.thermostats, thermostat]);
         return this;
     }
 
     removeThermostat(thermostat) {
-        if (this.thermostats.includes(thermostat)) this.ledger.retire(thermostat);
-        this.thermostats = this.thermostats.filter(t => t !== thermostat);
+        if (!this.thermostats.includes(thermostat)) return this;
+        this.ledger.retire(thermostat);
+        this._setThermostats(this.thermostats.filter(t => t !== thermostat));
         return this;
+    }
+
+    // A thermostat on part of the atoms changes momentumDof, and so the reservoir of a chain on the whole system;
+    // the ledger takes in that jump and a removed chain's reservoir, so conserved stays continuous.
+    _setThermostats(next) {
+        const ledger = this.ledger, before = ledger.reservoir(this.thermostats);
+        this.thermostats = next;
+        for (const t of next) t.followDof?.(this);
+        ledger.keepReservoir(before - ledger.reservoir(next));
     }
 
     // Starts a Switch: it sets its start values now and runs from the end-of-step hooks until it completes, when it
@@ -235,11 +245,20 @@ export class Simulation {
         if (!(sw instanceof Switch)) throw new TypeError('addSwitch: expects a Switch');
         sw._start(this);
         this.switches.push(sw);
-        this.hooks.endOfStep.push(sw._hook);
+        this.hooks.endOfStep = [...this.hooks.endOfStep, sw._hook];
         return this;
     }
 
-    // New arrays rather than splicing, so that the hooks of the step that ends the Switch all run.
+    // Stops a running Switch where it is: what it set keeps its value, a blend included (topology.clearBlend clears
+    // it), nothing more is booked, its atoms are free again and onDone does not run.
+    removeSwitch(sw) {
+        if (!this.switches.includes(sw)) return this;
+        sw._stop();
+        this._endSwitch(sw);
+        return this;
+    }
+
+    // New arrays rather than splicing or pushing, so that a step's hooks are those it began with, all of them run.
     _endSwitch(sw) {
         this.switches = this.switches.filter(s => s !== sw);
         this.hooks.endOfStep = this.hooks.endOfStep.filter(h => h !== sw._hook);
@@ -251,7 +270,7 @@ export class Simulation {
         if (!(reaction instanceof Reaction)) throw new TypeError('addReaction: expects a Reaction');
         reaction._attach(this);
         this.reactions = [...this.reactions, reaction];
-        this.hooks.endOfStep.push(reaction._hook);
+        this.hooks.endOfStep = [...this.hooks.endOfStep, reaction._hook];
         return this;
     }
 

@@ -308,6 +308,8 @@ export function createSystem(input = {}) {
     for (const c of others) sim.addConstraint(c);
 
     if (velocity) setTemperature(sim, velocity);
+    // Places the rigid members, so that positions read before the first step (sim.query, store.x) are the bodies'.
+    sim.refresh();
     return sim;
 }
 

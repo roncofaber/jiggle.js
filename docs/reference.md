@@ -40,13 +40,13 @@ A `fromMixture` group takes `species`, `count`, `radius` (or `radiusMin` and `ra
 | `sim.resize(width, height)` | Rescale the box and particle positions |
 | `sim.addForce(force)` / `removeForce(force)` | Chainable |
 | `sim.addConstraint(constraint)` / `sim.removeConstraint(constraint)` | Chainable; a `Constraint` instance, applied inside the step |
-| `sim.addThermostat(t)` / `sim.removeThermostat(t)` | Chainable; removing one keeps the heat it exchanged in the ledger |
+| `sim.addThermostat(t)` / `sim.removeThermostat(t)` | Chainable; removing one keeps the heat it exchanged and its reservoir in the ledger, and when adding or removing one changes `sim.momentumDof()` the jump of a Nosé-Hoover chain's reservoir is kept there too, so `conserved` stays continuous |
 | `sim.addGroup(name, indices)` | Chainable; a named `Group` that thermostats select with `group` |
 | `sim.addRigidBodies(set)` / `sim.addSet(set)` / `sim.removeSet(set)` | Chainable; integrable sets besides the default `AtomSet` |
 | `sim.setFixed(indices, on = true)` | Fix or free atoms; the default atom set is rebuilt |
 | `sim.hooks` | `{ postForce: [], endOfStep: [] }`, functions called with `sim` |
-| `sim.addSwitch(sw)`, `sim.switches` | Chainable; starts a [Switch](#switch), which runs from `endOfStep` and leaves `switches` (the running ones) when it completes. Refused while a topology transaction is open |
-| `sim.addReaction(reaction)` / `removeReaction(reaction)`, `sim.reactions` | Chainable; runs a [Reaction](reactions.md#reactions) from `endOfStep` every `every` steps until removed (removing it ends its stabilizations), and lists those added. `addReaction` is refused while a topology transaction is open |
+| `sim.addSwitch(sw)` / `removeSwitch(sw)`, `sim.switches` | Chainable; starts a [Switch](#switch), which runs from `endOfStep` and leaves `switches` (the running ones) when it completes. A Switch added during a step, from a hook or a reaction's listener, first advances at the next step. `addSwitch` is refused while a topology transaction is open. `removeSwitch` stops a running Switch where it is: what it set keeps its value, a blend included (`topology.clearBlend` clears it), nothing more is booked, its atoms are free again and `onDone` does not run |
+| `sim.addReaction(reaction)` / `removeReaction(reaction)`, `sim.reactions` | Chainable; runs a [Reaction](reactions.md#reactions) from `endOfStep` every `every` steps until removed (removing it ends its stabilizations, also from one of its listeners, after which the rest of its round holds no atoms), and lists those added. `addReaction` is refused while a topology transaction is open |
 | `sim.addVelocityLimit(limit)` / `removeVelocityLimit(limit)`, `sim.velocityLimits` | Chainable; a [VelocityLimit](reactions.md#stabilization-and-velocitylimit) caps a group's speed at `maxDisplacement / dt` between the drifts, an approximate bound on the displacement per step, its removed kinetic energy kept as heat; `velocityLimits` includes those of running stabilizations |
 | `sim.query` | The [neighbour query](#neighbour-query), built on first use |
 | `sim.staleMarks` | A counter that advances each time the forces are marked stale (an atom, set or force added or removed, the special weights changed); a rollback keeps a mark made while its transaction was open. A cache of force state can watch it |
@@ -273,10 +273,10 @@ canvas.addEventListener('mousemove', e => mouse.setPosition(px, py));   // sim u
 
 | Entry | Sets |
 |-------|------|
-| `terms: [{ kind, atoms, from, to }]` | The weight (0 to 1) of a bonded term, by `setWeight` |
+| `terms: [{ kind, atoms, from, to }]` | The weight (0 to 1) of a bonded term, by `setWeight`. A FENE bond with a small nonzero weight still throws when stretched past `R0`, so a FENE bond faded out can throw before its weight reaches 0 |
 | `charges: [{ atom, from, to }]` | A charge (units style), by `setCharge` |
 | `blends: [{ atom, species, from, to }]` | A pair blend (0 to 1) of the atom to `species`, by `setBlend` |
-| `restraints: [{ force, index, from, to }]` | Entry `index` of a `RestraintForce` added to the simulation, by `set`: `from` and `to` give the same keys of `{ point: { x, y }, k, r0, w }` |
+| `restraints: [{ force, index, from, to }]` | Entry `index` of a `RestraintForce` added to the simulation, by `set`: `from` and `to` give the same keys of `{ point: { x, y }, k, r0, w }`, in internal units (kcal/(mol Å²), Å), as `RestraintForce` takes them, not the units style |
 
 Each step's changes are one topology transaction, and their energy change at fixed positions (the work the schedule does) goes to `sim.ledger.topology`, so `conserved` stays flat. Without charges a step is measured locally and booked (`begin({ work: true })`): the blend corrections before and after, the weight changes times `termEnergy`, and the restraints' energies before and after; it evaluates no full potential. Its forces are patched locally rather than evaluated again before the next half-kick: the blend corrections', the changed terms' (`termForces`) and the restraints' forces after minus before are added to the atoms' forces, and the rigid sets gather them again, which equals a full evaluation at those positions; a step that finds the forces already stale (an earlier hook edited something), or a simulation with `postForce` hooks (which may set or cap forces a patch would undo), leaves them for the next step to evaluate. A charge moves Coulomb, k-space and constant-potential energies, so each step of a Switch with charges is an energy transaction (two potential evaluations, and a force evaluation before the next half-kick). `addSwitch` sets the start values (`w = 0`) at once, with their work accounted. At `s = 1` the blends are cleared and an atom whose blend ends at 1 takes that species with `setSpecies`, keeping its charge (the charge entries own it); a species change can change the mass and so the kinetic energy, so that last step is an energy transaction. The Switch then leaves `sim.switches` and `onDone(sim)` runs, so `onDone` can start the next Switch on the same atoms.
 
@@ -288,7 +288,7 @@ Each step's changes are one topology transaction, and their energy change at fix
 
 A reaction's `apply(tx, candidate, sim)` runs twice for a candidate: first in a plain transaction that is rolled back, to read the atoms it edits before any draw (so `tx.dU()` is not available in it), then in the energy transaction that is committed. It must therefore make the same edits for a given state; its side effects outside the transaction happen twice, held and rejected candidates included, and it must not draw from `sim.rng`. Under `choose: 'all'` without Metropolis, the second run follows the edits of the candidates accepted before it in the round: a second run that also edits their atoms drops the candidate (not counted), and any other difference from the first run throws.
 
-A reaction's stabilization adds its thermostat alongside the simulation's own, which keeps acting on the stabilized atoms (LAMMPS `fix bond/react` takes them out of the thermostatted group instead), and while a thermostat on a group runs, `sim.momentumDof()` is 0, so a global thermostat targets two more degrees of freedom for the stabilization's duration.
+A reaction's stabilization adds its thermostat alongside the simulation's own, which keeps acting on the stabilized atoms (LAMMPS `fix bond/react` takes them out of the thermostatted group instead), and while a thermostat on a group runs, `sim.momentumDof()` is 0, so a global thermostat targets two more degrees of freedom for the stabilization's duration. The ledger keeps the jump this gives a global Nosé-Hoover chain's reservoir, and a removed stabilization chain's reservoir, so `conserved` stays continuous.
 
 `VelocityLimit` caps free atoms only: it leaves rigid-body members, fixed and kinematic atoms alone, so a stabilization of atoms in rigid bodies limits nothing.
 
@@ -383,7 +383,7 @@ A subclass of `Thermostat` implements `apply(channels, dt, sim)`.
 
 ### Energy ledger
 
-`sim.ledger` keeps what makes `conserved = kinetic + potential - heat - work + reservoir - topology` constant up to integration error: `heat` from the thermostats (`heat(sim.thermostats)`, including removed ones), `work` from kinematic sites, `reservoir(sim.thermostats)` (a Nosé-Hoover chain's energy), `topology` (the energy topology edits committed with `{ energy: true }` added, and that booked by `{ work: true }` ones) and `epoch`, which `bump()` advances at discrete external changes (including topology edits committed without `energy`) across which `conserved` jumps.
+`sim.ledger` keeps what makes `conserved = kinetic + potential - heat - work + reservoir - topology` constant up to integration error: `heat` from the thermostats and velocity limits (`heat([...sim.thermostats, ...sim.velocityLimits])`, including removed ones), `work` from kinematic sites, `reservoir(sim.thermostats)` (a Nosé-Hoover chain's energy, plus what `keepReservoir(e)` kept when a thermostat was added or removed: a removed chain's reservoir and the jump of one whose degrees of freedom changed), `topology` (the energy topology edits committed with `{ energy: true }` added, and that booked by `{ work: true }` ones) and `epoch`, which `bump()` advances at discrete external changes (including topology edits committed without `energy`) across which `conserved` jumps.
 
 ## Renderers
 

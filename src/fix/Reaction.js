@@ -215,7 +215,8 @@ export class Reaction {
         stats.dU = dU;
         if (accepted) {
             stats.accepted++;
-            if (this.stabilize && touched.length) this._hold(sim, touched);
+            // A listener of this round may have removed the reaction, which then holds nothing.
+            if (this.stabilize && touched.length && this._sim === sim) this._hold(sim, touched);
         } else stats.rejected++;
         for (const listener of this._listeners[accepted ? 'react' : 'reject']) listener({ candidate, dU });
     }

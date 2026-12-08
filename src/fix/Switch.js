@@ -30,10 +30,11 @@ const entry = (where, e, keys) => {
 // units style), as LAMMPS fix adapt; sim.addSwitch(sw) starts it. At each step's end w = shape(t / duration) sets every
 // quantity to from + w (to - from) in one topology transaction, and the energy change at fixed positions goes to the
 // ledger's topology term, so conserved stays flat. Without charges the change is measured from the terms, blends and
-// restraints alone and booked ({ work: true }), and the forces are patched the same way; a charge moves Coulomb, k-space and constant-potential energies, so a
-// step that sets charges, and the completion when it changes a species, is measured by an energy transaction. At the
-// end the blends are cleared, an atom blended to 1 takes its blend species (keeping its charge), the Switch removes
-// itself and onDone(sim) runs.
+// restraints alone and booked ({ work: true }), and the forces are patched the same way; a charge moves Coulomb,
+// k-space and constant-potential energies, so a step that sets charges, and the completion when it changes a species,
+// is measured by an energy transaction. At the end the blends are cleared, an atom blended to 1 takes its blend
+// species (keeping its charge), the Switch removes itself and onDone(sim) runs. Restraint values are in internal units,
+// as RestraintForce.set takes them.
 export class Switch {
     constructor(options = {}) {
         rejectUnknown('Switch', options, ['duration', 'shape', 'terms', 'charges', 'blends', 'restraints', 'onDone']);
@@ -67,6 +68,7 @@ export class Switch {
         this.done = false;
         this.work = 0;
         this._sim = null;
+        this._stopped = false;
         this._elapsed = 0;
         this._duration = 0;
         this._atoms = new Set();
@@ -130,7 +132,7 @@ export class Switch {
 
     // sim.addSwitch: validates against the simulation, then sets the start values (w = 0) with their work booked.
     _start(sim) {
-        if (this._sim || this.done) throw new RangeError('addSwitch: the Switch has been added to a simulation already');
+        if (this._sim || this.done || this._stopped) throw new RangeError('addSwitch: the Switch has been added to a simulation already');
         const top = sim.topology, held = new Set();
         for (const e of this.terms) e.atoms.forEach(a => held.add(a));
         for (const e of [...this.charges, ...this.blends]) held.add(e.atom);
@@ -165,8 +167,14 @@ export class Switch {
         return out;
     }
 
+    // sim.removeSwitch; a Switch removed by an earlier hook of the same step is still in that step's hook list.
+    _stop() {
+        this._stopped = true;
+        this._atoms = new Set();
+    }
+
     _step(sim) {
-        if (sim._relaxing) return;
+        if (sim._relaxing || this._stopped) return;
         if (sim.topology.inTransaction) throw new RangeError('Switch: a topology transaction is open during a step; commit or roll it back before stepping');
         const elapsed = this._elapsed + sim.dt;
         // Within rounding of the duration, so that a duration a whole number of steps long takes that many.

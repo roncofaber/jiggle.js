@@ -161,15 +161,18 @@ export class Simulation {
     removeForce(force: object): this;
     addConstraint(constraint: Constraint): this;
     removeConstraint(constraint: Constraint): this;
+    /** The jump of a Nose-Hoover chain's reservoir when the momentum degrees of freedom change is kept in the ledger, so conserved stays continuous. */
     addThermostat(thermostat: Thermostat): this;
-    /** Its heat stays in the ledger. */
+    /** Its heat and reservoir stay in the ledger, as does the reservoir jump of a chain whose degrees of freedom change. */
     removeThermostat(thermostat: Thermostat): this;
     addGroup(name: string, indices: ArrayLike<number>): this;
     /** Starts a Switch: sets its start values now (their work accounted) and runs it from the end-of-step hooks until it completes. Refuses atoms another running Switch holds, a blend atom that already has a blend, and an open topology transaction. */
     addSwitch(sw: Switch): this;
+    /** Stops a running Switch where it is: what it set keeps its value, a blend included, nothing more is booked, its atoms are free again and onDone does not run. */
+    removeSwitch(sw: Switch): this;
     /** Runs a Reaction from the end-of-step hooks until removed; refused in an open topology transaction. */
     addReaction(reaction: Reaction): this;
-    /** Ends its stabilizations at once. */
+    /** Ends its stabilizations at once, also when called from one of its listeners. */
     removeReaction(reaction: Reaction): this;
     addVelocityLimit(limit: VelocityLimit): this;
     /** Its heat stays in the ledger. */
@@ -229,8 +232,12 @@ export class EnergyLedger {
     bump(): void;
     /** Keeps a removed thermostat's or velocity limit's heat. */
     retire(part: { heat: number }): void;
+    /** The heat of parts (pass the thermostats and sim.velocityLimits), plus that of retired parts. */
     heat(parts: { heat: number }[]): number;
+    /** The thermostats' reservoirs, plus the reservoir energy kept when thermostats were added or removed. */
     reservoir(thermostats: Thermostat[]): number;
+    /** Adds e (kcal/mol) to the kept reservoir energy. */
+    keepReservoir(e: number): void;
 }
 
 /** The step scheme; sets, thermostats, constraints and forces are its parts. */
@@ -1240,7 +1247,7 @@ export interface SwitchOptions {
     charges?: ({ atom: number } & SwitchRamp<number>)[];
     /** Pair blends of an atom to a species, 0 to 1 (topology.setBlend); at completion cleared, and the atom takes the species (keeping its charge) where `to` is 1. */
     blends?: ({ atom: number; species: string } & SwitchRamp<number>)[];
-    /** An entry of a RestraintForce added to the simulation (RestraintForce.set); from and to give the same keys. */
+    /** An entry of a RestraintForce added to the simulation (RestraintForce.set); from and to give the same keys, in internal units (kcal/(mol Å²), Å) as RestraintForce takes them. */
     restraints?: ({ force: RestraintForce; index: number } & SwitchRamp<{ point?: { x: number; y: number }; k?: number; r0?: number; w?: number }>)[];
     /** Runs once the Switch has completed and left sim.switches. */
     onDone?: ((sim: Simulation) => void) | null;

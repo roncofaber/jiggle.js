@@ -9,8 +9,9 @@ const ARITY = { bond: 2, angle: 3, trigonal: 4 };
 // the terms whose type is in skipTypes; a style multiplies each term's energy and force by table.weight[t] and says
 // so with weighted = true (topology.setWeight). A style implements applyTerms(store, sim, from, to), which apply calls
 // for every term, and potentialEnergy(store, sim, from, to); with a range both take only the terms with index from to
-// to - 1, which termEnergy and termForces read, and a weighted style must honour it. From an explicit list it holds a private table with one type per term,
-// whose atom indices cannot follow a swap-remove, so removing a particle is refused.
+// to - 1, which termEnergy and termForces read, and a weighted style must honour it. From an explicit list it holds a
+// private table with one type per term, whose atom indices cannot follow a swap-remove, so removing a particle is
+// refused.
 export class BondedForce extends Force {
     constructor({ kind, keys, list, atoms, fromTopology = {} }, { topology = null, kind: given = kind, skipTypes = null } = {}) {
         super();

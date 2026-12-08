@@ -9,11 +9,16 @@ export class EnergyLedger {
         this.topology = 0;
         this.epoch = 0;
         this._retiredHeat = 0;
+        this._keptReservoir = 0;
     }
 
     bump() { this.epoch++; }
 
     retire(thermostat) { this._retiredHeat += thermostat.heat; }
+
+    // Reservoir energy that left the thermostats (a removed chain's, or a jump of the degrees of freedom), kept in the
+    // conserved quantity.
+    keepReservoir(e) { this._keptReservoir += e; }
 
     heat(thermostats) {
         let h = this._retiredHeat;
@@ -22,7 +27,7 @@ export class EnergyLedger {
     }
 
     reservoir(thermostats) {
-        let r = 0;
+        let r = this._keptReservoir;
         for (const t of thermostats) r += t.reservoir();
         return r;
     }

@@ -249,6 +249,7 @@ test('rigid molecules come from templates and skip their own pairs', () => {
     });
     const one = createSystem(input([{ template: 'water', x: 10, y: 10 }]));
     assert.equal(one.store.count, 3);
+    assert.ok(Math.abs(one.query.distance(0, 1) - 1) < 1e-12, `O-H ${one.query.distance(0, 1)} Å before any step`);
     assert.equal(one.energy().potential, 0);
     const two = createSystem(input([{ template: 'water', x: 10, y: 10 }, { template: 'water', x: 14, y: 10, theta: 1 }], { velocity: { temperature: 300 } }));
     assert.notEqual(two.energy().potential, 0);

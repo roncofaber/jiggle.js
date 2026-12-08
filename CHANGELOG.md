@@ -13,7 +13,7 @@
 - `topology.setWeight(kind, atoms, w)` and `TermTable.weight`: per-term weights the bonded styles multiply energy and force by, with `termEnergy`, `termForces` and `applyTerms` on the bonded forces.
 - `topology.setBlend(i, species, w)`, `clearBlend(i)` and `blends()`: pair blends between two species.
 - `topology.begin({ work: true })` with `tx.book(dU)`, for edits whose energy change the caller measures, and `tx.onRollback(fn)`.
-- `Switch`, `sim.addSwitch` and `sim.switches`: term weights, charges, pair blends and restraints ramped over time, as LAMMPS `fix adapt`, with the work in `sim.ledger.topology`.
+- `Switch`, `sim.addSwitch`, `removeSwitch` and `sim.switches`: term weights, charges, pair blends and restraints ramped over time, as LAMMPS `fix adapt`, with the work in `sim.ledger.topology`.
 - `Reaction`, `sim.addReaction`, `removeReaction` and `sim.reactions`, as LAMMPS `fix bond/react` without templates.
 - `bondBreak` and `bondCreate`, reactions after LAMMPS `fix bond/break` and `fix bond/create`.
 - `VelocityLimit`, `sim.addVelocityLimit`, `removeVelocityLimit` and `sim.velocityLimits`, and the `nve/limit` fix style, as LAMMPS `fix nve/limit`, with the kinetic energy removed tallied as heat.
@@ -26,6 +26,10 @@
 - A rollback leaves the neighbour lists of `lj/sf/coul/*` as they were before `begin()`, so the steps after it are bit for bit those of a simulation that never began the transaction.
 - Topology edits rebuild only what they change: a charge edit that keeps charged atoms charged no longer rebuilds the `lj/sf/coul/*` lists, and edits that leave the integrated atoms alone no longer rebuild the free-atom set or the thermostats' channels.
 - `begin({ energy: true })` evaluates the potential once when re-solving a `ConstantPotential` leaves the electrode charges as they were, and `ConstantPotential.saveState()` keeps the factorization instead of copying it.
+- `sim.addThermostat` and `removeThermostat` keep in the ledger a removed Nose-Hoover chain's reservoir and the reservoir jump of a chain whose degrees of freedom they change (`ledger.keepReservoir(e)`), so `conserved` stays continuous.
+
+### Fixed
+- `createSystem` places rigid-body members before it returns, so `sim.query`, `store.x` and `computeForces()` see them before the first step.
 
 ## [0.28.0] - 2026-12-07
 
