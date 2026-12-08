@@ -123,7 +123,7 @@ export class Simulation {
     readonly switches: readonly Switch[];
     /** The added Reactions. */
     readonly reactions: readonly Reaction[];
-    /** The velocity limits, those of running stabilizations included; the integrator caps after each kick's constraint projection and before each drift. */
+    /** The velocity limits, those of running stabilizations included; the integrator caps once a step, between the drifts after the thermostats, so the displacement bound is approximate (about dt^2 |F| / m over). */
     readonly velocityLimits: readonly VelocityLimit[];
     ledger: EnergyLedger;
     /** Bonds, angles, species, special levels and rigid membership; edited by commands and transactions. */
@@ -776,7 +776,7 @@ export interface SystemAtom { species: string; x: number; y: number; vx?: number
 export type SystemFix =
     | { style: 'langevin' | 'nvt' | 'temp/berendsen'; temperature: number; damp: number }
     | { style: 'andersen'; temperature: number; nu: number }
-    /** Caps the group's displacement per step at xmax (length), as LAMMPS fix nve/limit. */
+    /** Caps the group's speed at xmax / dt (xmax in length), as LAMMPS fix nve/limit, once a step between the drifts: an approximate bound on the displacement per step. */
     | { style: 'nve/limit'; group: string; xmax: number }
     /** A RestraintForce, with k in energy/length^2 and r0 and the points in length of the units style. */
     | { style: 'restrain'; entries: (TetherEntry | DistanceRestraintEntry)[] }

@@ -228,8 +228,8 @@ registerFixStyle('freeze', {
         return null;
     },
 });
-// Caps the group's displacement per step at xmax (length), as LAMMPS fix nve/limit, tallying the kinetic energy it
-// removes as heat.
+// Caps the group's speed once a step, between the drifts, at xmax (length) per step, as LAMMPS fix nve/limit but with
+// an approximate displacement bound, tallying the kinetic energy it removes as heat.
 registerFixStyle('nve/limit', {
     keys: { group: null, xmax: 'length' },
     make({ group, xmax }, { sim }) {
