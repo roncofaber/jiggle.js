@@ -166,7 +166,14 @@ export class Topology {
     _setBlend(i, blend) {
         const old = this._blends.get(i);
         if (blend) this._blends.set(i, blend); else this._blends.delete(i);
-        if (old?.species !== blend?.species) this._blendKey = ++this._clock;
+        if (old && blend && old.species === blend.species) {
+            const atoms = this._blendAtoms;
+            let k = 0;
+            while (atoms[k] !== i) k++;
+            this._blendW[k] = blend.w;
+            return;
+        }
+        this._blendKey = ++this._clock;
         this._packBlends();
     }
 
@@ -584,6 +591,9 @@ class Transaction {
         this._fraction(where, w);
         const pair = top._pair, f = pair?.forces.find(force => typeof force.blendCorrection !== 'function');
         if (f) throw new RangeError(`${where}: pair style '${pair.style}' made a ${f.constructor.name} without blendCorrection, so it cannot blend species`);
+        if (!top.sim.forces.some(force => typeof force.blendCorrection === 'function' && force.blendsSpecies !== false)) {
+            throw new RangeError(`${where}: no pair force of the simulation blends species (none has blendCorrection), so a blend would change nothing`);
+        }
         this._blend(i, { species, w });
     }
 

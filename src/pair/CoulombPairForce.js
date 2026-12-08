@@ -30,7 +30,10 @@ export class CoulombPairForce extends Force {
     // Charges are read per atom, so a species defined later changes nothing here.
     adoptTypes() {}
 
-    // Pair blends leave the charges alone (a Switch interpolates them with setCharge), so there is nothing to correct.
+    // Pair blends leave the charges alone (a Switch interpolates them with setCharge), so there is nothing to correct,
+    // and a simulation with no other pair force refuses setBlend.
+    blendsSpecies = false;
+
     blendCorrection() { return 0; }
 
     assertRemovable() { if (this._special.special) SpecialPairs.refuseRemoval(this); }

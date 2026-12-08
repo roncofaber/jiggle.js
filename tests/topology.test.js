@@ -679,6 +679,24 @@ test('a pair blend at w = 0 and w = 1 equals the plain species exactly, and is l
     }
 });
 
+test('a blend under lj/sf/coul/dsf follows neighbours that close in from beyond its partner scan', () => {
+    const run = blend => {
+        const atoms = [{ species: 'A', x: 20, y: 20 }];
+        for (let k = 0; k < 8; k++) { const t = 2 * Math.PI * k / 8, r = 13 + 0.1 * k; atoms.push({ species: 'C', x: 20 + r * Math.cos(t), y: 20 + r * Math.sin(t) }); }
+        const sim = createSystem({
+            box: { width: 40, height: 40 }, integrator: 'verlet', timestep: 1, pair: { style: 'lj/sf/coul/dsf', cutoff: 8 }, atoms,
+            forceField: { A: { mass: 12, epsilon: 0.2, sigma: 3 }, B: { mass: 12, epsilon: 0.15, sigma: 3.2 }, C: { mass: 1000, epsilon: 0.3, sigma: 2.6 } },
+        });
+        const { x, y, vx, vy } = sim.store;
+        for (let k = 1; k <= 8; k++) { const r = Math.hypot(20 - x[k], 20 - y[k]); vx[k] = 0.15 * (20 - x[k]) / r; vy[k] = 0.15 * (20 - y[k]) / r; }
+        if (blend) sim.topology.setBlend(0, 'B', 1); else sim.topology.setSpecies(0, 'B');
+        for (let k = 0; k < 50; k++) sim.step();
+        assert.ok(Math.hypot(x[1] - x[0], y[1] - y[0]) < 7, 'the ring is inside the cutoff');
+        return [...x.subarray(0, 9), ...y.subarray(0, 9)];
+    };
+    allNear(run(true), run(false), 'positions');
+});
+
 test('two blended partners are bilinear', () => {
     for (const style of ['lj/cut/coul/dsf', 'lj/sf/coul/dsf']) {
         const sim = blendSystem(style), wi = 0.3, wj = 0.6;
@@ -720,4 +738,5 @@ test('a term weight scales energy and force and rolls back', () => {
     const top = build().topology;
     assert.throws(() => top.setWeight('bond', [0, 1], -0.1), /^RangeError: topology\.setWeight: w must be a number from 0 to 1/);
     assert.throws(() => top.setWeight('bond', [1, 2], 0.5), /^RangeError: topology\.setWeight: there is no bond 1-2/);
+    assert.throws(() => top.setBlend(1, 'O', 0.5), /^RangeError: topology\.setBlend: no pair force of the simulation blends species/);
 });

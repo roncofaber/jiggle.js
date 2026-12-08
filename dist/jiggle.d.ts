@@ -1171,6 +1171,8 @@ export class CoulombPairForce {
     setSpecial(special: SpecialPairs | Topology | null, weights?: { coul: number[]; lj?: number[] }): this;
     /** Does nothing: charges are read per atom. */
     adoptTypes(from: CoulombPairForce): void;
+    /** False: it blends nothing, so a simulation whose only pair force it is refuses setBlend. */
+    readonly blendsSpecies: false;
     /** Returns 0: pair blends leave the charges alone. */
     blendCorrection(store: ParticleStore, sim: Simulation, fx?: Float64Array | null, fy?: Float64Array | null): number;
     apply(store: ParticleStore, sim: Simulation): void;
@@ -1233,7 +1235,7 @@ export class PackedPairForce {
     invalidate(): void;
     /** As PairForce.adoptTypes: the LJ tables of a force made for a larger species table. The clamp stays this force's (the build's default unless clamp was given), so pass clamp to match a fresh build exactly. */
     adoptTypes(from: PackedPairForce): void;
-    /** The pair blends' correction (topology.setBlend), which apply and potentialEnergy add after the main kernel: with fx and fy it adds the forces, else returns the energy (kcal/mol). setBlend needs it on every force a createSystem pair style made. */
+    /** The pair blends' correction (topology.setBlend), which apply and potentialEnergy add after the main kernel: with fx and fy it adds the forces, else returns the energy (kcal/mol), for the present positions. setBlend needs it on every force a createSystem pair style made, and on at least one pair force other than CoulombPairForce. */
     blendCorrection(store: ParticleStore, sim: Simulation, fx?: Float64Array | null, fy?: Float64Array | null): number;
     apply(store: ParticleStore, sim: Simulation): void;
     potentialEnergy(store: ParticleStore, sim: Simulation): { coulomb: number; lj: number };
@@ -1466,7 +1468,7 @@ export class PairForce<E = any> {
     setSpecial(special: SpecialPairs | Topology | null, weights?: { lj: number[] }): this;
     /** Takes the type tables of a force the same pair style made for a larger species table (topology.defineSpecies). */
     adoptTypes(from: this): void;
-    /** The pair blends' correction (topology.setBlend), which apply and potentialEnergy add after the main kernel: with fx and fy it adds the forces, else returns the energy (kcal/mol). setBlend needs it on every force a createSystem pair style made. */
+    /** The pair blends' correction (topology.setBlend), which apply and potentialEnergy add after the main kernel: with fx and fy it adds the forces, else returns the energy (kcal/mol), for the present positions. setBlend needs it on every force a createSystem pair style made, and on at least one pair force other than CoulombPairForce. */
     blendCorrection(store: ParticleStore, sim: Simulation, fx?: Float64Array | null, fy?: Float64Array | null): number;
     apply(store: ParticleStore, sim: Simulation, context?: object): void;
     potentialEnergy(store: ParticleStore, sim: Simulation): number;

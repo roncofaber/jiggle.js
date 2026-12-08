@@ -459,16 +459,22 @@ export class PackedPairForce extends Force {
         }
         const { fx, fy } = store, map = this.map;
         for (let a = 0; a < n; a++) { const m = map[a]; fx[m] += lfx[a]; fy[m] += lfy[a]; }
-        if (sim.topology?._blendCount) this.blendCorrection(store, sim, fx, fy);
+        if (sim.topology?._blendCount) this._blendCorrection(store, sim, fx, fy);
     }
 
-    // The LJ part of the pair blends (topology.setBlend), after the main kernel: adds the forces to fx and fy when given
-    // or else returns the energy. The blended atoms' partners come from a scan at the LJ cutoff plus two skins, kept while
-    // the lists stand and no blended atom has moved half a skin: a listed site moves at most a skin meanwhile, and a
-    // blended atom need not be a site.
+    // The LJ part of the pair blends (topology.setBlend): adds the forces to fx and fy when given, or else returns the
+    // energy, with the lists brought up to date first as apply and potentialEnergy do.
     blendCorrection(store, sim, fx = null, fy = null) {
+        if (!sim.topology?._blendCount) return 0;
+        this._prepare(store, sim);
+        return this._blendCorrection(store, sim, fx, fy);
+    }
+
+    // After _prepare, which the partner list's validity rests on. The blended atoms' partners come from a scan at the LJ
+    // cutoff plus two skins, kept while the lists stand and no blended atom has moved half a skin: a listed site moves
+    // at most a skin meanwhile, and a blended atom need not be a site.
+    _blendCorrection(store, sim, fx, fy) {
         const top = sim.topology;
-        if (!top?._blendCount) return 0;
         const b = this._blendPartners ??= new BlendPartners(), ljType = this.ljType;
         if (b.stale(this.rebuilds, top._specialKey, top._speciesKey, top._posKey, store.count, top._blendKey) || b.moved(store, sim, top, 0.25 * this.skin * this.skin)) {
             b.build(store, sim, top, this.rcL + 2 * this.skin, j => ljType[j] >= 0);
@@ -531,7 +537,7 @@ export class PackedPairForce extends Force {
                 if (d2 < clamp2) lj += (i6 / r2 * (a12[tp] * i6 - a6[tp]) - fc[tp]) * (clamp2 - d2) / 2;
             }
         }
-        if (sim.topology?._blendCount) lj += this.blendCorrection(store, sim);
+        if (sim.topology?._blendCount) lj += this._blendCorrection(store, sim, null, null);
         return { coulomb: coul, lj };
     }
 }
