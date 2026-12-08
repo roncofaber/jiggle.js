@@ -405,27 +405,7 @@ Refusals:
 
 #### Reaction and VelocityLimit
 
-`Reaction`, `bondBreak`, `bondCreate` and `VelocityLimit`, their options and refusals are in [Reactions and switching](reactions.md#reactions). These notes are on how they run.
-
-A reaction's `apply(tx, candidate, sim)` runs twice for a candidate:
-
-1. In a plain transaction that is rolled back, to read the atoms it edits before any draw, so `tx.dU()` is not available there.
-2. In the energy transaction that is committed.
-
-So `apply` must make the same edits for a given state, and must not draw from `sim.rng`. Its side effects outside the transaction happen at least twice, held and rejected candidates included, and again for a candidate tried a second time (below).
-
-- The second run is checked against the first, atom by atom: the atoms edited, their positions, velocities, charges, masses, species, blends and terms. A difference throws, except under `choose: 'all'`.
-- Under `choose: 'all'` without Metropolis, the second run follows the edits of the candidates accepted before it in the round. A candidate that also edits their atoms, or leaves its own atoms otherwise, is dropped without being counted and gives its atoms back. The candidates that only its atoms kept out are then tried again, `accept` included, on the state the commit left.
-
-Stabilization:
-
-- A reaction's stabilization adds its thermostat alongside the simulation's own, which keeps acting on the stabilized atoms. LAMMPS `fix bond/react` takes them out of the thermostatted group instead.
-- While a thermostat on a group runs, `sim.momentumDof()` is 0, so a global thermostat targets two more degrees of freedom for the stabilization's duration. The ledger keeps the jump this gives a global Nosé-Hoover chain's reservoir, and a removed stabilization chain's reservoir, so `conserved` stays continuous.
-
-`VelocityLimit`:
-
-- It caps free atoms only, leaving rigid-body members, fixed and kinematic atoms alone, so a stabilization of atoms in rigid bodies limits nothing.
-- It caps once a step, between the drifts after the thermostats, where its heat is exact. Its displacement bound is therefore approximate: a step can exceed `maxDisplacement` by about `dt² |F| / m` from the kicks around the cap.
+`Reaction`, `bondBreak`, `bondCreate` and `VelocityLimit` are in [Reactions and switching](reactions.md#reactions), with their options, how a round runs, and their refusals.
 
 #### ConstantPotential
 
