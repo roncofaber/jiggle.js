@@ -292,6 +292,8 @@ test('a bond or angle inside one rigid body is refused', () => {
     const top = sim.topology, set = sim._userSets[0], [o, h1, h2] = set.members;
     assert.throws(() => top.addBond('OH', o, h1), /^RangeError: topology\.addBond: atoms 3, 4 are members of rigid body 0 of set 'w', which keeps them rigid/);
     assert.throws(() => top.addAngle('HOH', h1, o, h2), /rigid body 0/);
+    assert.throws(() => top.setPosition(h1, 5, 5), /^RangeError: topology\.setPosition: atom 4 is a member of rigid body 0 of set 'w'/);
+    assert.throws(() => top.setVelocity(h1, 0, 0), /topology\.setVelocity: atom 4 is a member of rigid body 0/);
     top.addAngle('HOH', 1, o, h2);
     top.addBond('OH', 0, 1);
     assert.throws(() => top.adopt(set, [0, 1, 2]), /atoms 0 and 1 are bonded/);
@@ -542,4 +544,66 @@ test('a constrained bond added in an energy commit under Nose-Hoover chains keep
     const start = sim.energy().conserved;
     for (let k = 0; k < 5; k++) sim.step();
     assert.ok(Math.abs(sim.energy().conserved - start) < 1e-4, `conserved ${sim.energy().conserved}, epoch start ${start}`);
+});
+
+const dsfWaters = (n = 49, extra = {}) => {
+    const atoms = [], bonds = [];
+    for (let m = 0; m < n; m++) {
+        const x = 3.6 * (m % 7) + 1.8, y = 3.6 * Math.floor(m / 7) + 1.8, t = 0.7 * m;
+        atoms.push({ species: 'O', x, y }, ...[-0.9, 0.9].map(d => ({ species: 'H', x: x + 0.96 * Math.cos(t + d), y: y + 0.96 * Math.sin(t + d) })));
+        bonds.push(['OH', 3 * m, 3 * m + 1], ['OH', 3 * m, 3 * m + 2]);
+    }
+    return createSystem({
+        box: { width: 25.2, height: 25.2 }, timestep: 0.5, seed: 1, velocity: { temperature: 300, seed: 1 }, ...extra,
+        forceField: { O: { mass: 16, q: -0.8, epsilon: 0.15, sigma: 3.15 }, H: { mass: 1, q: 0.4, epsilon: 0, sigma: 1 }, bonds: { OH: { K: 450, r0: 0.96 } } },
+        atoms, pair: { style: 'lj/sf/coul/dsf', cutoff: 6, coulCutoff: 6, alpha: 0.2 }, bond: { style: 'harmonic' }, bonds,
+    });
+};
+
+test('a position edit rolls back exactly and dU after it equals a fresh evaluation', () => {
+    const a = dsfWaters(), b = dsfWaters(), n = a.store.count;
+    for (let k = 0; k < 11; k++) { a.step(); b.step(); }
+    const snap = () => ['x', 'y', 'vx', 'vy', 'imageX', 'imageY'].map(key => [...b.store[key].subarray(0, n)]);
+    const before = snap(), u0 = b.energy().potential;
+    const tx = b.topology.begin({ energy: true });
+    tx.setPosition(3, -2.3, 28.1);
+    const dU = tx.dU(), moved = { x: b.store.x[3], y: b.store.y[3], ix: b.store.imageX[3], iy: b.store.imageY[3] };
+    assert.ok(moved.x >= 0 && moved.x < 25.2 && moved.y >= 0 && moved.y < 25.2 && moved.ix === -1 && moved.iy === 1, JSON.stringify(moved));
+    const fresh = dsfWaters();
+    for (const key of ['x', 'y']) fresh.store[key].set(b.store[key].subarray(0, n));
+    assert.ok(Math.abs(dU - (fresh.energy().potential - u0)) <= 1e-12 * Math.max(1, Math.abs(dU)), `dU ${dU}`);
+    tx.rollback();
+    assert.deepEqual(snap(), before);
+    for (let k = 0; k < 20; k++) { a.step(); b.step(); }
+    for (const key of ['x', 'y', 'vx', 'vy']) assert.deepEqual([...b.store[key].subarray(0, n)], [...a.store[key].subarray(0, n)], key);
+});
+
+test('a velocity edit enters the energy commit\'s kinetic change', () => {
+    const run = edit => {
+        const sim = dsfWaters(49, { integrator: 'verlet' }), e0 = sim.energy().conserved;
+        let drift = 0;
+        for (let k = 0; k < 100; k++) {
+            if (k === 50 && edit) {
+                const tx = sim.topology.begin({ energy: true });
+                tx.setVelocity(0, 0.02, -0.03);
+                tx.commit();
+                assert.equal(sim.ledger.epoch, 0);
+            }
+            sim.step();
+            drift = Math.max(drift, Math.abs(sim.energy().conserved - e0));
+        }
+        return drift;
+    };
+    const plain = run(false), edited = run(true);
+    assert.ok(edited < 2 * plain, `drift ${edited} with the edit, ${plain} without`);
+});
+
+test('the velocity of a fixed atom is refused and its position can be moved', () => {
+    const sim = dsfWaters(), top = sim.topology;
+    sim.store.fixed[1] = 1;
+    sim.markTopologyStale();
+    assert.throws(() => top.setVelocity(1, 0, 0), /atom 1 is fixed/);
+    top.setPosition(1, 5, 5);
+    assert.equal(sim.store.x[1], 5);
+    assert.throws(() => top.setPosition(0, NaN, 1), /finite/);
 });

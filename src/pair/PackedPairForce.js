@@ -76,7 +76,7 @@ export class PackedPairForce extends Force {
         this.anchored = anchored ?? new Uint8Array(0);
         this._flagged = Math.min(this.alwaysCharged.length, this.anchored.length);
         this.topology = null;
-        this._seen = { special: -1, species: -1, count: -1 };
+        this._seen = { special: -1, species: -1, pos: -1, count: -1 };
         this._charged = new Uint8Array(0);
         this._builtType = new Int32Array(0);
         this._spare = null;
@@ -190,7 +190,7 @@ export class PackedPairForce extends Force {
             this.ljType.set(this._builtType.subarray(0, store.count));
             return;
         }
-        if (top._specialKey === seen.special && this._sameSites(store)) { seen.species = top._speciesKey; return; }
+        if (top._specialKey === seen.special && top._posKey === seen.pos && this._sameSites(store)) { seen.species = top._speciesKey; return; }
         if (top._tx && this._spare?.tx !== top._txCount) { this._swap(); this._spare.tx = top._txCount; }
         this.stale = true;
     }
@@ -198,7 +198,7 @@ export class PackedPairForce extends Force {
     _swap() {
         const spare = this._spare ??= {};
         for (const k of LIST) { const v = this[k]; this[k] = k in spare ? spare[k] : blank(v); spare[k] = v; }
-        this._seen ??= { special: -1, species: -1, count: -1 };
+        this._seen ??= { special: -1, species: -1, pos: -1, count: -1 };
     }
 
     // Whether every atom has the LJ type and the charged flag the lists were built with.
@@ -223,7 +223,7 @@ export class PackedPairForce extends Force {
         this._buf('_builtType', Int32Array, count).set(ljType.subarray(0, count));
         const top = this.topology, seen = this._seen;
         seen.count = count;
-        if (top) { seen.special = top._specialKey; seen.species = top._speciesKey; }
+        if (top) { seen.special = top._specialKey; seen.species = top._speciesKey; seen.pos = top._posKey; }
         const molId = special ? this._mol : null, bonded = special ? this._bonded : null, wl = this._wl, wc = this._wc;
         const rl = Math.max(this.rcC, this.rcL) + this.skin, rl2 = rl * rl;
         const rC2 = (this.rcC + this.skin) ** 2, rL2 = (this.rcL + this.skin) ** 2;

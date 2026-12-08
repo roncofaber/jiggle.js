@@ -40,6 +40,7 @@ export class Topology {
         this._clock         = 0;
         this._specialKey    = 0;
         this._speciesKey    = 0;
+        this._posKey        = 0;
         this._setWeights('topology.weights', { lj: [0, 0, 0], coul: [0, 0, 0] });
     }
 
@@ -268,6 +269,8 @@ export class Topology {
     removeAngle(i, j, k)           { this._once('removeAngle', tx => tx.removeAngle(i, j, k)); }
     setSpecies(i, name, options)   { this._once('setSpecies', tx => tx.setSpecies(i, name, options)); }
     setCharge(i, q)                { this._once('setCharge', tx => tx.setCharge(i, q)); }
+    setPosition(i, x, y)           { this._once('setPosition', tx => tx.setPosition(i, x, y)); }
+    setVelocity(i, vx, vy)         { this._once('setVelocity', tx => tx.setVelocity(i, vx, vy)); }
     dissolve(set, b)               { this._once('dissolve', tx => tx.dissolve(set, b)); }
     adopt(set, members, pose)      { this._once('adopt', tx => tx.adopt(set, members, pose)); }
 
@@ -392,7 +395,7 @@ class Transaction {
         this._electrodes = this._solvers.map(s => ({ charge: this._gold(s, new Float64Array(s.gold.length)), field: s.field?.field }));
         this._states = energy ? this._solvers.map(s => s.saveState?.() ?? null) : null;
         this._forces = { stale: sim._forcesStale, evaluations: sim._forceEvaluations, marks: sim._staleMarks };
-        this._keys = { special: topology._specialKey, species: topology._speciesKey, snapshot: topology._snapshot, compiled: topology._compiled };
+        this._keys = { special: topology._specialKey, species: topology._speciesKey, pos: topology._posKey, snapshot: topology._snapshot, compiled: topology._compiled };
         this._before = energy ? this._energy(true) : null;
     }
 
@@ -516,6 +519,43 @@ class Transaction {
         this._atomsChanged = true;
         this._undo.push(() => { store.charge[i] = old; });
         this._changed(true);
+    }
+
+    // Moves atom i to (x, y) in the units style, folded by the boundary as a step folds a position (which also keeps
+    // the image counters, and reflects the velocity where the boundary does). Rigid members move with their body.
+    setPosition(i, x, y) {
+        const where = this._where('setPosition'), top = this._top, sim = top.sim, store = sim.store;
+        this._atoms(where, [i]);
+        this._notMember(where, i);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) throw new RangeError(`${where}: x and y must be finite numbers, got ${x}, ${y}`);
+        const restore = this._keep([i]);
+        store.x[i] = sim.units.toInternal('length', x);
+        store.y[i] = sim.units.toInternal('length', y);
+        const boundary = sim.boundary;
+        if (boundary && !boundary.contains(store.x[i], store.y[i], sim)) boundary.applyPosition(store, i, sim);
+        this._undo.push(restore);
+        top._posKey = top._speciesKey = ++top._clock;
+        sim._forcesStale = true;
+    }
+
+    // Sets atom i's velocity in the units style. The kinetic energy it changes is part of the energy commit's change.
+    setVelocity(i, vx, vy) {
+        const where = this._where('setVelocity'), store = this._top.sim.store;
+        this._atoms(where, [i]);
+        this._notMember(where, i);
+        if (store.fixed[i]) throw new RangeError(`${where}: atom ${i} is fixed and does not move`);
+        if (!Number.isFinite(vx) || !Number.isFinite(vy)) throw new RangeError(`${where}: vx and vy must be finite numbers, got ${vx}, ${vy}`);
+        const units = this._top.sim.units, restore = this._keep([i]);
+        store.vx[i] = units.toInternal('velocity', vx);
+        store.vy[i] = units.toInternal('velocity', vy);
+        this._undo.push(restore);
+    }
+
+    _notMember(where, i) {
+        const store = this._top.sim.store, b = store.body[i];
+        if (b < 0) return;
+        const body = this._body(i);
+        throw new RangeError(`${where}: atom ${i} is a member of ${body ? this._bodyName(body) : `rigid body ${b}`}, which moves it; move the body instead`);
     }
 
     // The rigid body atom i belongs to, as { set, b }, or null.
@@ -686,7 +726,7 @@ class Transaction {
         top.version++;
         if (this._atomsChanged) top.speciesVersion++;
         const k = this._keys;
-        top._specialKey = k.special; top._speciesKey = k.species; top._snapshot = k.snapshot; top._compiled = k.compiled;
+        top._specialKey = k.special; top._speciesKey = k.species; top._posKey = k.pos; top._snapshot = k.snapshot; top._compiled = k.compiled;
         sim.topologyVersion++;
     }
 
