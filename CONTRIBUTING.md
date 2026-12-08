@@ -54,7 +54,7 @@ A file holding a class is named after it in PascalCase (`LJForce.js`); a module 
 
 ## Build outputs
 
-The build writes three files to `dist/`: `jiggle.esm.js` (the whole library; also starts its own worker), `jiggle.umd.js` (script tag, main thread only) and `jiggle.worker.js` (the `jiggle.js/worker` entry for bundlers).
+The build writes `jiggle.esm.js`, `jiggle.esm.min.js` with its source map, `jiggle.umd.js` and `jiggle.worker.js` to `dist/`; [Installation](docs/install.md) says what each is for. `jiggle.d.ts` sits beside them but is written by hand.
 
 ## Demos
 
