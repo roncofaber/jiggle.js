@@ -20,12 +20,12 @@ const fn = (where, v) => {
 // Instant topology edits accepted by probability or Metropolis, as LAMMPS fix bond/react without templates; added
 // with sim.addReaction, it runs from the end-of-step hooks every `every` steps (none while sim.relax runs). A round
 // takes candidates(sim, sim.query), keeps those accept(candidate, sim) passes, and tries one at random ('one') or each
-// in order ('all'). A candidate passes the probability p first; then apply(tx, candidate, sim) edits in an energy
-// transaction. Under Metropolis each candidate has its own, accepted with min(1, exp(-(dU - offset) / kT)) (units
-// style) and committed, or rolled back; without it the accepted edits of a round share one, committed once, so a
-// round without an acceptance evaluates nothing. Either way the energy goes to ledger.topology. A candidate whose edit
-// touches an atom a running Switch or stabilization holds, or under 'all' an atom an earlier accepted candidate of the
-// round edited, is undone and not counted. The atoms an accepted edit touched get a VelocityLimit of maxDisplacement
+// in order ('all'). apply(tx, candidate, sim) edits in an energy transaction; a candidate whose edit touches an atom a
+// running Switch or stabilization holds, or under 'all' an atom an earlier accepted candidate of the round edited, is
+// undone and not counted (under 'one' another is picked). An eligible candidate passes the probability p, then under
+// Metropolis min(1, exp(-(dU - offset) / kT)) (units style). Under Metropolis each candidate has its own transaction;
+// without it the round's candidates share one, rejected edits are undone and the accepted ones committed once. Either
+// way the energy goes to ledger.topology. Stats, stabilizations and events follow the round's last commit. The atoms an accepted edit touched get a VelocityLimit of maxDisplacement
 // (length) and stabilize.thermostat(group, sim), if given, for stabilize.steps steps. The reaction's own rng (or seed)
 // draws the choices and acceptances, never the simulation's.
 export class Reaction {
@@ -116,6 +116,7 @@ export class Reaction {
         const list = [];
         for (const c of found) if (!this.accept || this.accept(c, sim)) list.push(c);
         const reacted = this.choose === 'all' ? new Set() : null, outcomes = [];
+        if (this.stabilize) this._thermostatting(sim, 'Reaction');
         this._shared = null;
         try {
             if (reacted) for (const c of list) this._attempt(sim, c, reacted, outcomes);
@@ -137,15 +138,11 @@ export class Reaction {
         for (const o of outcomes) this._record(sim, o);
     }
 
-    // Whether the candidate was attempted (accepted or rejected) rather than skipped for the atoms it touched. The
-    // probability is drawn before apply. Without Metropolis the accepted edits of a round share one energy transaction,
-    // which the round commits; a skipped candidate's edits are undone to a savepoint.
+    // Whether the candidate was attempted (accepted or rejected) rather than skipped for the atoms it touched, which are
+    // checked before any draw. Without Metropolis the accepted edits of a round share one energy transaction, which the
+    // round commits, and a skipped or rejected candidate's edits are undone to a savepoint.
     _attempt(sim, candidate, reacted, outcomes) {
-        if (this.probability < 1 && !(this.rng.random() < this.probability)) {
-            outcomes.push({ candidate, dU: null, accepted: false, touched: null });
-            return true;
-        }
-        const m = this.metropolis;
+        const m = this.metropolis, chance = () => this.probability >= 1 || this.rng.random() < this.probability;
         if (!m) {
             const tx = this._shared ??= sim.topology.begin({ energy: true }), mark = tx._mark();
             this._apply(tx, candidate, sim);
@@ -154,12 +151,14 @@ export class Reaction {
                 tx._undoTo(mark);
                 return false;
             }
-            if (reacted) for (const i of touched) reacted.add(i);
-            outcomes.push({ candidate, dU: null, accepted: true, touched });
+            const accepted = chance();
+            if (accepted && reacted) for (const i of touched) reacted.add(i);
+            if (!accepted) tx._undoTo(mark);
+            outcomes.push({ candidate, dU: null, accepted, touched });
             return true;
         }
         const tx = sim.topology.begin({ energy: true });
-        let dU, accepted, touched;
+        let dU = null, accepted, touched;
         try {
             this._apply(tx, candidate, sim);
             touched = tx.touched();
@@ -167,9 +166,12 @@ export class Reaction {
                 tx.rollback();
                 return false;
             }
-            dU = tx.dU();
-            const p = Math.min(1, Math.exp(-(dU - m.offset) / this._kT));
-            accepted = p >= 1 || this.rng.random() < p;
+            accepted = chance();
+            if (accepted) {
+                dU = tx.dU();
+                const p = Math.min(1, Math.exp(-(dU - m.offset) / this._kT));
+                accepted = p >= 1 || this.rng.random() < p;
+            }
             if (accepted) tx.commit();
             else tx.rollback();
         } catch (e) {
@@ -216,7 +218,6 @@ export class Reaction {
 
     _hold(sim, atoms) {
         const { steps, thermostat: make } = this.stabilize;
-        this._thermostatting(sim, 'Reaction');
         const limit = new VelocityLimit({ group: new Group('reaction', atoms), maxDisplacement: this._xmax });
         sim.addVelocityLimit(limit);
         let thermostat = null;

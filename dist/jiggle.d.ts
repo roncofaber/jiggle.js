@@ -372,6 +372,8 @@ export abstract class Constraint {
     adjust(sim: Simulation): void;
     /** Degrees of freedom it removes from a group (all atoms when null). */
     dof(group: Group | null): number;
+    /** For a holonomic constraint, the atom pairs [i, j, ...] it joins, which a VelocityLimit reads to slow joined atoms together; one without pairs must hold no limited atom (dof(group) 0). */
+    readonly pairs?: readonly (readonly number[])[];
     assertRemovable(index: number, sim: Simulation): void;
     onRemove(index: number, last: number, store: ParticleStore): void;
 }
@@ -1256,7 +1258,7 @@ export class Switch {
     onDone: ((sim: Simulation) => void) | null;
 }
 
-/** Caps the speed of a group's atoms at maxDisplacement / dt, so none moves more than maxDisplacement (Å) per step (LAMMPS fix nve/limit xmax), tallying the kinetic energy it removes as heat in the ledger. An atom held by holonomic constraints is slowed with every atom they join it to, by one factor, so their velocities stay on the constraints; its displacement can exceed the bound by the position projection's correction, of order maxDisplacement^2 over the bond length. A holonomic constraint without pairs throws. Rigid members, fixed and kinematic atoms of the group are left alone. */
+/** Caps the speed of a group's atoms at maxDisplacement / dt, so none moves more than maxDisplacement (Å) per step (LAMMPS fix nve/limit xmax), tallying the kinetic energy it removes as heat in the ledger. An atom held by holonomic constraints is slowed with every atom they join it to, by one factor, so their velocities stay on the constraints; its displacement can exceed the bound by the position projection's correction, of order maxDisplacement^2 over the bond length. The atoms a holonomic constraint joins come from its pairs; addVelocityLimit, and each step before it changes anything, refuse a holonomic constraint without pairs whose dof(group) counts atoms of the group. Rigid members, fixed and kinematic atoms of the group are left alone. */
 export class VelocityLimit {
     /** group: a Group, a name of sim.groups or atom indices, copied at sim.addVelocityLimit. */
     constructor(options: { group: Group | string | ArrayLike<number>; maxDisplacement: number });
@@ -1277,9 +1279,9 @@ export interface ReactionOptions {
     accept?: ((candidate: any, sim: Simulation) => boolean) | null;
     /** Edits with the transaction's commands and leaves it open; the reaction commits or rolls it back. */
     apply: (tx: TopologyEnergyTransaction, candidate: any, sim: Simulation) => void;
-    /** 'one' (default): one candidate at random; 'all': each in order, skipping those that touch an atom an earlier candidate of the round edited. */
+    /** 'one' (default): one candidate at random, another if its edit touches a held atom; 'all': each in order, skipping those that touch a held atom or an atom an earlier accepted candidate of the round edited. */
     choose?: 'one' | 'all';
-    /** Acceptance probability (default 1), drawn before apply; a candidate that passes it is then tested by Metropolis when there is one. */
+    /** Acceptance probability (default 1), drawn after apply once the candidate's atoms are found eligible, and before the Metropolis test when there is one. */
     probability?: number;
     /** Accepts with min(1, exp(-(dU - offset) / kT)) on the transaction's dU; temperature and offset in the units style (offset default 0). */
     metropolis?: { temperature: number; offset?: number } | null;
@@ -1289,12 +1291,12 @@ export interface ReactionOptions {
     rng?: Rng | number;
 }
 
-/** Instant topology edits accepted by probability or Metropolis (LAMMPS fix bond/react without templates), run every `every` steps from the end-of-step hooks. Under Metropolis each candidate is its own energy transaction; without it the accepted edits of a round share one energy transaction, committed once, and a round without an acceptance evaluates nothing. Either way the change goes to sim.ledger.topology, so conserved stays continuous. A candidate whose edit touches an atom a running Switch or stabilization holds, or under 'all' an atom an earlier accepted candidate of the round edited, is undone and not counted. */
+/** Instant topology edits accepted by probability or Metropolis (LAMMPS fix bond/react without templates), run every `every` steps from the end-of-step hooks. Under Metropolis each candidate is its own energy transaction; without it the round's candidates share one energy transaction, the rejected edits are undone to a savepoint and the accepted ones committed once (a round without candidates evaluates nothing, and one without an acceptance rolls back exactly). Either way the change goes to sim.ledger.topology, so conserved stays continuous. A candidate whose edit touches an atom a running Switch or stabilization holds, or under 'all' an atom an earlier accepted candidate of the round edited, is undone before any draw and not counted. */
 export class Reaction {
     constructor(options: ReactionOptions);
-    /** Attempts so far, accepted and rejected, and the last attempt's dU (units style; null without Metropolis or before any). */
+    /** Attempts so far, accepted and rejected, and the last attempt's dU (units style; null without Metropolis, before any attempt, or when the probability rejected the attempt before its Metropolis test). */
     readonly stats: { attempts: number; accepted: number; rejected: number; dU: number | null };
-    /** After each accepted ('react') or rejected ('reject') attempt. */
+    /** Once per accepted ('react') or rejected ('reject') attempt, in order, after the round's edits are committed or rolled back (with no transaction open). */
     on(event: 'react' | 'reject', listener: (e: { candidate: any; dU: number | null }) => void): this;
     /** Whether atom i is under one of its stabilizations. */
     holds(i: number): boolean;

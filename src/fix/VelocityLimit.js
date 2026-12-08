@@ -31,6 +31,15 @@ export class VelocityLimit {
         const indices = g instanceof Group ? g.indices : Array.from(g), n = sim.store.count;
         for (const i of indices) if (!Number.isInteger(i) || i < 0 || i >= n) throw new RangeError(`addVelocityLimit: atom index ${i} is out of range 0 to ${n - 1}`);
         this.group = new Group(g instanceof Group ? g.name : typeof given === 'string' ? given : 'limit', indices);
+        try { this._check(sim, sim._holonomic(), 'addVelocityLimit'); } catch (e) { this.group = null; throw e; }
+    }
+
+    // The atoms a holonomic constraint joins are read from its pairs; one without pairs must hold none of the group's
+    // atoms (dof(group) 0). The integrator checks at the start of each step, before it changes anything.
+    _check(sim, holonomic, where) {
+        for (const c of holonomic) {
+            if (!Array.isArray(c.pairs) && c.dof(this.group) > 0) throw new RangeError(`${where}: the holonomic ${c.constructor.name} holds atoms of the limit's group but lists no atom pairs (pairs), so the atoms it joins cannot be slowed together`);
+        }
     }
 
     cap(sim) {
@@ -67,10 +76,8 @@ export class VelocityLimit {
     _clusters(sim) {
         const holonomic = sim._holonomic();
         if (!holonomic.length) return null;
-        const pairs = holonomic.map(c => {
-            if (!Array.isArray(c.pairs)) throw new RangeError(`VelocityLimit: the holonomic ${c.constructor.name} lists no atom pairs (pairs), so the atoms it joins cannot be slowed together`);
-            return c.pairs;
-        });
+        const pairs = [];
+        for (const c of holonomic) if (Array.isArray(c.pairs)) pairs.push(c.pairs);
         const n = sim.store.count, key = sim.topologyVersion, c = this._cache;
         if (c && c.key === key && c.n === n && c.pairs.length === pairs.length && c.pairs.every((p, k) => p === pairs[k] && p.length === c.lengths[k])) return c;
         const parent = Int32Array.from({ length: n }, (_, k) => k), joined = new Uint8Array(n);

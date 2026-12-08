@@ -330,8 +330,8 @@ const waters = fixes => {
 
 test('a rejected reaction leaves the next steps bit-identical to never trying', () => {
     const fixes = [{ style: 'langevin', temperature: 300, damp: 100 }];
-    const a = waters(fixes), b = waters(fixes), n = a.store.count;
-    const hop = new Reaction({
+    const a = waters(fixes), b = waters(fixes), c = waters(fixes), n = a.store.count;
+    const hop = acceptance => new Reaction({
         every: 5,
         candidates: (sim, query) => {
             const p = query.pairs('O', 'O', 0, 4), out = [];
@@ -344,12 +344,14 @@ test('a rejected reaction leaves the next steps bit-identical to never trying', 
             tx.setPosition(d + 1, sim.store.x[acc] + 0.96, sim.store.y[acc]);
             tx.setSpecies(acc + 1, 'O', { keepCharge: true });
         },
-        metropolis: { temperature: 300, offset: -1e4 }, rng: createRng(3),
+        ...acceptance, rng: createRng(3),
     });
-    b.addReaction(hop);
-    for (let k = 0; k < 50; k++) { a.step(); b.step(); }
-    assert.deepEqual([hop.stats.attempts, hop.stats.rejected], [10, 10]);
-    for (const key of ['x', 'y', 'vx', 'vy']) assert.deepEqual([...b.store[key].subarray(0, n)], [...a.store[key].subarray(0, n)], key);
+    const tried = [hop({ metropolis: { temperature: 300, offset: -1e4 } }), hop({ probability: 0 })];
+    b.addReaction(tried[0]);
+    c.addReaction(tried[1]);
+    for (let k = 0; k < 50; k++) { a.step(); b.step(); c.step(); }
+    for (const r of tried) assert.deepEqual([r.stats.attempts, r.stats.rejected], [10, 10]);
+    for (const sim of [b, c]) for (const key of ['x', 'y', 'vx', 'vy']) assert.deepEqual([...sim.store[key].subarray(0, n)], [...a.store[key].subarray(0, n)], key);
 });
 
 const chain = (extra = {}) => createSystem({
@@ -402,6 +404,14 @@ test('an accepted reaction stabilizes the atoms it edited, and reactions skip at
     const heat = [...made, ...limits].reduce((h, p) => h + p.heat, 0);
     assert.ok(made[0].heat < 0 && made[1].heat < 0, 'the stabilization thermostats ran');
     assert.ok(heat < 0 && Math.abs(sim.energy().heat - heat) <= 1e-12 * -heat, 'the released parts keep their heat in the ledger');
+
+    const once = chain({ bonds: [['AA', 6, 7]] }), N = 1000;
+    once.addSwitch(new Switch({ duration: 1e6, terms: [{ kind: 'bond', atoms: [6, 7], from: 1, to: 0.5 }] }));
+    const pick = new Reaction({ candidates: () => [[5, 6], [1, 2]], apply: (tx, [i, j]) => tx.addBond('AA', i, j), probability: 0.5, rng: 11 });
+    pick.on('react', () => once.topology.removeBond(1, 2));
+    once.addReaction(pick);
+    for (let n = 0; n < N; n++) for (const h of once.hooks.endOfStep) h(once);
+    assert.ok(pick.stats.attempts === N && Math.abs(pick.stats.accepted / N - 0.5) < 3 * Math.sqrt(0.25 / N), `the held 5-6 takes no draw: ${pick.stats.accepted} of ${pick.stats.attempts}`);
 });
 
 const round = sim => {

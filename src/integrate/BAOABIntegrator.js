@@ -17,6 +17,7 @@ export class BAOABIntegrator extends Integrator {
         sim.refresh();
         if (sim._forcesStale) sim.computeForces();
         const h = 0.5 * sim.dt, holonomic = sim._holonomic(), limits = sim.velocityLimits.length ? sim.velocityLimits : null;
+        if (limits && holonomic.length) for (let k = 0; k < limits.length; k++) limits[k]._check(sim, holonomic, 'VelocityLimit');
         this.kick(sim, h, holonomic, limits);
         this.drift(sim, h, holonomic, limits);
         this.thermostats(sim);

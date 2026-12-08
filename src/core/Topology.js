@@ -459,6 +459,7 @@ class Transaction {
         this._hooks = [];
         this._open = true;
         this._atomsChanged = false;
+        this._rekeyed = false;
         this._touched = [];
         // Solvers of charges the other forces read (ConstantPotential): forces with resolve(store, sim) and gold.
         this._solvers = sim.forces.filter(f => typeof f.resolve === 'function' && f.enabled !== false);
@@ -739,6 +740,7 @@ class Transaction {
         this._atomsChanged = mark.atomsChanged;
         // The undone store fields come back under the keys of the edited state, so fresh keys make the caches rebuild.
         const top = this._top, sim = top.sim;
+        this._rekeyed = true;
         top._speciesChanged();
         top._posKey = ++top._clock;
         sim.topologyVersion++;
@@ -934,7 +936,8 @@ class Transaction {
         // the one before begin().
         const f = this._forces;
         sim._forcesStale = f.stale || invalidated || sim._forceEvaluations !== f.evaluations || sim._staleMarks !== f.marks;
-        if (!this._structural) return;
+        // An undo to a savepoint gave fresh keys, which the state before begin() must get back even with nothing left.
+        if (!this._structural && !this._rekeyed) return;
         top.version++;
         if (this._atomsChanged) top.speciesVersion++;
         const k = this._keys;
