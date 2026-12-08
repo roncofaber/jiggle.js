@@ -72,3 +72,10 @@ test('the neighbour query follows a transaction edit and its rollback', () => {
     tx.rollback();
     assert.ok(!q.within(0, 2).includes(1));
 });
+
+test('the neighbour query bounds its grid for a long thin box and r = 0', () => {
+    const sim = new Simulation({ width: 10000, height: 10 });
+    for (let k = 0; k < 20; k++) sim.store.add({ x: k * 500, y: 5 });
+    assert.equal(sim.query.within(0, 0).length, 0);
+    assert.ok(sim.query._nx * sim.query._ny <= 1024 * 1024);
+});

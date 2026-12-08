@@ -1,7 +1,7 @@
 // Neighbour queries for choosing reaction candidates. Lengths are in the units style's length, angles in degrees.
 // within() and pairs() return views of buffers reused by the next call of either: copy what you keep.
-// Cells are never finer than the box over this many per side, which bounds the head array at 1024^2 entries (4 MB)
-// however small the radius asked.
+// Cells are never finer than the longer box side over this many, so neither axis has more cells than this and the head
+// array holds at most 1024^2 entries (4 MB) whatever the radius or the aspect ratio.
 const MAX_CELLS_PER_SIDE = 1024;
 
 export class NeighborQuery {
@@ -40,7 +40,7 @@ export class NeighborQuery {
         const same = key[0] === t && key[1] === e && key[2] === n && key[3] === m && key[4] === p && key[5] === v && this._built;
         if (same && cell <= this._cell) return;
         const bc = sim.boundary, W = sim.width, H = sim.height, px = !!bc?.periodicX, py = !!bc?.periodicY;
-        const c = Math.max(cell, same ? this._cell : 0, Math.min(W, H) / MAX_CELLS_PER_SIDE);
+        const c = Math.max(cell, same ? this._cell : 0, Math.max(W, H) / MAX_CELLS_PER_SIDE);
         const nx = Math.max(1, Math.floor(W / c)), ny = Math.max(1, Math.floor(H / c));
         const NX = this._nx = px && nx < 3 ? 1 : nx, NY = this._ny = py && ny < 3 ? 1 : ny;
         const cw = W / NX, ch = H / NY;
