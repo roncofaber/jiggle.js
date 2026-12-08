@@ -527,6 +527,8 @@ class Transaction {
         const where = this._where('setPosition'), top = this._top, sim = top.sim, store = sim.store;
         this._atoms(where, [i]);
         this._notMember(where, i);
+        if (store.kinematic[i]) throw new RangeError(`${where}: atom ${i} is moved by a KinematicSite; set the site's target instead`);
+        if (this._solvers.some(s => s.gold.includes(i))) throw new RangeError(`${where}: atom ${i} is an electrode atom of a ConstantPotential, whose charges are solved for its position`);
         if (!Number.isFinite(x) || !Number.isFinite(y)) throw new RangeError(`${where}: x and y must be finite numbers, got ${x}, ${y}`);
         const restore = this._keep([i]);
         store.x[i] = sim.units.toInternal('length', x);
@@ -737,10 +739,14 @@ class Transaction {
     _project() {
         const sim = this._top.sim, holonomic = sim._holonomic();
         if (!holonomic.length) return;
-        const store = sim.store, keys = ['x', 'y', 'vx', 'vy'], kept = keys.map(k => store[k].slice(0, store.count));
+        const store = sim.store, keys = ['x', 'y', 'vx', 'vy', 'imageX', 'imageY'], kept = keys.map(k => store[k].slice(0, store.count));
         const put = () => keys.forEach((k, n) => store[k].set(kept[n]));
         try { jointly(holonomic, c => c.project(sim)); } catch (e) { put(); throw e; }
         if (keys.every((k, n) => kept[n].every((v, i) => store[k][i] === v))) return;
+        const { x, y, count } = store, boundary = sim.boundary;
+        for (let i = 0; i < count; i++) {
+            if ((x[i] !== kept[0][i] || y[i] !== kept[1][i]) && boundary && !boundary.contains(x[i], y[i], sim)) boundary.applyPosition(store, i, sim);
+        }
         sim._forcesStale = true;
         this._undo.push(put);
     }

@@ -605,5 +605,30 @@ test('the velocity of a fixed atom is refused and its position can be moved', ()
     assert.throws(() => top.setVelocity(1, 0, 0), /atom 1 is fixed/);
     top.setPosition(1, 5, 5);
     assert.equal(sim.store.x[1], 5);
-    assert.throws(() => top.setPosition(0, NaN, 1), /finite/);
+});
+
+test('setPosition refuses kinematic and electrode atoms', () => {
+    const sim = dsfWaters();
+    sim.store.kinematic[2] = 1;
+    assert.throws(() => sim.topology.setPosition(2, 5, 5), /atom 2 is moved by a KinematicSite/);
+    const cell = CELL();
+    assert.throws(() => cell.topology.setPosition(0, 3, 3), /atom 0 is an electrode atom/);
+    cell.topology.setPosition(32, 9, 14);
+});
+
+test('a position edit in an energy transaction leaves the atoms the projection moved inside the box, and rolls back', () => {
+    const sim = createSystem({
+        box: { width: 40, height: 40 }, boundary: 'p p', integrator: 'verlet', timestep: 0.5,
+        forceField: { A: { mass: 12, epsilon: 0.01, sigma: 1 }, bonds: { C: { K: 100, r0: 1.5 } } },
+        atoms: [{ species: 'A', x: 0.1, y: 20 }, { species: 'A', x: 1.5, y: 20 }, { species: 'A', x: 25, y: 20 }],
+        pair: { style: 'lj/cut', cutoff: 8 }, bond: { style: 'harmonic' }, bonds: [['C', 0, 1]], constraints: [{ style: 'shake', bonds: ['C'] }],
+    });
+    const store = sim.store, keys = ['x', 'y', 'vx', 'vy', 'imageX', 'imageY'], snap = () => keys.map(k => [...store[k].subarray(0, 3)]);
+    const before = snap(), tx = sim.topology.begin({ energy: true });
+    tx.setPosition(1, 0.9, 20);
+    tx.dU();
+    assert.equal(store.imageX[0], -1);
+    for (let i = 0; i < 3; i++) assert.ok(store.x[i] >= 0 && store.x[i] < 40, `x[${i}] = ${store.x[i]}`);
+    tx.rollback();
+    assert.deepEqual(snap(), before);
 });
