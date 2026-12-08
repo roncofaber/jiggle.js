@@ -20,12 +20,14 @@ const fn = (where, v) => {
 // Instant topology edits accepted by probability or Metropolis, as LAMMPS fix bond/react without templates; added
 // with sim.addReaction, it runs from the end-of-step hooks every `every` steps (none while sim.relax runs). A round
 // takes candidates(sim, sim.query), keeps those accept(candidate, sim) passes, and tries one at random ('one') or each
-// in order ('all'). apply(tx, candidate, sim) edits in an energy transaction; a candidate whose edit touches an atom a
-// running Switch or stabilization holds, or under 'all' an atom an earlier accepted candidate of the round edited, is
-// undone and not counted (under 'one' another is picked). An eligible candidate passes the probability p, then under
-// Metropolis min(1, exp(-(dU - offset) / kT)) (units style). Under Metropolis each candidate has its own transaction;
-// without it the round's candidates share one, rejected edits are undone and the accepted ones committed once. Either
-// way the energy goes to ledger.topology. Stats, stabilizations and events follow the round's last commit. The atoms an accepted edit touched get a VelocityLimit of maxDisplacement
+// in order ('all'). apply(tx, candidate, sim) first runs in a plain transaction that is rolled back, to read the atoms
+// it edits: a candidate that touches an atom a running Switch or stabilization holds, or under 'all' an atom an earlier
+// accepted candidate of the round edited, is not counted (under 'one' another is picked). An eligible candidate passes
+// the probability p, then under Metropolis min(1, exp(-(dU - offset) / kT)) (units style) in an energy transaction of
+// its own, where apply runs again; without Metropolis the accepted candidates are applied again in one energy
+// transaction, committed once, so a round with no acceptance evaluates no potential. apply must therefore make the
+// same edits for a given state. The energy goes to ledger.topology; stats, stabilizations and events follow the
+// round's commits. The atoms an accepted edit touched get a VelocityLimit of maxDisplacement
 // (length) and stabilize.thermostat(group, sim), if given, for stabilize.steps steps. The reaction's own rng (or seed)
 // draws the choices and acceptances, never the simulation's.
 export class Reaction {
@@ -53,7 +55,6 @@ export class Reaction {
         this._steps = 0;
         this._kT = 0;
         this._xmax = 0;
-        this._shared = null;
         this._hook = sim => this._step(sim);
     }
 
@@ -115,72 +116,75 @@ export class Reaction {
         if (found === null || typeof found !== 'object' || typeof found[Symbol.iterator] !== 'function') throw new TypeError('Reaction: candidates must return an array of candidates');
         const list = [];
         for (const c of found) if (!this.accept || this.accept(c, sim)) list.push(c);
-        const reacted = this.choose === 'all' ? new Set() : null, outcomes = [];
+        const reacted = this.choose === 'all' ? new Set() : null, outcomes = [], chosen = [];
         if (this.stabilize) this._thermostatting(sim, 'Reaction');
-        this._shared = null;
-        try {
-            if (reacted) for (const c of list) this._attempt(sim, c, reacted, outcomes);
-            else while (list.length) {
-                const k = Math.floor(this.rng.random() * list.length), c = list[k];
-                list[k] = list[list.length - 1];
-                list.pop();
-                if (this._attempt(sim, c, null, outcomes)) break;
-            }
-            const tx = this._shared;
-            if (tx && outcomes.some(o => o.accepted)) tx.commit();
-            else if (tx) tx.rollback();
-        } catch (e) {
-            if (this._shared?._open) this._shared.rollback();
-            throw e;
-        } finally {
-            this._shared = null;
+        if (reacted) for (const c of list) this._attempt(sim, c, reacted, outcomes, chosen);
+        else while (list.length) {
+            const k = Math.floor(this.rng.random() * list.length), c = list[k];
+            list[k] = list[list.length - 1];
+            list.pop();
+            if (this._attempt(sim, c, null, outcomes, chosen)) break;
         }
+        if (chosen.length) this._commit(sim, chosen);
         for (const o of outcomes) this._record(sim, o);
     }
 
-    // Whether the candidate was attempted (accepted or rejected) rather than skipped for the atoms it touched, which are
-    // checked before any draw. Without Metropolis the accepted edits of a round share one energy transaction, which the
-    // round commits, and a skipped or rejected candidate's edits are undone to a savepoint.
-    _attempt(sim, candidate, reacted, outcomes) {
-        const m = this.metropolis, chance = () => this.probability >= 1 || this.rng.random() < this.probability;
-        if (!m) {
-            const tx = this._shared ??= sim.topology.begin({ energy: true }), mark = tx._mark();
-            this._apply(tx, candidate, sim);
-            const touched = tx._touchedSince(mark);
-            if (Reaction._blocked(sim, touched, reacted)) {
-                tx._undoTo(mark);
-                return false;
-            }
-            const accepted = chance();
-            if (accepted && reacted) for (const i of touched) reacted.add(i);
-            if (!accepted) tx._undoTo(mark);
-            outcomes.push({ candidate, dU: null, accepted, touched });
-            return true;
-        }
-        const tx = sim.topology.begin({ energy: true });
-        let dU = null, accepted, touched;
-        try {
-            this._apply(tx, candidate, sim);
-            touched = tx.touched();
-            if (Reaction._blocked(sim, touched, reacted)) {
-                tx.rollback();
-                return false;
-            }
-            accepted = chance();
-            if (accepted) {
+    // Whether the candidate was attempted (accepted or rejected) rather than skipped for the atoms it touches, which a
+    // plain transaction, rolled back, reads before any draw, so a held or rejected candidate evaluates nothing. Under
+    // Metropolis a candidate that passes the probability is applied again in an energy transaction for its dU; without
+    // it the accepted candidates are kept in chosen, for the round to apply again in one energy transaction.
+    _attempt(sim, candidate, reacted, outcomes, chosen) {
+        const touched = this._touches(sim, candidate);
+        if (Reaction._blocked(sim, touched, reacted)) return false;
+        const m = this.metropolis;
+        let accepted = this.probability >= 1 || this.rng.random() < this.probability, dU = null;
+        if (accepted && !m) chosen.push({ candidate, touched });
+        else if (accepted) {
+            const tx = sim.topology.begin({ energy: true });
+            try {
+                this._apply(tx, candidate, sim);
+                Reaction._same(tx.touched(), touched);
                 dU = tx.dU();
                 const p = Math.min(1, Math.exp(-(dU - m.offset) / this._kT));
                 accepted = p >= 1 || this.rng.random() < p;
+                if (accepted) tx.commit();
+                else tx.rollback();
+            } catch (e) {
+                if (tx._open) tx.rollback();
+                throw e;
             }
-            if (accepted) tx.commit();
-            else tx.rollback();
-        } catch (e) {
-            if (tx._open) tx.rollback();
-            throw e;
         }
         if (accepted && reacted) for (const i of touched) reacted.add(i);
         outcomes.push({ candidate, dU, accepted, touched });
         return true;
+    }
+
+    _touches(sim, candidate) {
+        const tx = sim.topology.begin();
+        try {
+            this._apply(tx, candidate, sim);
+            return tx.touched();
+        } finally {
+            if (tx._open) tx.rollback();
+        }
+    }
+
+    _commit(sim, chosen) {
+        const tx = sim.topology.begin({ energy: true });
+        try {
+            for (const { candidate } of chosen) this._apply(tx, candidate, sim);
+            Reaction._same(tx.touched(), [...new Set(chosen.flatMap(c => c.touched))].sort((a, b) => a - b));
+            tx.commit();
+        } catch (e) {
+            if (tx._open) tx.rollback();
+            throw e;
+        }
+    }
+
+    static _same(got, want) {
+        if (got.length !== want.length || got.some((a, k) => a !== want[k])) {
+            throw new RangeError(`Reaction: apply edited atoms ${got.join(', ')} when applied again, ${want.join(', ')} at first; it must make the same edits for a given state`);
+        }
     }
 
     _apply(tx, candidate, sim) {

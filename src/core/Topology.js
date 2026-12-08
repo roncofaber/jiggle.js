@@ -459,7 +459,6 @@ class Transaction {
         this._hooks = [];
         this._open = true;
         this._atomsChanged = false;
-        this._rekeyed = false;
         this._touched = [];
         // Solvers of charges the other forces read (ConstantPotential): forces with resolve(store, sim) and gold.
         this._solvers = sim.forces.filter(f => typeof f.resolve === 'function' && f.enabled !== false);
@@ -722,31 +721,6 @@ class Transaction {
 
     _touch(atoms) { for (const a of atoms) this._touched.push(a); }
 
-    // A savepoint: _undoTo(mark) undoes the commands made since and leaves the transaction open, for a caller that
-    // applies several edits in one transaction and drops some of them (Reaction).
-    _mark() {
-        return { undo: this._undo.length, hooks: this._hooks.length, soft: this._soft, touched: this._touched.length, atomsChanged: this._atomsChanged };
-    }
-
-    _touchedSince(mark) { return [...new Set(this._touched.slice(mark.touched))].sort((a, b) => a - b); }
-
-    _undoTo(mark) {
-        for (let k = this._undo.length - 1; k >= mark.undo; k--) this._undo[k]();
-        for (let k = this._hooks.length - 1; k >= mark.hooks; k--) this._hooks[k]();
-        this._undo.length = mark.undo;
-        this._hooks.length = mark.hooks;
-        this._soft = mark.soft;
-        this._touched.length = mark.touched;
-        this._atomsChanged = mark.atomsChanged;
-        // The undone store fields come back under the keys of the edited state, so fresh keys make the caches rebuild.
-        const top = this._top, sim = top.sim;
-        this._rekeyed = true;
-        top._speciesChanged();
-        top._posKey = ++top._clock;
-        sim.topologyVersion++;
-        sim._forcesStale = true;
-    }
-
     _notMember(where, i) {
         const store = this._top.sim.store, b = store.body[i];
         if (b < 0) return;
@@ -936,8 +910,7 @@ class Transaction {
         // the one before begin().
         const f = this._forces;
         sim._forcesStale = f.stale || invalidated || sim._forceEvaluations !== f.evaluations || sim._staleMarks !== f.marks;
-        // An undo to a savepoint gave fresh keys, which the state before begin() must get back even with nothing left.
-        if (!this._structural && !this._rekeyed) return;
+        if (!this._structural) return;
         top.version++;
         if (this._atomsChanged) top.speciesVersion++;
         const k = this._keys;

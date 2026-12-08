@@ -279,6 +279,8 @@ Each step's changes are one topology transaction, and their energy change at fix
 
 #### Reaction and VelocityLimit
 
+A reaction's `apply(tx, candidate, sim)` runs twice for a candidate, first in a plain transaction that is rolled back, to read the atoms it edits before any draw, then again in the energy transaction that is committed, so it must make the same edits for a given state; a reaction whose second run edits other atoms throws.
+
 A reaction's stabilization adds its thermostat alongside the simulation's own, which keeps acting on the stabilized atoms (LAMMPS `fix bond/react` takes them out of the thermostatted group instead), and while a thermostat on a group runs, `sim.momentumDof()` is 0, so a global thermostat targets two more degrees of freedom for the stabilization's duration.
 
 `VelocityLimit` caps free atoms only: it leaves rigid-body members, fixed and kinematic atoms alone, so a stabilization of atoms in rigid bodies limits nothing.

@@ -349,8 +349,12 @@ test('a rejected reaction leaves the next steps bit-identical to never trying', 
     const tried = [hop({ metropolis: { temperature: 300, offset: -1e4 } }), hop({ probability: 0 })];
     b.addReaction(tried[0]);
     c.addReaction(tried[1]);
+    const potential = c._potentialEnergy.bind(c);
+    let evaluated = 0;
+    c._potentialEnergy = () => { evaluated++; return potential(); };
     for (let k = 0; k < 50; k++) { a.step(); b.step(); c.step(); }
     for (const r of tried) assert.deepEqual([r.stats.attempts, r.stats.rejected], [10, 10]);
+    assert.equal(evaluated, 0, 'a round with no acceptance evaluates no potential');
     for (const sim of [b, c]) for (const key of ['x', 'y', 'vx', 'vy']) assert.deepEqual([...sim.store[key].subarray(0, n)], [...a.store[key].subarray(0, n)], key);
 });
 

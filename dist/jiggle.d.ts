@@ -1277,11 +1277,11 @@ export interface ReactionOptions {
     candidates: (sim: Simulation, query: NeighborQuery) => Iterable<unknown>;
     /** A filter on the candidates, applied before choosing. */
     accept?: ((candidate: any, sim: Simulation) => boolean) | null;
-    /** Edits with the transaction's commands and leaves it open; the reaction commits or rolls it back. */
+    /** Edits with the transaction's commands and leaves it open; the reaction commits or rolls it back. It runs twice for a candidate, first in a plain transaction rolled back to read the atoms it edits, then again for the energy, so it must make the same edits for a given state (a mismatch throws). */
     apply: (tx: TopologyEnergyTransaction, candidate: any, sim: Simulation) => void;
     /** 'one' (default): one candidate at random, another if its edit touches a held atom; 'all': each in order, skipping those that touch a held atom or an atom an earlier accepted candidate of the round edited. */
     choose?: 'one' | 'all';
-    /** Acceptance probability (default 1), drawn after apply once the candidate's atoms are found eligible, and before the Metropolis test when there is one. */
+    /** Acceptance probability (default 1), drawn once the candidate's atoms are found eligible, and before the Metropolis test when there is one. */
     probability?: number;
     /** Accepts with min(1, exp(-(dU - offset) / kT)) on the transaction's dU; temperature and offset in the units style (offset default 0). */
     metropolis?: { temperature: number; offset?: number } | null;
@@ -1291,7 +1291,7 @@ export interface ReactionOptions {
     rng?: Rng | number;
 }
 
-/** Instant topology edits accepted by probability or Metropolis (LAMMPS fix bond/react without templates), run every `every` steps from the end-of-step hooks. Under Metropolis each candidate is its own energy transaction; without it the round's candidates share one energy transaction, the rejected edits are undone to a savepoint and the accepted ones committed once (a round without candidates evaluates nothing, and one without an acceptance rolls back exactly). Either way the change goes to sim.ledger.topology, so conserved stays continuous. A candidate whose edit touches an atom a running Switch or stabilization holds, or under 'all' an atom an earlier accepted candidate of the round edited, is undone before any draw and not counted. */
+/** Instant topology edits accepted by probability or Metropolis (LAMMPS fix bond/react without templates), run every `every` steps from the end-of-step hooks. Each candidate's edit is first applied in a plain transaction and rolled back, to read the atoms it touches; one that touches an atom a running Switch or stabilization holds, or under 'all' an atom an earlier accepted candidate of the round edited, takes no draw and is not counted. Under Metropolis a candidate that passes the probability is applied again in an energy transaction of its own; without it the round's accepted candidates are applied again in one energy transaction, committed once, so a round without an acceptance evaluates no potential. Either way the change goes to sim.ledger.topology, so conserved stays continuous. */
 export class Reaction {
     constructor(options: ReactionOptions);
     /** Attempts so far, accepted and rejected, and the last attempt's dU (units style; null without Metropolis, before any attempt, or when the probability rejected the attempt before its Metropolis test). */
