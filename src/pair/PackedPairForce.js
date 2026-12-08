@@ -191,7 +191,7 @@ export class PackedPairForce extends Force {
             return;
         }
         if (top._specialKey === seen.special && this._sameSites(store)) { seen.species = top._speciesKey; return; }
-        if (top._tx && this._spare?.tx !== top._tx) { this._swap(); this._spare.tx = top._tx; }
+        if (top._tx && this._spare?.tx !== top._txCount) { this._swap(); this._spare.tx = top._txCount; }
         this.stale = true;
     }
 

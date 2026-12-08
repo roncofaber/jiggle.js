@@ -26,6 +26,7 @@ export class Topology {
         this._types         = { bond: { names: [], index: new Map(), rows: [] }, angle: { names: [], index: new Map(), rows: [] } };
         this._species       = new Map();
         this._tx            = null;
+        this._txCount       = 0;
         this._pair          = null;
         this._ids           = new Map();
         this._idsNext       = 0;
@@ -250,6 +251,7 @@ export class Topology {
     begin(options = {}) {
         if (this._tx) throw new RangeError('topology.begin: a transaction is already open; commit or roll it back first');
         rejectUnknown('topology.begin', options, ['energy']);
+        this._txCount++;
         return (this._tx = new Transaction(this, options));
     }
 

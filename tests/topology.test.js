@@ -360,6 +360,7 @@ test('commands act at once: the energy inside a transaction and the species vers
         forceField: { A: { mass: 12, q: 0.5, epsilon: 0.1, sigma: 3 }, B: { mass: 12, q: -0.5, epsilon: 0.1, sigma: 3 }, N: { mass: 12 } },
         atoms: [{ species: 'A', x: 10, y: 10 }, { species: 'B', x: 13.5, y: 10 }, { species: 'N', x: 10, y: 14 }],
     });
+    const state = () => { sim.computeForces(); return [sim.energy().potential, ...sim.store.fx.subarray(0, 3), ...sim.store.fy.subarray(0, 3)]; };
     const top = sim.topology, version = top.speciesVersion;
     sim.computeForces();
     const tx = top.begin();
@@ -368,14 +369,15 @@ test('commands act at once: the energy inside a transaction and the species vers
     tx.commit();
     assert.equal(inside, sim.energy().potential);
     assert.ok(top.speciesVersion > version, 'a committed charge change advances speciesVersion');
-    // A charge change that leaves every charged atom charged keeps the lists, which agree with lists built for it.
-    top.setCharge(0, 0.8);
-    sim.computeForces();
-    const kept = [sim.energy().potential, ...sim.store.fx.subarray(0, 3), ...sim.store.fy.subarray(0, 3)];
-    sim.forces[0].invalidate();
-    sim.computeForces();
-    const built = [sim.energy().potential, ...sim.store.fx.subarray(0, 3), ...sim.store.fy.subarray(0, 3)];
-    kept.forEach((v, k) => assert.ok(Math.abs(v - built[k]) <= 1e-12 * Math.max(1, Math.abs(built[k])), `${k}: ${v} vs ${built[k]}`));
+    // A charge change that leaves every charged atom charged keeps the lists, which agree with lists built for it; a
+    // species change that gives an atom an LJ type does not keep them.
+    for (const edit of [() => top.setCharge(0, 0.8), () => top.setSpecies(2, 'A', { keepCharge: true })]) {
+        edit();
+        const kept = state();
+        sim.forces[0].invalidate();
+        const built = state();
+        kept.forEach((v, k) => assert.ok(Math.abs(v - built[k]) <= 1e-12 * Math.max(1, Math.abs(built[k])), `${k}: ${v} vs ${built[k]}`));
+    }
 });
 
 test('a pair style refuses the runtime edits its forces cannot take: bonds without setSpecial, charges without Coulomb', () => {
@@ -434,6 +436,7 @@ test('dU at constant potential uses re-solved electrode charges, and rollback re
     sim.store.x[33] -= 16;
     const stale = gold(), next = sim.topology.begin({ energy: true });
     assert.notDeepEqual(gold(), stale, 'begin re-solves the electrode charges');
+    assert.ok(Math.abs(next.dU()) <= 1e-9 * Math.abs(sim.energy().potential), `dU before any command ${next.dU()}`);
     next.setCharge(33, -0.5);
     next.rollback();
     assert.deepEqual(gold(), stale);
