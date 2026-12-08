@@ -260,7 +260,7 @@
         }
     }
 
-    const positive$1 = (name, v) => {
+    const positive$2 = (name, v) => {
         if (!Number.isFinite(v) || v <= 0) throw new RangeError(`${name} must be finite and positive`);
     };
     const nonNegative$1 = (name, v) => {
@@ -272,7 +272,7 @@
     const positiveInt = (name, v) => {
         if (!Number.isInteger(v) || v <= 0) throw new RangeError(`${name} must be a positive integer`);
     };
-    const finite = (name, v) => {
+    const finite$2 = (name, v) => {
         if (!Number.isFinite(v)) throw new RangeError(`${name} must be finite`);
     };
     const oneOf = (what, v, allowed) => {
@@ -376,11 +376,16 @@
             this.topology = 0;
             this.epoch = 0;
             this._retiredHeat = 0;
+            this._keptReservoir = 0;
         }
 
         bump() { this.epoch++; }
 
         retire(thermostat) { this._retiredHeat += thermostat.heat; }
+
+        // Reservoir energy that left the thermostats (a removed chain's, or a jump of the degrees of freedom), kept in the
+        // conserved quantity.
+        keepReservoir(e) { this._keptReservoir += e; }
 
         heat(thermostats) {
             let h = this._retiredHeat;
@@ -389,35 +394,44 @@
         }
 
         reservoir(thermostats) {
-            let r = 0;
+            let r = this._keptReservoir;
             for (const t of thermostats) r += t.reservoir();
             return r;
         }
     }
 
-    // Bonded terms of one kind (bonds: arity 2, angles: arity 3 with the vertex in the middle, dihedrals: 4) as flat typed
-    // arrays, with per-atom incidence. Holds type indices only; coefficients live with the force field.
+    const MATCHES = ['reversed', 'centre'];
+
+    // Bonded terms of one kind (bonds: arity 2, angles: arity 3 with the vertex in the middle, dihedrals: 4, trigonals: 4
+    // with the centre first) as flat typed arrays, with per-atom incidence. Holds type indices and per-term weights (1 unless
+    // set; the bonded forces multiply each term's energy and force by it); coefficients live with the force field. match is
+    // the rule find() names the same term by.
     class TermTable {
-        constructor({ kind, arity }) {
+        constructor({ kind, arity, match = 'reversed' }) {
             if (!Number.isInteger(arity) || arity < 2) throw new RangeError(`TermTable: arity must be an integer of at least 2, got ${arity}`);
+            if (!MATCHES.includes(match)) throw new RangeError(`TermTable: match must be ${MATCHES.map(m => `'${m}'`).join(' or ')}, got ${JSON.stringify(match)}`);
             this.kind    = kind;
             this.arity   = arity;
+            this.match   = match;
             this.count   = 0;
             this.version = 0;
             this.atoms   = new Int32Array(64 * arity);
             this.type    = new Int32Array(64);
+            this.weight  = new Float64Array(64);
             this._inc    = [];
         }
 
-        add(type, atoms) {
+        add(type, atoms, weight = 1) {
             const n = this.arity;
             if (atoms.length !== n) throw new RangeError(`TermTable '${this.kind}': expected ${n} atoms, got ${atoms.length}`);
             if (this.count * n >= this.atoms.length) {
                 const a = new Int32Array(this.atoms.length * 2); a.set(this.atoms); this.atoms = a;
                 const t = new Int32Array(this.type.length * 2);  t.set(this.type);  this.type  = t;
+                const w = new Float64Array(this.weight.length * 2); w.set(this.weight); this.weight = w;
             }
             const t = this.count++;
             this.type[t] = type;
+            this.weight[t] = weight;
             for (let k = 0; k < n; k++) { this.atoms[t * n + k] = atoms[k]; this._list(atoms[k]).push(t); }
             this.version++;
             return t;
@@ -441,28 +455,33 @@
                     this._inc[a][this._inc[a].indexOf(last)] = t;
                 }
                 this.type[t] = this.type[last];
+                this.weight[t] = this.weight[last];
             }
             this.version++;
         }
 
         // Puts a term at index t and moves the term there to the end: the inverse of removeAt(t), restoring the layout.
-        insertAt(t, type, atoms) {
+        insertAt(t, type, atoms, weight = 1) {
             const n = this.arity;
-            if (t === this.count) return this.add(type, atoms);
-            this.add(this.type[t], Array.from(this.atoms.subarray(t * n, t * n + n)));
+            if (t === this.count) return this.add(type, atoms, weight);
+            this.add(this.type[t], Array.from(this.atoms.subarray(t * n, t * n + n)), this.weight[t]);
             for (let k = 0; k < n; k++) this._unlink(this.atoms[t * n + k], t);
             this.type[t] = type;
+            this.weight[t] = weight;
             for (let k = 0; k < n; k++) { this.atoms[t * n + k] = atoms[k]; this._list(atoms[k]).push(t); }
             return t;
         }
 
-        // A term matches its atoms in order or reversed (a bond either way, an angle with its ends swapped).
+        // With match 'reversed', a term matches its atoms in order or reversed (a bond either way, an angle with its ends
+        // swapped); with 'centre', its first atom and the others in any order.
         find(atoms) {
             const n = this.arity, A = this.atoms, l = this._inc[atoms[0]];
             if (!l) return -1;
+            const centre = this.match === 'centre';
             for (const t of l) {
                 const o = t * n;
-                if (n === 2 ? (A[o] === atoms[0] && A[o + 1] === atoms[1]) || (A[o] === atoms[1] && A[o + 1] === atoms[0])
+                if (centre ? this._matchesCentre(o, atoms)
+                    : n === 2 ? (A[o] === atoms[0] && A[o + 1] === atoms[1]) || (A[o] === atoms[1] && A[o + 1] === atoms[0])
                     : n === 3 ? A[o + 1] === atoms[1] && ((A[o] === atoms[0] && A[o + 2] === atoms[2]) || (A[o] === atoms[2] && A[o + 2] === atoms[0]))
                     : this._matches(o, atoms)) return t;
             }
@@ -479,7 +498,21 @@
             return forward || reversed;
         }
 
+        _matchesCentre(o, atoms) {
+            const n = this.arity, A = this.atoms;
+            if (A[o] !== atoms[0]) return false;
+            for (let k = 1; k < n; k++) {
+                let m = 1;
+                while (m < n && A[o + m] !== atoms[k]) m++;
+                if (m === n) return false;
+                for (m = 1; m < k; m++) if (atoms[m] === atoms[k]) return false;
+            }
+            return true;
+        }
+
         termsOf(i) { return (this._inc[i] ?? []).slice(); }
+
+        countOf(i) { return this._inc[i]?.length ?? 0; }
 
         // Atom index `from` becomes `to`; atom `to` must have no terms left.
         renumber(from, to) {
@@ -662,6 +695,25 @@
 
     const grow = (a, n) => { const b = new a.constructor(n); b.set(a); return b; };
     const BODY_FIELDS = ['x', 'y', 'theta', 'vx', 'vy', 'omega', 'fx', 'fy', 'torque', 'cos', 'sin', 'mass', 'inertia', 'imageX', 'imageY'];
+
+    // afterDrift's loop: compiled as a method, V8 kept boxing one double per body (18 KB per hero step).
+    function placeMembers(set, store, H, wrapY) {
+        const { x: bx, y: by, theta, cos, sin, dx, dy, members, imageY: bodyImageY } = set, t = set.template.length, n = set.count;
+        const { x, y, imageY } = store;
+        for (let b = 0; b < n; b++) {
+            const c = Math.cos(theta[b]), s = Math.sin(theta[b]);
+            cos[b] = c; sin[b] = s;
+            const X = bx[b], Y = by[b], iy = bodyImageY[b], base = b * t;
+            for (let p = 0; p < t; p++) {
+                const i = members[base + p];
+                x[i] = X + c * dx[p] - s * dy[p];
+                const v = Y + s * dx[p] + c * dy[p];
+                if (!wrapY || (v >= 0 && v < H)) { y[i] = v; imageY[i] = iy; continue; }
+                y[i] = wrapCoordinate(v, H);
+                imageY[i] = iy + Math.round((v - y[i]) / H);
+            }
+        }
+    }
 
     // Planar rigid bodies, as HOOMD's central-particle bodies: each body is a centre (x, y), an angle theta and their
     // velocities, with members stored as fixed atoms (store.body = the body index) at body-frame offsets (dx, dy) from the
@@ -863,21 +915,7 @@
         // periodic in y, and a member wrapped apart from its body counts that wrap in its imageY; x never wraps (it stays
         // continuous with the body, whose imageX the members share).
         afterDrift(sim) {
-            const { x: bx, y: by, theta, cos, sin, dx, dy, members, imageY: bodyImageY } = this, t = this.template.length;
-            const { x, y, imageY } = sim.store, H = sim.height, wrapY = sim.boundary.periodicY;
-            for (let b = 0; b < this.count; b++) {
-                const c = Math.cos(theta[b]), s = Math.sin(theta[b]);
-                cos[b] = c; sin[b] = s;
-                const X = bx[b], Y = by[b], iy = bodyImageY[b], base = b * t;
-                for (let p = 0; p < t; p++) {
-                    const i = members[base + p];
-                    x[i] = X + c * dx[p] - s * dy[p];
-                    const v = Y + s * dx[p] + c * dy[p];
-                    if (!wrapY || (v >= 0 && v < H)) { y[i] = v; imageY[i] = iy; continue; }
-                    y[i] = wrapCoordinate(v, H);
-                    imageY[i] = iy + Math.round((v - y[i]) / H);
-                }
-            }
+            placeMembers(this, sim.store, sim.height, sim.boundary.periodicY);
         }
 
         gatherForces(sim) {
@@ -969,15 +1007,21 @@
     class Topology {
         constructor(sim) {
             this.sim            = sim;
-            this.tables         = { bond: new TermTable({ kind: 'bond', arity: 2 }), angle: new TermTable({ kind: 'angle', arity: 3 }) };
+            this.tables         = {
+                bond: new TermTable({ kind: 'bond', arity: 2 }),
+                angle: new TermTable({ kind: 'angle', arity: 3 }),
+                trigonal: new TermTable({ kind: 'trigonal', arity: 4, match: 'centre' }),
+            };
             this.version        = 0;
             this.specialVersion = 0;
             this.speciesVersion = 0;
-            this._styles        = { bond: null, angle: null, pair: null };
-            this._listed        = { bond: null, angle: null };
-            this._types         = { bond: { names: [], index: new Map(), rows: [] }, angle: { names: [], index: new Map(), rows: [] } };
+            this._styles        = { bond: null, angle: null, trigonal: null, pair: null };
+            this._listed        = { bond: null, angle: null, trigonal: null };
+            this._readers       = { bond: null, angle: null, trigonal: null };
+            this._types         = Object.fromEntries(Object.keys(this.tables).map(kind => [kind, { names: [], index: new Map(), rows: [] }]));
             this._species       = new Map();
             this._tx            = null;
+            this._txCount       = 0;
             this._pair          = null;
             this._ids           = new Map();
             this._idsNext       = 0;
@@ -985,9 +1029,23 @@
             this._rigid         = [];
             this._rigidAtoms    = 0;
             this._snapshot      = null;
-            this._compiled      = { version: -1, count: -1 };
+            this._compiled      = { key: -1, count: -1 };
+            this._find          = { bond: [0, 0], angle: [0, 0, 0], trigonal: [0, 0, 0, 0] };
+            this._near1         = [];
+            this._clock         = 0;
+            this._specialKey    = 0;
+            this._speciesKey    = 0;
+            this._posKey        = 0;
+            this._blends        = new Map();
+            this._blendCount    = 0;
+            this._blendAtoms    = new Int32Array(8);
+            this._blendW        = new Float64Array(8);
+            this._blendSpecies  = [];
+            this._blendKey      = 0;
             this._setWeights('topology.weights', { lj: [0, 0, 0], coul: [0, 0, 0] });
         }
+
+        get positionKey() { return this._posKey; }
 
         // The special weights { lj, coul } of levels 1 to 3, checked and frozen when set; a change advances specialVersion,
         // so that the forces that cache them (PackedPairForce) read them again.
@@ -1014,15 +1072,23 @@
             });
             if (this.tables.bond.count) this._canWeight(where, false, next);
             this._weights = next;
-            this.specialVersion++;
+            this._specialChanged();
         }
+
+        // The versions count changes. The keys name states instead: a fresh key for each change, and the key of the state
+        // before begin() again after a rollback, so that a cache built for that state (a neighbour list, the special
+        // snapshot) is valid again; caches keyed on them follow the special levels and weights (_specialKey) and the atoms'
+        // species and charges (_speciesKey).
+        _specialChanged() { this.specialVersion++; this._specialKey = ++this._clock; }
+
+        _speciesChanged() { this.speciesVersion++; this._speciesKey = ++this._clock; }
 
         special() {
             if (this.tables.bond.count === 0 && this._rigidAtoms === 0) return null;
             const count = this.sim.store.count, c = this._compiled;
-            if (c.version !== this.specialVersion || c.count !== count) {
+            if (c.key !== this._specialKey || c.count !== count) {
                 this._snapshot = SpecialPairs.fromRows(count, this._rows);
-                this._compiled = { version: this.specialVersion, count };
+                this._compiled = { key: this._specialKey, count };
             }
             return this._snapshot;
         }
@@ -1040,18 +1106,30 @@
             this._idsNext = nextId;
         }
 
-        partners(i) {
-            const b = this.tables.bond, out = [];
-            for (const t of b.termsOf(i)) {
-                const j = b.atoms[2 * t] === i ? b.atoms[2 * t + 1] : b.atoms[2 * t];
-                if (!out.includes(j)) out.push(j);
+        // With out, into it (emptied first), which allocates nothing.
+        partners(i, out = []) {
+            const b = this.tables.bond, A = b.atoms, l = b._inc[i];
+            let n = 0;
+            if (l) for (let k = 0; k < l.length; k++) {
+                const t = l[k], j = A[2 * t] === i ? A[2 * t + 1] : A[2 * t];
+                let m = 0;
+                while (m < n && out[m] !== j) m++;
+                if (m === n) out[n++] = j;
             }
+            if (out.length !== n) out.length = n;
             return out;
         }
 
-        bondCount(i) { return this.tables.bond.termsOf(i).length; }
+        bondCount(i) { return this.tables.bond.countOf(i); }
 
-        has(kind, ...atoms) { return this.tables[kind].find(atoms) >= 0; }
+        has(kind, a, b, c, d) {
+            const atoms = this._find[kind];
+            if (!atoms) return this.tables[kind].find([a, b, c, d]) >= 0;
+            atoms[0] = a; atoms[1] = b;
+            if (atoms.length > 2) atoms[2] = c;
+            if (atoms.length > 3) atoms[3] = d;
+            return this.tables[kind].find(atoms) >= 0;
+        }
 
         terms(kind, i) {
             const table = this.tables[kind], n = table.arity, names = this._types[kind].names;
@@ -1064,6 +1142,38 @@
 
         // The species definition of atom i (mass and charge, and pair coefficients, in internal units), or undefined.
         speciesOf(i) { return this._species.get(this.sim.store.species[i]); }
+
+        // The pair blends, { atom, species, w }, in atom order.
+        blends() {
+            const out = [];
+            for (let k = 0; k < this._blendCount; k++) out.push({ atom: this._blendAtoms[k], species: this._blendSpecies[k], w: this._blendW[k] });
+            return out;
+        }
+
+        // Sets (or with blend undefined clears) atom i's blend. The pair forces read the compact arrays, in atom order so
+        // that the sum is the same whatever order the blends were set in; _blendKey changes with the atoms and species,
+        // not with w, which a Switch sets every step.
+        _setBlend(i, blend) {
+            const old = this._blends.get(i);
+            if (blend) this._blends.set(i, blend); else this._blends.delete(i);
+            if (old && blend && old.species === blend.species) {
+                const atoms = this._blendAtoms;
+                let k = 0;
+                while (atoms[k] !== i) k++;
+                this._blendW[k] = blend.w;
+                return;
+            }
+            this._blendKey = ++this._clock;
+            this._packBlends();
+        }
+
+        _packBlends() {
+            const m = this._blendCount = this._blends.size;
+            if (this._blendAtoms.length < m) { this._blendAtoms = new Int32Array(2 * m); this._blendW = new Float64Array(2 * m); }
+            const atoms = [...this._blends.keys()].sort((a, b) => a - b);
+            this._blendSpecies.length = m;
+            atoms.forEach((i, k) => { const b = this._blends.get(i); this._blendAtoms[k] = i; this._blendW[k] = b.w; this._blendSpecies[k] = b.species; });
+        }
 
         // The number of atoms in rigid bodies, whose same-body pairs (level 4) the pair forces leave out.
         get rigidAtoms() { return this._rigidAtoms; }
@@ -1078,11 +1188,11 @@
 
         // ── Styles, types and species ─────────────────────────────────────
 
-        // spec: the registered bond or angle style (its coeffs give each coefficient's dimension, null for none), or for
-        // 'pair' the pair style (its species give the per-species coefficients).
+        // spec: the registered bond, angle or trigonal style (its coeffs give each coefficient's dimension, null for none),
+        // or for 'pair' the pair style (its species give the per-species coefficients).
         defineStyle(kind, spec) {
             const where = 'topology.defineStyle';
-            if (!(kind in this._styles)) throw new RangeError(`${where}: kind must be 'bond', 'angle' or 'pair', got ${JSON.stringify(kind)}`);
+            if (!Object.hasOwn(this._styles, kind)) throw new RangeError(`${where}: kind must be 'bond', 'angle', 'trigonal' or 'pair', got ${JSON.stringify(kind)}`);
             if (this._styles[kind]) throw new RangeError(`${where}: the ${kind} style is already defined`);
             if (kind === 'pair' && this._species.size) throw new RangeError(`${where}: define the pair style before any species; species ${[...this._species.keys()].join(', ')} are already defined`);
             const dims = kind === 'pair' ? spec?.species : spec?.coeffs;
@@ -1092,6 +1202,7 @@
 
         defineBondType(name, coeffs)  { this._defineType('bond', 'topology.defineBondType', name, coeffs); }
         defineAngleType(name, coeffs) { this._defineType('angle', 'topology.defineAngleType', name, coeffs); }
+        defineTrigonalType(name, coeffs) { this._defineType('trigonal', 'topology.defineTrigonalType', name, coeffs); }
 
         _defineType(kind, where, name, coeffs) {
             const spec = this._styles[kind], types = this._types[kind];
@@ -1131,7 +1242,7 @@
             const adopt = this._pair && this._remakePair(`${where} '${name}'`, name, record);
             this._species.set(name, Object.freeze(record));
             adopt?.();
-            this.speciesVersion++;
+            this._speciesChanged();
         }
 
         // The forces a createSystem pair style made, followed through species defined later: the style makes them again for
@@ -1158,6 +1269,9 @@
         // would not see terms added or removed, so the commands refuse them.
         _keepsList(kind, style, force) { this._listed[kind] = { style, force: force.constructor.name }; }
 
+        // The force a createSystem style made on the topology's table of a kind, which setWeight needs to weight its terms.
+        _readsTable(kind, style, force) { this._readers[kind] = { style, force }; }
+
         _refuseListed(where, kind) {
             const l = this._listed[kind];
             if (l) throw new RangeError(`${where}: ${kind} style '${l.style}' made a ${l.force} that keeps its own list of ${kind}s, so ${kind}s cannot change during a run`);
@@ -1174,10 +1288,16 @@
 
         // ── Commands and transactions ─────────────────────────────────────
 
-        // With { energy: true }, tx.dU() and the commit give the change of the potential energy in the units style.
+        get inTransaction() { return this._tx !== null; }
+
+        // With { energy: true }, tx.dU() and the commit give the change of the potential energy in the units style. With
+        // { work: true }, the caller measures the energy change of its edits and books it (tx.book), which the commit adds to
+        // the ledger without evaluating the potential.
         begin(options = {}) {
             if (this._tx) throw new RangeError('topology.begin: a transaction is already open; commit or roll it back first');
-            rejectUnknown('topology.begin', options, ['energy']);
+            rejectUnknown('topology.begin', options, ['energy', 'work']);
+            if (options.energy && options.work) throw new RangeError('topology.begin: energy and work exclude each other; the transaction measures the energy or the caller books it');
+            this._txCount++;
             return (this._tx = new Transaction(this, options));
         }
 
@@ -1192,8 +1312,15 @@
         removeBond(i, j)               { this._once('removeBond', tx => tx.removeBond(i, j)); }
         addAngle(type, i, j, k)        { this._once('addAngle', tx => tx.addAngle(type, i, j, k)); }
         removeAngle(i, j, k)           { this._once('removeAngle', tx => tx.removeAngle(i, j, k)); }
+        addTerm(kind, atoms, type)     { this._once('addTerm', tx => tx.addTerm(kind, atoms, type)); }
+        removeTerm(kind, atoms)        { this._once('removeTerm', tx => tx.removeTerm(kind, atoms)); }
+        setWeight(kind, atoms, w)      { this._once('setWeight', tx => tx.setWeight(kind, atoms, w)); }
+        setBlend(i, species, w)        { this._once('setBlend', tx => tx.setBlend(i, species, w)); }
+        clearBlend(i)                  { this._once('clearBlend', tx => tx.clearBlend(i)); }
         setSpecies(i, name, options)   { this._once('setSpecies', tx => tx.setSpecies(i, name, options)); }
         setCharge(i, q)                { this._once('setCharge', tx => tx.setCharge(i, q)); }
+        setPosition(i, x, y)           { this._once('setPosition', tx => tx.setPosition(i, x, y)); }
+        setVelocity(i, vx, vy)         { this._once('setVelocity', tx => tx.setVelocity(i, vx, vy)); }
         dissolve(set, b)               { this._once('dissolve', tx => tx.dissolve(set, b)); }
         adopt(set, members, pose)      { this._once('adopt', tx => tx.adopt(set, members, pose)); }
 
@@ -1204,7 +1331,7 @@
 
         _committed({ epoch = true } = {}) {
             this.version++;
-            this.sim.markTopologyStale();
+            this.sim.topologyVersion++;
             this.sim._forcesStale = true;
             if (epoch) this.sim.ledger.bump();
         }
@@ -1225,6 +1352,8 @@
         // After the store moved atom `from` (its last) into the removed atom's slot `to`, which has no terms left.
         _renumber(from, to, removedId) {
             this._ids.delete(removedId);
+            if (this._blends.has(to)) this._setBlend(to, undefined);
+            if (from !== to && this._blends.has(from)) { const b = this._blends.get(from); this._setBlend(from, undefined); this._setBlend(to, b); }
             if (from !== to) {
                 if (Object.values(this.tables).some(t => t.termsOf(from).length)) this.version++;
                 for (const table of Object.values(this.tables)) table.renumber(from, to);
@@ -1239,7 +1368,7 @@
                 this._rigid[to] = body;
                 for (const b of body ?? []) { const m = this._rigid[b], at = m.indexOf(from); if (at >= 0) m[at] = to; }
                 this._ids.set(this.sim.store.id[to], to);
-                this.specialVersion++;
+                this._specialChanged();
             }
             const count = this.sim.store.count;
             if (this._rows.length > count) this._rows.length = count;
@@ -1254,8 +1383,8 @@
             return t;
         }
 
-        _insertTerm(kind, t, typeIndex, atoms) {
-            this.tables[kind].insertAt(t, typeIndex, atoms);
+        _insertTerm(kind, t, typeIndex, atoms, weight) {
+            this.tables[kind].insertAt(t, typeIndex, atoms, weight);
             if (kind === 'bond') this._touch(atoms);
         }
 
@@ -1286,7 +1415,7 @@
             let front = [...near];
             for (let d = 1; d <= 3 && front.length; d++) {
                 const next = [];
-                for (const b of front) for (const c of this.partners(b)) if (!near.has(c)) { near.add(c); next.push(c); }
+                for (const b of front) for (const c of this.partners(b, this._near1)) if (!near.has(c)) { near.add(c); next.push(c); }
                 front = next;
             }
             return near;
@@ -1294,11 +1423,11 @@
 
         _recompute(atoms) {
             for (const a of atoms) this._rows[a] = this._row(a);
-            this.specialVersion++;
+            this._specialChanged();
         }
 
         _row(a) {
-            const row = specialRow(a, b => this.partners(b), this._rigid[a]);
+            const row = specialRow(a, b => this.partners(b, this._near1), this._rigid[a]);
             return row.size ? row : undefined;
         }
     }
@@ -1306,24 +1435,33 @@
     // A batch of topology commands, committed together or rolled back exactly. Each command validates fully, then applies
     // itself and records its inverse; rollback replays the inverses in reverse order. The electrode charges are the
     // solvers' output rather than a command's, so they are kept at begin and put back by rollback.
+    // The commands a transaction begun with { work: true } takes: those that change neither the masses, charges, positions
+    // nor the degrees of freedom, whose energy only a full evaluation measures.
+    const WORK_COMMANDS = new Set(['setWeight', 'setBlend', 'clearBlend', 'commit', 'rollback', 'onRollback', 'book', 'dU']);
+
     class Transaction {
-        constructor(topology, { energy = false }) {
-            const sim = topology.sim, charge = sim.store.charge;
+        constructor(topology, { energy = false, work = false }) {
+            const sim = topology.sim;
             this._top  = topology;
+            this._booked = work ? 0 : null;
             this._undo = [];
+            this._soft = 0;
+            this._hooks = [];
             this._open = true;
             this._atomsChanged = false;
+            this._touched = [];
             // Solvers of charges the other forces read (ConstantPotential): forces with resolve(store, sim) and gold.
             this._solvers = sim.forces.filter(f => typeof f.resolve === 'function' && f.enabled !== false);
-            this._electrodes = this._solvers.map(s => ({ charge: Float64Array.from(s.gold, i => charge[i]), field: s.field?.field }));
+            this._electrodes = this._solvers.map(s => ({ charge: this._gold(s, new Float64Array(s.gold.length)), field: s.field?.field }));
             this._states = energy ? this._solvers.map(s => s.saveState?.() ?? null) : null;
             this._forces = { stale: sim._forcesStale, evaluations: sim._forceEvaluations, marks: sim._staleMarks };
+            this._keys = { special: topology._specialKey, species: topology._speciesKey, pos: topology._posKey, snapshot: topology._snapshot, compiled: topology._compiled };
             this._before = energy ? this._energy(true) : null;
         }
 
         // Potential energy with the electrode charges solved for the current topology, and total energy (kinetic, potential
         // and the thermostat reservoirs) before that solve, so that the ledger also takes in a jump of the solve itself;
-        // kcal/mol.
+        // kcal/mol. A solve that leaves the charges as they were, as one right after a step does, leaves the potential too.
         _energy(solve) {
             const sim = this._top.sim, kinetic = sim.kineticEnergy() / FORCE_CONV;
             let potential = sim._potentialEnergy();
@@ -1331,13 +1469,30 @@
             if (solve && this._solvers.length) {
                 for (const s of this._solvers) s.resolve(sim.store, sim);
                 sim._forcesStale = true;
-                potential = sim._potentialEnergy();
+                if (this._solvers.some((s, n) => !this._kept(s, n))) potential = sim._potentialEnergy();
             }
             return { potential, total };
         }
 
+        // The electrode charges of solver s, into out.
+        _gold(s, out) {
+            const charge = this._top.sim.store.charge, gold = s.gold;
+            for (let a = 0; a < gold.length; a++) out[a] = charge[gold[a]];
+            return out;
+        }
+
+        // Whether solver n's electrode charges and field are those kept at begin.
+        _kept(s, n) {
+            const charge = this._top.sim.store.charge, gold = s.gold, kept = this._electrodes[n];
+            for (let a = 0; a < gold.length; a++) if (charge[gold[a]] !== kept.charge[a]) return false;
+            return !s.field || s.field.field === kept.field;
+        }
+
         _where(command) {
             if (!this._open) throw new RangeError(`topology.${command}: the transaction is closed`);
+            if (this._booked !== null && !WORK_COMMANDS.has(command)) {
+                throw new RangeError(`topology.${command}: a transaction begun with { work: true } takes only setWeight, setBlend, clearBlend and force edits (RestraintForce.set); begin({ energy: true }) measures the others`);
+            }
             return `topology.${command}`;
         }
 
@@ -1366,15 +1521,16 @@
             if (kind === 'bond') top._canWeight(where, false);
             const t = top._addTerm(kind, typeIndex, atoms);
             this._undo.push(() => top._removeTerm(kind, t));
+            this._touch(atoms);
             this._changed();
         }
 
         // What a command changed is seen at once by every cache keyed on the versions, so energies inside the transaction
-        // are those of the edited state.
+        // are those of the edited state. The integrated sets change only with a set's membership, which refresh follows.
         _changed(atoms = false) {
             const sim = this._top.sim;
-            if (atoms) this._top.speciesVersion++;
-            sim.markTopologyStale();
+            if (atoms) this._top._speciesChanged();
+            sim.topologyVersion++;
             sim._forcesStale = true;
         }
 
@@ -1384,10 +1540,11 @@
             top._refuseListed(where, kind);
             if (table.find(atoms) < 0) throw new RangeError(`${where}: ${missing}`);
             for (let t; (t = table.find(atoms)) >= 0;) {
-                const type = table.type[t], stored = Array.from(table.atoms.subarray(t * n, t * n + n));
+                const type = table.type[t], weight = table.weight[t], stored = Array.from(table.atoms.subarray(t * n, t * n + n));
                 top._removeTerm(kind, t);
-                this._undo.push(() => top._insertTerm(kind, t, type, stored));
+                this._undo.push(() => top._insertTerm(kind, t, type, stored, weight));
             }
+            this._touch(atoms);
             this._changed();
         }
 
@@ -1395,6 +1552,90 @@
         removeBond(i, j)         { this._remove('removeBond', 'bond', [i, j], `atoms ${i} and ${j} are not bonded`); }
         addAngle(type, i, j, k)  { this._add('addAngle', 'angle', type, [i, j, k], `angle ${i}-${j}-${k} already exists`); }
         removeAngle(i, j, k)     { this._remove('removeAngle', 'angle', [i, j, k], `there is no angle ${i}-${j}-${k}`); }
+
+        // The general form for any kind, atoms in the kind's order (a trigonal's centre first).
+        addTerm(kind, atoms, type) {
+            this._termAtoms('addTerm', kind, atoms);
+            this._add('addTerm', kind, type, atoms, `${kind} ${atoms.join('-')} already exists`);
+        }
+
+        removeTerm(kind, atoms) {
+            this._termAtoms('removeTerm', kind, atoms);
+            this._remove('removeTerm', kind, atoms, `there is no ${kind} ${atoms.join('-')}`);
+        }
+
+        // The weight of a term (dimensionless, 0 to 1), by which its bonded force multiplies its energy and force.
+        setWeight(kind, atoms, w) {
+            const where = this._where('setWeight'), top = this._top, sim = top.sim;
+            this._termAtoms('setWeight', kind, atoms);
+            this._atoms(where, atoms);
+            this._fraction(where, w);
+            top._refuseListed(where, kind);
+            const table = top.tables[kind], t = table.find(atoms);
+            if (t < 0) throw new RangeError(`${where}: there is no ${kind} ${atoms.join('-')}`);
+            const made = top._readers[kind], type = top._types[kind].names[table.type[t]];
+            for (const f of sim.forces) {
+                if (f !== made?.force && f._table !== table) continue;
+                if (!f.weighted) throw new RangeError(`${where}: ${made?.force === f ? `${kind} style '${made.style}' made` : 'the simulation has'} a ${f.constructor.name} that does not weight its terms (force.weighted), so ${kind} weights cannot change`);
+                if (f.skipTypes?.has(type)) throw new RangeError(`${where}: ${kind} type '${type}' is held by a constraint, so its terms have no energy to weight`);
+            }
+            const old = table.weight[t];
+            table.weight[t] = w;
+            this._undo.push(() => { table.weight[t] = old; });
+            this._touch(atoms);
+            this._softChanged();
+        }
+
+        // Atom i interacts in the pair forces as (1 - w) times its species plus w times species (bilinear with a blended
+        // partner), for everything but Coulomb; its charge is its own.
+        setBlend(i, species, w) {
+            const where = this._where('setBlend'), top = this._top, store = top.sim.store;
+            this._atoms(where, [i]);
+            if (!top._species.has(species)) throw new RangeError(`${where}: unknown species '${species}'; defined: ${[...top._species.keys()].join(', ') || 'none'}`);
+            if (store.species[i] === species) throw new RangeError(`${where}: atom ${i} is species '${species}' already`);
+            this._fraction(where, w);
+            const pair = top._pair, f = pair?.forces.find(force => typeof force.blendCorrection !== 'function');
+            if (f) throw new RangeError(`${where}: pair style '${pair.style}' made a ${f.constructor.name} without blendCorrection, so it cannot blend species`);
+            if (!top.sim.forces.some(force => typeof force.blendCorrection === 'function' && force.blendsSpecies !== false)) {
+                throw new RangeError(`${where}: no pair force of the simulation blends species (none has blendCorrection), so a blend would change nothing`);
+            }
+            this._blend(i, { species, w });
+        }
+
+        clearBlend(i) {
+            const where = this._where('clearBlend');
+            this._atoms(where, [i]);
+            if (!this._top._blends.has(i)) throw new RangeError(`${where}: atom ${i} has no blend`);
+            this._blend(i, undefined);
+        }
+
+        _blend(i, blend) {
+            const top = this._top, old = top._blends.get(i);
+            top._setBlend(i, blend);
+            this._undo.push(() => top._setBlend(i, old));
+            this._touched.push(i);
+            this._softChanged();
+        }
+
+        _fraction(where, w) {
+            if (typeof w !== 'number' || !(w >= 0 && w <= 1)) throw new RangeError(`${where}: w must be a number from 0 to 1, got ${w}`);
+        }
+
+        // A weight or blend changes the energy but not the topology the caches are built for: no version, no key.
+        _softChanged() {
+            this._soft++;
+            this._top.sim._forcesStale = true;
+        }
+
+        // Whether a command other than setWeight, setBlend and clearBlend (or a projection) is to be undone.
+        get _structural() { return this._undo.length > this._soft; }
+
+        _termAtoms(command, kind, atoms) {
+            const where = this._where(command), tables = this._top.tables;
+            if (!Object.hasOwn(tables, kind)) throw new RangeError(`${where}: kind must be 'bond', 'angle' or 'trigonal', got ${JSON.stringify(kind)}`);
+            const n = tables[kind].arity;
+            if (!Array.isArray(atoms) || atoms.length !== n) throw new RangeError(`${where}: a ${kind} needs an array of ${n} atom indices, got ${JSON.stringify(atoms)}`);
+        }
 
         setSpecies(i, name, options = {}) {
             const where = this._where('setSpecies'), store = this._top.sim.store;
@@ -1413,6 +1654,7 @@
             if (!keepCharge) store.charge[i] = sp.q;
             this._atomsChanged = true;
             this._undo.push(() => { store.species[i] = old.species; store.mass[i] = old.mass; store.charge[i] = old.charge; store.radius[i] = old.radius; });
+            this._touched.push(i);
             this._changed(true);
         }
 
@@ -1426,7 +1668,54 @@
             store.charge[i] = sim.units.toInternal('charge', q);
             this._atomsChanged = true;
             this._undo.push(() => { store.charge[i] = old; });
+            this._touched.push(i);
             this._changed(true);
+        }
+
+        // Moves atom i to (x, y) in the units style, folded by the boundary as a step folds a position (which also keeps
+        // the image counters, and reflects the velocity where the boundary does). Rigid members move with their body.
+        setPosition(i, x, y) {
+            const where = this._where('setPosition'), top = this._top, sim = top.sim, store = sim.store;
+            this._atoms(where, [i]);
+            this._notMember(where, i);
+            if (store.kinematic[i]) throw new RangeError(`${where}: atom ${i} is moved by a KinematicSite; set the site's target instead`);
+            if (this._solvers.some(s => s.gold.includes(i))) throw new RangeError(`${where}: atom ${i} is an electrode atom of a ConstantPotential, whose charges are solved for its position`);
+            if (!Number.isFinite(x) || !Number.isFinite(y)) throw new RangeError(`${where}: x and y must be finite numbers, got ${x}, ${y}`);
+            const restore = this._keep([i]);
+            store.x[i] = sim.units.toInternal('length', x);
+            store.y[i] = sim.units.toInternal('length', y);
+            const boundary = sim.boundary;
+            if (boundary && !boundary.contains(store.x[i], store.y[i], sim)) boundary.applyPosition(store, i, sim);
+            this._undo.push(restore);
+            this._touched.push(i);
+            top._posKey = top._speciesKey = ++top._clock;
+            sim._forcesStale = true;
+        }
+
+        // Sets atom i's velocity in the units style. The kinetic energy it changes is part of the energy commit's change.
+        setVelocity(i, vx, vy) {
+            const where = this._where('setVelocity'), store = this._top.sim.store;
+            this._atoms(where, [i]);
+            this._notMember(where, i);
+            if (store.fixed[i]) throw new RangeError(`${where}: atom ${i} is fixed and does not move`);
+            if (!Number.isFinite(vx) || !Number.isFinite(vy)) throw new RangeError(`${where}: vx and vy must be finite numbers, got ${vx}, ${vy}`);
+            const units = this._top.sim.units, restore = this._keep([i]);
+            store.vx[i] = units.toInternal('velocity', vx);
+            store.vy[i] = units.toInternal('velocity', vy);
+            this._undo.push(restore);
+            this._touched.push(i);
+        }
+
+        // The atoms the commands so far edited, in index order (constraint projections are not commands).
+        touched() { return [...new Set(this._touched)].sort((a, b) => a - b); }
+
+        _touch(atoms) { for (const a of atoms) this._touched.push(a); }
+
+        _notMember(where, i) {
+            const store = this._top.sim.store, b = store.body[i];
+            if (b < 0) return;
+            const body = this._body(i);
+            throw new RangeError(`${where}: atom ${i} is a member of ${body ? this._bodyName(body) : `rigid body ${b}`}, which moves it; move the body instead`);
         }
 
         // The rigid body atom i belongs to, as { set, b }, or null.
@@ -1484,6 +1773,7 @@
                 set._restore(b, removed);
                 restore();
             });
+            this._touch(members);
             this._changed();
         }
 
@@ -1507,7 +1797,7 @@
             });
             for (const [kind, table] of Object.entries(top.tables)) for (const i of members) for (const term of table.termsOf(i)) {
                 const atoms = Array.from(table.atoms.subarray(term * table.arity, (term + 1) * table.arity));
-                if (atoms.every(a => members.includes(a))) throw new RangeError(`${where}: atoms ${atoms.join(kind === 'bond' ? ' and ' : '-')} are ${kind === 'bond' ? 'bonded' : 'in an angle'}; remove the ${kind} before making them one rigid body`);
+                if (atoms.every(a => members.includes(a))) throw new RangeError(`${where}: atoms ${atoms.join(kind === 'bond' ? ' and ' : '-')} are ${{ bond: 'bonded', angle: 'in an angle' }[kind] ?? `in a ${kind} term`}; remove the ${kind} before making them one rigid body`);
             }
             top._canWeight(where, true);
             const at = pose === undefined ? null : this._pose(where, pose), restore = this._keep(members);
@@ -1519,6 +1809,7 @@
                 set.remove(b);
                 restore();
             });
+            this._touch(members);
             this._changed();
         }
 
@@ -1540,6 +1831,12 @@
         commit(...args) {
             const where = this._where('commit');
             this._noArguments(where, args);
+            if (this._booked !== null) {
+                this._close();
+                const sim = this._top.sim;
+                sim.ledger.topology += this._booked;
+                return { dU: sim.units.toUser('energy', this._booked) };
+            }
             if (this._before) {
                 try { this._project(); } catch (e) {
                     this.rollback();
@@ -1548,13 +1845,13 @@
             }
             this._close();
             if (!this._before) {
-                if (!this._undo.length) return;
+                if (!this._structural) { if (this._hooks.length || this._soft) this._top.sim.ledger.bump(); return; }
                 // The new epoch starts from the reservoirs at the new degrees of freedom.
                 for (const t of this._top.sim.thermostats) t.followDof?.(this._top.sim);
                 this._top._committed();
                 return;
             }
-            if (this._undo.length) this._top._committed({ epoch: false });
+            if (this._structural) this._top._committed({ epoch: false });
             const sim = this._top.sim;
             for (const t of sim.thermostats) t.followDof?.(sim);
             const after = this._after();
@@ -1574,6 +1871,15 @@
             return this._after().dU;
         }
 
+        // On a transaction begun with { work: true }: adds dU (units style), the energy change at fixed positions the caller
+        // measured for its edits, to what the commit puts in the ledger's topology term.
+        book(dU) {
+            const where = this._where('book');
+            if (this._booked === null) throw new RangeError(`${where}: needs a transaction begun with { work: true }`);
+            if (!Number.isFinite(dU)) throw new RangeError(`${where}: dU must be a finite number, got ${dU}`);
+            this._booked += this._top.sim.units.toInternal('energy', dU);
+        }
+
         _after() {
             const sim = this._top.sim;
             for (const s of this._solvers) s.resolve(sim.store, sim);
@@ -1587,16 +1893,26 @@
             this._noArguments(where, args);
             this._close();
             for (let k = this._undo.length - 1; k >= 0; k--) this._undo[k]();
+            for (let k = this._hooks.length - 1; k >= 0; k--) this._hooks[k]();
             const top = this._top, sim = top.sim, invalidated = this._restoreElectrodes();
             // The forces of the state before begin() still hold unless they were evaluated since or something else (a force
             // added) marked them stale. Caches built while the transaction was open saw its edits. No new epoch: the state is
             // the one before begin().
             const f = this._forces;
             sim._forcesStale = f.stale || invalidated || sim._forceEvaluations !== f.evaluations || sim._staleMarks !== f.marks;
-            if (!this._undo.length) return;
+            if (!this._structural) return;
             top.version++;
             if (this._atomsChanged) top.speciesVersion++;
-            sim.markTopologyStale();
+            const k = this._keys;
+            top._specialKey = k.special; top._speciesKey = k.species; top._posKey = k.pos; top._snapshot = k.snapshot; top._compiled = k.compiled;
+            sim.topologyVersion++;
+        }
+
+        // Runs fn when the transaction rolls back, after the commands made before it are undone; for state a force keeps
+        // (RestraintForce.set). It is not a topology change: commit and rollback leave the topology versions alone.
+        onRollback(fn) {
+            this._where('onRollback');
+            this._hooks.push(fn);
         }
 
         _noArguments(where, args) {
@@ -1604,12 +1920,16 @@
         }
 
         _project() {
-            const sim = this._top.sim, holonomic = sim.constraints.filter(c => c.holonomic);
+            const sim = this._top.sim, holonomic = sim._holonomic();
             if (!holonomic.length) return;
-            const store = sim.store, keys = ['x', 'y', 'vx', 'vy'], kept = keys.map(k => store[k].slice(0, store.count));
+            const store = sim.store, keys = ['x', 'y', 'vx', 'vy', 'imageX', 'imageY'], kept = keys.map(k => store[k].slice(0, store.count));
             const put = () => keys.forEach((k, n) => store[k].set(kept[n]));
             try { jointly(holonomic, c => c.project(sim)); } catch (e) { put(); throw e; }
             if (keys.every((k, n) => kept[n].every((v, i) => store[k][i] === v))) return;
+            const { x, y, count } = store, boundary = sim.boundary;
+            for (let i = 0; i < count; i++) {
+                if ((x[i] !== kept[0][i] || y[i] !== kept[1][i]) && boundary && !boundary.contains(x[i], y[i], sim)) boundary.applyPosition(store, i, sim);
+            }
             sim._forcesStale = true;
             this._undo.push(put);
         }
@@ -1627,12 +1947,1068 @@
             this._solvers.forEach((s, n) => {
                 const kept = this._electrodes[n], state = this._states?.[n];
                 let changed = !!this._before;
-                s.gold.forEach((i, a) => { if (charge[i] !== kept.charge[a]) { charge[i] = kept.charge[a]; changed = true; } });
+                const gold = s.gold;
+                for (let a = 0; a < gold.length; a++) if (charge[gold[a]] !== kept.charge[a]) { charge[gold[a]] = kept.charge[a]; changed = true; }
                 if (s.field && s.field.field !== kept.field) { s.field.field = kept.field; changed = true; }
                 if (state) s.restoreState(state);
                 else if (changed) { s.invalidate(); invalidated = true; }
             });
             return invalidated;
+        }
+    }
+
+    // Neighbour queries for choosing reaction candidates. Lengths are in the units style's length, angles in degrees.
+    // within() and pairs() return views of buffers reused by the next call of either: copy what you keep.
+    // Cells are never finer than the longer box side over this many, so neither axis has more cells than this and the head
+    // array holds at most 1024^2 entries (4 MB) whatever the radius or the aspect ratio.
+    const MAX_CELLS_PER_SIDE = 1024;
+
+    class NeighborQuery {
+        constructor(sim) {
+            this._sim = sim;
+            this._key = new Float64Array(6);
+            this._built = false;
+            this._len = 0;
+            this._cell = 0;
+            this._nx = 1;
+            this._ny = 1;
+            this._head = new Int32Array(1);
+            this._next = new Int32Array(0);
+            this._cx = new Int32Array(0);
+            this._cy = new Int32Array(0);
+            this._out = new Int32Array(64);
+            this.builds = 0;
+        }
+
+        _periodic() {
+            const bc = this._sim.boundary;
+            return !!(bc?.periodicX || bc?.periodicY);
+        }
+
+        _delta(i, j) {
+            const sim = this._sim, { x, y } = sim.store;
+            let dx = x[j] - x[i], dy = y[j] - y[i];
+            if (this._periodic()) { const mi = sim.boundary.minImage(dx, dy, sim); dx = mi[0]; dy = mi[1]; }
+            this._dx = dx; this._dy = dy;
+            return dx * dx + dy * dy;
+        }
+
+        _ensure(cell) {
+            const sim = this._sim, store = sim.store, n = store.count, key = this._key;
+            const t = sim.timeFs, e = sim._forceEvaluations, m = sim.staleMarks, p = sim.topology.positionKey, v = sim.topologyVersion;
+            const same = key[0] === t && key[1] === e && key[2] === n && key[3] === m && key[4] === p && key[5] === v && this._built;
+            if (same && cell <= this._cell) return;
+            const bc = sim.boundary, W = sim.width, H = sim.height, px = !!bc?.periodicX, py = !!bc?.periodicY;
+            const c = Math.max(cell, same ? this._cell : 0, Math.max(W, H) / MAX_CELLS_PER_SIDE);
+            const nx = Math.max(1, Math.floor(W / c)), ny = Math.max(1, Math.floor(H / c));
+            const NX = this._nx = px && nx < 3 ? 1 : nx, NY = this._ny = py && ny < 3 ? 1 : ny;
+            const cw = W / NX, ch = H / NY;
+            if (this._head.length < NX * NY) this._head = new Int32Array(NX * NY);
+            this._head.fill(-1, 0, NX * NY);
+            if (this._next.length < n) { this._next = new Int32Array(n * 2); this._cx = new Int32Array(n * 2); this._cy = new Int32Array(n * 2); }
+            if (this._out.length < n) this._out = new Int32Array(n * 2);
+            const { x, y } = store;
+            for (let k = 0; k < n; k++) {
+                const xk = px ? x[k] - W * Math.floor(x[k] / W) : x[k], yk = py ? y[k] - H * Math.floor(y[k] / H) : y[k];
+                const cx = Math.max(0, Math.min(NX - 1, Math.floor(xk / cw))), cy = Math.max(0, Math.min(NY - 1, Math.floor(yk / ch)));
+                this._cx[k] = cx; this._cy[k] = cy;
+                this._next[k] = this._head[cy * NX + cx];
+                this._head[cy * NX + cx] = k;
+            }
+            key[0] = t; key[1] = e; key[2] = n; key[3] = m; key[4] = p; key[5] = v;
+            this._built = true;
+            this._cell = c;
+            this.builds++;
+        }
+
+        _grow(need) {
+            if (need <= this._out.length) return;
+            const o = new Int32Array(Math.max(need, this._out.length * 2));
+            o.set(this._out);
+            this._out = o;
+        }
+
+        // Appends to _out from this._len: j for each hit (pairMode false), or i, j (pairMode true). spB null matches any species.
+        _scan(i, lo2, hi2, spB, skipBelow, pairMode) {
+            const NX = this._nx, NY = this._ny, bc = this._sim.boundary, sp = this._sim.store.species;
+            const cx0 = this._cx[i], cy0 = this._cy[i];
+            const xl = NX === 1 ? 0 : -1, xh = NX === 1 ? 0 : 1, yl = NY === 1 ? 0 : -1, yh = NY === 1 ? 0 : 1;
+            for (let dy = yl; dy <= yh; dy++) {
+                let cy = cy0 + dy;
+                if (cy < 0 || cy >= NY) { if (!bc?.periodicY) continue; cy = (cy + NY) % NY; }
+                for (let dx = xl; dx <= xh; dx++) {
+                    let cx = cx0 + dx;
+                    if (cx < 0 || cx >= NX) { if (!bc?.periodicX) continue; cx = (cx + NX) % NX; }
+                    for (let j = this._head[cy * NX + cx]; j >= 0; j = this._next[j]) {
+                        if (j === i || j < skipBelow || (spB !== null && sp[j] !== spB)) continue;
+                        const d2 = this._delta(i, j);
+                        if (d2 < lo2 || d2 > hi2) continue;
+                        this._grow(this._len + 2);
+                        if (pairMode) this._out[this._len++] = i;
+                        this._out[this._len++] = j;
+                    }
+                }
+            }
+        }
+
+        // Atoms j != i within r of atom i (minimum image). Returns a view of a buffer reused by the next within() or pairs().
+        within(i, r) {
+            const sim = this._sim; sim.store.count;
+            this._check('within', i);
+            if (!(r >= 0)) throw new RangeError(`query.within: r must be a number >= 0, got ${r}`);
+            const R = sim.units.toInternal('length', r);
+            this._ensure(R);
+            this._len = 0;
+            this._scan(i, 0, R * R, null, 0, false);
+            return this._out.subarray(0, this._len);
+        }
+
+        // Flat [i0, j0, i1, j1, ...] with species a at i and b at j, rmin <= distance <= rmax; i < j when a === b.
+        // Returns a view of a buffer reused by the next within() or pairs(); for a !== b the pairs are not ordered by i < j.
+        pairs(a, b, rmin, rmax) {
+            const sim = this._sim, n = sim.store.count, sp = sim.store.species;
+            if (!(rmin >= 0) || !(rmax >= rmin)) throw new RangeError(`query.pairs: need 0 <= rmin <= rmax, got ${rmin}, ${rmax}`);
+            const lo = sim.units.toInternal('length', rmin), hi = sim.units.toInternal('length', rmax);
+            this._ensure(hi);
+            this._len = 0;
+            for (let i = 0; i < n; i++) if (sp[i] === a) this._scan(i, lo * lo, hi * hi, b, a === b ? i + 1 : 0, true);
+            return this._out.subarray(0, this._len);
+        }
+
+        distance(i, j) {
+            this._check('distance', i, j);
+            return this._sim.units.toUser('length', Math.sqrt(this._delta(i, j)));
+        }
+
+        // Angle at vertex j between the bonds to i and k, in degrees.
+        angle(i, j, k) {
+            this._check('angle', i, j, k);
+            this._delta(j, i); const ax = this._dx, ay = this._dy;
+            this._delta(j, k);
+            const c = (ax * this._dx + ay * this._dy) / (Math.hypot(ax, ay) * Math.hypot(this._dx, this._dy));
+            return Math.acos(Math.max(-1, Math.min(1, c))) * 180 / Math.PI;
+        }
+
+        _check(name, ...atoms) {
+            const n = this._sim.store.count;
+            for (const a of atoms) if (!Number.isInteger(a) || a < 0 || a >= n) throw new RangeError(`query.${name}: atom ${a} is not in 0..${n - 1}`);
+        }
+    }
+
+    // What every force shares. A force adds to store.fx and store.fy in kcal/(mol Å) when the integrator calls apply, and
+    // may report its energy in kcal/mol; enabled = false skips it.
+    class Force {
+        enabled = true;
+
+        apply(store, sim) {}
+
+        potentialEnergy(store, sim) { return 0; }
+
+        // Throws if atom index cannot be removed; checked on every part before any is renumbered.
+        assertRemovable(index) {}
+
+        onRemove(index, last, store) {}
+    }
+
+    const finite$1 = (where, name, v) => {
+        if (!Number.isFinite(v)) throw new RangeError(`${where}: ${name} must be a finite number, got ${v}`);
+        return v;
+    };
+
+    // Restraints, E = w (k/2) (r - r0)^2 with the boundary's minimum image. A tether { atom, point: { x, y }, k, r0 = 0, w = 1 }
+    // holds an atom near a point of the box (LAMMPS fix spring tether); a distance restraint { atoms: [i, j], k, r0, w = 1 }
+    // holds two atoms at r0 (LAMMPS fix restrain bond). Internal units: k in kcal/(mol A^2), r0 and the point in A.
+    // set(index, { point, k, r0, w }) edits an entry and puts the energy change at fixed positions in the ledger's topology
+    // term, unless a topology transaction is open: its energy commit takes it in, and its rollback undoes the edit.
+    class RestraintForce extends Force {
+        constructor({ entries = [] } = {}) {
+            super();
+            if (!Array.isArray(entries)) throw new TypeError('RestraintForce: entries must be an array');
+            this.sim = null;
+            this.entries = entries.map((e, n) => RestraintForce._read(`RestraintForce entry ${n}`, e));
+        }
+
+        static _read(where, e) {
+            if (!e || typeof e !== 'object') throw new TypeError(`${where}: must be { atom, point, k, r0, w } or { atoms: [i, j], k, r0, w }`);
+            const { k, r0 = 0, w = 1 } = e;
+            const base = { k: finite$1(where, 'k', k), r0: finite$1(where, 'r0', r0), w: finite$1(where, 'w', w) };
+            if (base.k < 0) throw new RangeError(`${where}: k must be non-negative, got ${k}`);
+            if (base.w < 0) throw new RangeError(`${where}: w must be non-negative, got ${w}`);
+            const index = (name, v) => {
+                if (!Number.isInteger(v) || v < 0) throw new RangeError(`${where}: ${name} must be an atom index, got ${v}`);
+                return v;
+            };
+            if (e.atoms !== undefined) {
+                rejectUnknown(where, e, ['atoms', 'k', 'r0', 'w']);
+                if (!Array.isArray(e.atoms) || e.atoms.length !== 2) throw new TypeError(`${where}: atoms must be [i, j]`);
+                const [i, j] = e.atoms.map((v, n) => index(`atoms[${n}]`, v));
+                if (i === j) throw new RangeError(`${where}: atoms must be two different atoms`);
+                return { ...base, i, j };
+            }
+            rejectUnknown(where, e, ['atom', 'point', 'k', 'r0', 'w']);
+            if (!e.point || typeof e.point !== 'object') throw new TypeError(`${where}: a tether needs point: { x, y }`);
+            if (base.r0 < 0) throw new RangeError(`${where}: r0 must be non-negative, got ${r0}`);
+            return { ...base, i: index('atom', e.atom), j: -1, px: finite$1(where, 'point.x', e.point.x), py: finite$1(where, 'point.y', e.point.y) };
+        }
+
+        attach(sim) {
+            if (this.sim && this.sim !== sim) throw new RangeError('RestraintForce: already added to another simulation');
+            this.sim = sim;
+        }
+
+        _each(store, sim, visit) {
+            const { x, y } = store, bc = sim.boundary;
+            for (const e of this.entries) {
+                const [dx, dy] = e.j < 0 ? bc.minImage(x[e.i] - e.px, y[e.i] - e.py, sim) : bc.minImage(x[e.i] - x[e.j], y[e.i] - y[e.j], sim);
+                visit(e, dx, dy, Math.sqrt(dx * dx + dy * dy));
+            }
+        }
+
+        apply(store, sim) {
+            const { fx, fy } = store;
+            this._each(store, sim, (e, dx, dy, r) => {
+                if (r === 0 || e.w === 0) return;
+                const f = -e.w * e.k * (r - e.r0) / r;
+                fx[e.i] += f * dx; fy[e.i] += f * dy;
+                if (e.j >= 0) { fx[e.j] -= f * dx; fy[e.j] -= f * dy; }
+            });
+        }
+
+        potentialEnergy(store, sim) {
+            let u = 0;
+            this._each(store, sim, (e, dx, dy, r) => { u += 0.5 * e.w * e.k * (r - e.r0) ** 2; });
+            return u;
+        }
+
+        set(index, changes) {
+            const where = `RestraintForce.set(${index})`, e = this.entries[index];
+            if (!e) throw new RangeError(`${where}: no such entry; there are ${this.entries.length}`);
+            if (!changes || typeof changes !== 'object') throw new TypeError(`${where}: changes must be { point, k, r0, w }`);
+            rejectUnknown(where, changes, ['point', 'k', 'r0', 'w']);
+            const sim = this.sim;
+            if (!sim) throw new RangeError(`${where}: add the force to a simulation first, so that the change can be accounted`);
+            const next = {};
+            for (const key of ['k', 'r0', 'w']) if (changes[key] !== undefined) next[key] = finite$1(where, key, changes[key]);
+            if (next.k < 0) throw new RangeError(`${where}: k must be non-negative, got ${next.k}`);
+            if (next.w < 0) throw new RangeError(`${where}: w must be non-negative, got ${next.w}`);
+            if (next.r0 < 0 && e.j < 0) throw new RangeError(`${where}: r0 must be non-negative, got ${next.r0}`);
+            if (changes.point !== undefined) {
+                if (e.j >= 0) throw new RangeError(`${where}: a distance restraint has no point`);
+                const p = changes.point;
+                if (!p || typeof p !== 'object') throw new TypeError(`${where}: point must be { x, y }`);
+                next.px = finite$1(where, 'point.x', p.x);
+                next.py = finite$1(where, 'point.y', p.y);
+            }
+            const tx = sim.topology.inTransaction ? sim.topology._tx : null, was = { ...e };
+            const account = !tx && this.enabled !== false;
+            const before = account ? this.potentialEnergy(sim.store, sim) : 0;
+            Object.assign(e, next);
+            if (tx) {
+                tx.onRollback(() => Object.assign(e, was));
+                sim._forcesStale = true;
+                return;
+            }
+            if (account) sim.ledger.topology += this.potentialEnergy(sim.store, sim) - before;
+            sim._markForcesStale();
+        }
+
+        assertRemovable(index) {
+            if (this.entries.some(e => e.i === index || e.j === index)) throw new RangeError(`RestraintForce: cannot remove atom ${index}, which has a restraint`);
+        }
+
+        onRemove(index, last) {
+            for (const e of this.entries) {
+                if (e.i === last) e.i = index;
+                if (e.j === last) e.j = index;
+            }
+        }
+    }
+
+    const SHAPES = { linear: s => s, smooth: s => s * s * (3 - 2 * s) };
+    const RESTRAINT_KEYS = ['point', 'k', 'r0', 'w'];
+
+    const finite = (where, name, v) => {
+        if (!Number.isFinite(v)) throw new RangeError(`${where}: ${name} must be a finite number, got ${v}`);
+        return v;
+    };
+    const fraction = (where, name, v) => {
+        if (typeof v !== 'number' || !(v >= 0 && v <= 1)) throw new RangeError(`${where}: ${name} must be a number from 0 to 1, got ${v}`);
+        return v;
+    };
+    const atom = (where, name, v) => {
+        if (!Number.isInteger(v) || v < 0) throw new RangeError(`${where}: ${name} must be an atom index, got ${v}`);
+        return v;
+    };
+    const list = (where, v) => {
+        if (!Array.isArray(v)) throw new TypeError(`${where}: must be an array`);
+        return v;
+    };
+    const entry = (where, e, keys) => {
+        if (!e || typeof e !== 'object') throw new TypeError(`${where}: must be { ${keys.join(', ')} }`);
+        rejectUnknown(where, e, keys);
+        return e;
+    };
+
+    // A schedule that ramps bonded term weights, charges, pair blends and restraint parameters over duration (time in the
+    // units style), as LAMMPS fix adapt; sim.addSwitch(sw) starts it. At each step's end w = shape(t / duration) sets every
+    // quantity to from + w (to - from) in one topology transaction, and the energy change at fixed positions goes to the
+    // ledger's topology term, so conserved stays flat. Without charges the change is measured from the terms, blends and
+    // restraints alone and booked ({ work: true }), and the forces are patched the same way; a charge moves Coulomb,
+    // k-space and constant-potential energies, so a step that sets charges, and the completion when it changes a species,
+    // is measured by an energy transaction. At the end the blends are cleared, an atom blended to 1 takes its blend
+    // species (keeping its charge), the Switch removes itself and onDone(sim) runs. Restraint values are in internal units,
+    // as RestraintForce.set takes them.
+    class Switch {
+        constructor(options = {}) {
+            rejectUnknown('Switch', options, ['duration', 'shape', 'terms', 'charges', 'blends', 'restraints', 'onDone']);
+            const { duration, shape = 'smooth', terms = [], charges = [], blends = [], restraints = [], onDone = null } = options;
+            if (!Number.isFinite(duration) || duration <= 0) throw new RangeError(`Switch: duration must be a positive number, got ${duration}`);
+            if (!Object.hasOwn(SHAPES, shape)) throw new RangeError(`Switch: shape must be 'linear' or 'smooth', got ${JSON.stringify(shape)}`);
+            if (onDone !== null && typeof onDone !== 'function') throw new TypeError('Switch: onDone must be a function');
+            this.duration = duration;
+            this.shape = shape;
+            this.onDone = onDone;
+            this.terms = list('Switch terms', terms).map((e, n) => {
+                const where = `Switch terms[${n}]`;
+                entry(where, e, ['kind', 'atoms', 'from', 'to']);
+                if (!Array.isArray(e.atoms)) throw new TypeError(`${where}: atoms must be an array of atom indices`);
+                return { kind: e.kind, atoms: e.atoms.map((a, k) => atom(where, `atoms[${k}]`, a)), from: fraction(where, 'from', e.from), to: fraction(where, 'to', e.to) };
+            });
+            this.charges = list('Switch charges', charges).map((e, n) => {
+                const where = `Switch charges[${n}]`;
+                entry(where, e, ['atom', 'from', 'to']);
+                return { atom: atom(where, 'atom', e.atom), from: finite(where, 'from', e.from), to: finite(where, 'to', e.to) };
+            });
+            this.blends = list('Switch blends', blends).map((e, n) => {
+                const where = `Switch blends[${n}]`;
+                entry(where, e, ['atom', 'species', 'from', 'to']);
+                if (typeof e.species !== 'string') throw new TypeError(`${where}: species must be a species name`);
+                return { atom: atom(where, 'atom', e.atom), species: e.species, from: fraction(where, 'from', e.from), to: fraction(where, 'to', e.to) };
+            });
+            this.restraints = list('Switch restraints', restraints).map((e, n) => Switch._restraint(`Switch restraints[${n}]`, e));
+            this._unique();
+            this.progress = 0;
+            this.done = false;
+            this.work = 0;
+            this._sim = null;
+            this._stopped = false;
+            this._elapsed = 0;
+            this._duration = 0;
+            this._atoms = new Set();
+            this._termForces = null;
+            this._restraintForces = [];
+            this._fx = null;
+            this._fy = null;
+            this._hook = sim => this._step(sim);
+        }
+
+        static _restraint(where, e) {
+            entry(where, e, ['force', 'index', 'from', 'to']);
+            if (!(e.force instanceof RestraintForce)) throw new TypeError(`${where}: force must be a RestraintForce`);
+            if (!Number.isInteger(e.index) || e.index < 0) throw new RangeError(`${where}: index must be an entry index, got ${e.index}`);
+            const values = (side, v) => {
+                entry(`${where} ${side}`, v, RESTRAINT_KEYS);
+                const out = {};
+                for (const key of ['k', 'r0', 'w']) if (v[key] !== undefined) out[key] = finite(`${where} ${side}`, key, v[key]);
+                if (v.point !== undefined) {
+                    if (!v.point || typeof v.point !== 'object') throw new TypeError(`${where} ${side}: point must be { x, y }`);
+                    out.point = { x: finite(`${where} ${side}`, 'point.x', v.point.x), y: finite(`${where} ${side}`, 'point.y', v.point.y) };
+                }
+                return out;
+            };
+            const from = values('from', e.from), to = values('to', e.to), keys = Object.keys(from).sort();
+            if (keys.join() !== Object.keys(to).sort().join()) throw new RangeError(`${where}: from and to must set the same values, got ${keys.join(', ') || 'none'} and ${Object.keys(to).sort().join(', ') || 'none'}`);
+            return { force: e.force, index: e.index, from, to };
+        }
+
+        // A term's atoms as TermTable.find names it: an angle by its vertex and its ends either way, a trigonal by its centre
+        // and its ligands in any order, others in order or reversed.
+        static _termKey({ kind, atoms: a }) {
+            const sorted = l => [...l].sort((x, y) => x - y);
+            if (kind === 'angle' && a.length === 3) return [a[1], ...sorted([a[0], a[2]])];
+            if (kind === 'trigonal' && a.length) return [a[0], ...sorted(a.slice(1))];
+            const r = [...a].reverse();
+            return r.join() < a.join() ? r : a;
+        }
+
+        // Two entries setting one quantity would fight over it.
+        _unique() {
+            const seen = new Set(), once = (key, what) => {
+                if (seen.has(key)) throw new RangeError(`Switch: ${what} is set by two entries`);
+                seen.add(key);
+            };
+            this.terms.forEach(e => once(`${e.kind} ${Switch._termKey(e)}`, `${e.kind} ${e.atoms.join('-')}`));
+            this.charges.forEach(e => once(`q ${e.atom}`, `the charge of atom ${e.atom}`));
+            this.blends.forEach(e => once(`blend ${e.atom}`, `the blend of atom ${e.atom}`));
+            const forces = [];
+            this.restraints.forEach(e => {
+                if (!forces.includes(e.force)) forces.push(e.force);
+                once(`restraint ${forces.indexOf(e.force)} ${e.index}`, `restraint entry ${e.index}`);
+            });
+        }
+
+        // Whether the Switch, while it runs, holds atom i (an atom of one of its entries); a reaction leaves such atoms alone.
+        holds(i) { return this._atoms.has(i); }
+
+        // The atoms it holds, in index order.
+        get atoms() { return [...this._atoms].sort((a, b) => a - b); }
+
+        // sim.addSwitch: validates against the simulation, then sets the start values (w = 0) with their work booked.
+        _start(sim) {
+            if (this._sim || this.done || this._stopped) throw new RangeError('addSwitch: the Switch has been added to a simulation already');
+            const top = sim.topology, held = new Set();
+            for (const e of this.terms) e.atoms.forEach(a => held.add(a));
+            for (const e of [...this.charges, ...this.blends]) held.add(e.atom);
+            for (const e of this.restraints) {
+                if (!sim.forces.includes(e.force)) throw new RangeError('addSwitch: a restraint entry\'s RestraintForce is not added to the simulation');
+                const r = e.force.entries[e.index];
+                if (!r) throw new RangeError(`addSwitch: the RestraintForce has no entry ${e.index}; it has ${e.force.entries.length}`);
+                held.add(r.i);
+                if (r.j >= 0) held.add(r.j);
+            }
+            for (const i of [...held].sort((a, b) => a - b)) if (sim.switches.some(s => s.holds(i))) throw new RangeError(`addSwitch: atom ${i} is held by another active Switch`);
+            for (const e of this.blends) if (top._blends.has(e.atom)) throw new RangeError(`addSwitch: atom ${e.atom} has a blend another owner set; clear it first`);
+            this._termForces = this._readers(sim);
+            this._restraintForces = [...new Set(this.restraints.map(e => e.force))];
+            this._duration = sim.units.toInternal('time', this.duration);
+            this._sim = sim;
+            this._atoms = held;
+            try { this._apply(sim, 0); } catch (e) { this._sim = null; this._atoms = new Set(); throw e; }
+        }
+
+        // The forces that read each term kind's table, which give one term's energy and forces (termEnergy, applyTerms) for a
+        // step without charges.
+        _readers(sim) {
+            const out = new Map(), top = sim.topology;
+            for (const e of this.terms) {
+                if (!Object.hasOwn(top.tables, e.kind) || out.has(e.kind)) continue;
+                const table = top.tables[e.kind], forces = sim.forces.filter(f => f._table === table);
+                out.set(e.kind, forces);
+                const f = this.charges.length ? null : forces.find(force => typeof force.termEnergy !== 'function' || typeof force.applyTerms !== 'function');
+                if (f) throw new RangeError(`addSwitch: the ${e.kind} force ${f.constructor.name} gives no single term's energy and forces (termEnergy, applyTerms), so the Switch cannot measure its work`);
+            }
+            return out;
+        }
+
+        // sim.removeSwitch; a Switch removed by an earlier hook of the same step is still in that step's hook list.
+        _stop() {
+            this._stopped = true;
+            this._atoms = new Set();
+        }
+
+        _step(sim) {
+            if (sim._relaxing || this._stopped) return;
+            if (sim.topology.inTransaction) throw new RangeError('Switch: a topology transaction is open during a step; commit or roll it back before stepping');
+            const elapsed = this._elapsed + sim.dt;
+            // Within rounding of the duration, so that a duration a whole number of steps long takes that many.
+            this._apply(sim, elapsed >= this._duration * (1 - 1e-12) ? 1 : elapsed / this._duration, true);
+            this._elapsed = elapsed;
+            if (this.done) {
+                sim._endSwitch(this);
+                this.onDone?.(sim);
+            }
+        }
+
+        // Sets every quantity to its value at progress s, and at s = 1 completes, in one transaction. With patch, in a step
+        // without charges or species changes whose forces are current, the forces are brought to the new values locally
+        // instead of evaluated again: the forces of what the Switch sets, after minus before, which is exact. A postForce hook
+        // could set or cap forces in ways a patch would undo, so with one the forces are evaluated again instead.
+        _apply(sim, s, patch = false) {
+            const top = sim.topology, store = sim.store, w = SHAPES[this.shape](s), end = s >= 1;
+            const mix = (a, b) => (end ? b : a + w * (b - a)), at = e => mix(e.from, e.to);
+            const measured = this.charges.length > 0 || (end && this.blends.some(e => e.to === 1));
+            const patched = patch && !measured && !sim._forcesStale && !sim.hooks.postForce.length ? this._before(sim) : null;
+            const tx = top.begin(measured ? { energy: true } : { work: true });
+            try {
+                let dU = measured ? 0 : -this._local(sim);
+                for (const e of this.terms) {
+                    const value = at(e), forces = measured ? null : this._termForces.get(e.kind);
+                    const t = forces ? top.tables[e.kind].find(e.atoms) : -1, old = t >= 0 ? top.tables[e.kind].weight[t] : 0;
+                    tx.setWeight(e.kind, e.atoms, value);
+                    if (t >= 0) for (const f of forces) if (f.enabled !== false) {
+                        dU += (value - old) * f.termEnergy(store, sim, t);
+                        if (patched && value !== old) patched.terms.push(f, t, value - old);
+                    }
+                }
+                for (const e of this.charges) tx.setCharge(e.atom, at(e));
+                for (const e of this.blends) tx.setBlend(e.atom, e.species, at(e));
+                for (const e of this.restraints) {
+                    const { from, to } = e, values = {};
+                    for (const key of Object.keys(from)) {
+                        values[key] = key === 'point' ? { x: mix(from.point.x, to.point.x), y: mix(from.point.y, to.point.y) } : mix(from[key], to[key]);
+                    }
+                    e.force.set(e.index, values);
+                }
+                if (end) for (const e of this.blends) {
+                    tx.clearBlend(e.atom);
+                    if (e.to === 1) tx.setSpecies(e.atom, e.species, { keepCharge: true });
+                }
+                if (!measured) tx.book(sim.units.toUser('energy', dU + this._local(sim)));
+                this.work += tx.commit().dU;
+            } catch (e) {
+                if (top.inTransaction) tx.rollback();
+                throw e;
+            }
+            this.progress = s;
+            if (end) this.done = true;
+            if (patched) this._patch(sim, patched);
+        }
+
+        // The forces of the blends and restraints before the edit, into scratch arrays, and the term weight changes to come.
+        _before(sim) {
+            const store = sim.store, n = store.count;
+            if (!this._fx || this._fx.length < n) { this._fx = new Float64Array(n); this._fy = new Float64Array(n); }
+            const fx = this._fx.fill(0, 0, n), fy = this._fy.fill(0, 0, n);
+            this._localForces(sim, { x: store.x, y: store.y, fx, fy });
+            return { terms: [] };
+        }
+
+        _patch(sim, { terms }) {
+            const store = sim.store, { fx, fy, count } = store, bx = this._fx, by = this._fy;
+            try {
+                for (let i = 0; i < count; i++) { fx[i] -= bx[i]; fy[i] -= by[i]; }
+                this._localForces(sim, store);
+                for (let k = 0; k < terms.length; k += 3) terms[k].termForces(store, sim, terms[k + 1], terms[k + 2]);
+                for (const set of sim.sets) set.gatherForces(sim);
+                sim._forcesStale = false;
+            } catch (e) {
+                sim._forcesStale = true;
+                throw e;
+            }
+        }
+
+        // Adds the forces of what depends on the blend weights and the restraint parameters alone to out.fx and out.fy.
+        _localForces(sim, out) {
+            const store = sim.store;
+            if (this.blends.length) for (const f of sim.forces) if (f.enabled !== false && typeof f.blendCorrection === 'function') f.blendCorrection(store, sim, out.fx, out.fy);
+            for (const f of this._restraintForces) if (f.enabled !== false) f.apply(out, sim);
+        }
+
+        // The energy (kcal/mol) of what depends on the blend weights and the restraint parameters alone: the pair forces'
+        // blend corrections and the restraints' energies.
+        _local(sim) {
+            const store = sim.store;
+            let u = 0;
+            if (this.blends.length) for (const f of sim.forces) if (f.enabled !== false && typeof f.blendCorrection === 'function') u += f.blendCorrection(store, sim);
+            for (const f of this._restraintForces) if (f.enabled !== false) u += f.potentialEnergy(store, sim);
+            return u;
+        }
+
+        assertRemovable(index) {
+            if (this._atoms.has(index)) throw new RangeError(`Switch: cannot remove atom ${index}, which a running Switch holds`);
+        }
+
+        // After the store moved atom `last` into slot `index`.
+        onRemove(index, last) {
+            if (!this._atoms.has(last)) return;
+            this._atoms.delete(last);
+            this._atoms.add(index);
+            for (const e of this.terms) e.atoms = e.atoms.map(a => (a === last ? index : a));
+            for (const e of [...this.charges, ...this.blends]) if (e.atom === last) e.atom = index;
+        }
+    }
+
+    // What every thermostat shares. It acts every `every` steps, with an effective time step of every * dt, on the
+    // channels of its group (all channels when group is null), and tallies the heat it exchanges with the bath in
+    // kcal/mol: the kinetic energy of its channels after apply, and after any constraint projection that follows, less
+    // the kinetic energy before; enabled = false skips it. Subclasses implement apply(channels, dt, sim); reservoir() is the energy a deterministic
+    // thermostat stores (Nose-Hoover chains), which joins the conserved quantity instead of the heat.
+    class Thermostat {
+        constructor({ temperature = 300, group = null, every = 1, rng = null } = {}) {
+            if (!Number.isFinite(temperature) || temperature < 0) throw new RangeError(`${this.constructor.name}: temperature must be finite and non-negative`);
+            if (!Number.isInteger(every) || every <= 0) throw new RangeError(`${this.constructor.name}: every must be a positive integer`);
+            this.temperature = temperature;
+            this.group = group;
+            this.every = every;
+            this.rng = rng;
+            this.enabled = true;
+            this.heat = 0;
+            this.tallies = true;
+            this.conservesMomentum = false;
+            this._count = 0;
+            this._cache = null;
+        }
+
+        apply(channels, dt, sim) { throw new Error(`${this.constructor.name} must implement apply`); }
+
+        reservoir() { return 0; }
+
+        // Called when a topology edit changes the degrees of freedom; a thermostat whose reservoir depends on them
+        // updates it here, so that the energy commit takes in the jump.
+        followDof(sim) {}
+
+        // The degrees of freedom of one of its channels, less those the constraints remove from the atoms and, for a
+        // thermostat on the whole system, the momentum degrees of freedom, as Simulation.temperature() counts them.
+        dof(channel, sim) {
+            const group = typeof this.group === 'string' ? sim.groups.get(this.group) : this.group;
+            let dof = channel.dof;
+            if (channel.name === 'atoms') dof -= sim.constraintDof(group);
+            if (this.group === null && channel === sim.momentumChannel()) dof -= sim.momentumDof();
+            return dof;
+        }
+
+        // The channels this thermostat acts on, rebuilt when the simulation rebuilds its integrated sets or adds a group.
+        channels(sim) {
+            if (this._cache?.version === sim._setsVersion) return this._cache.channels;
+            const group = typeof this.group === 'string' ? sim.groups.get(this.group) : this.group;
+            if (this.group !== null && !group) throw new RangeError(`${this.constructor.name}: unknown group '${this.group}'`);
+            const all = sim.sets.flatMap(s => s.channels());
+            const channels = group ? all.map(c => c.subset(i => group.has(i))).filter(c => c.count) : all;
+            this._cache = { version: sim._setsVersion, channels };
+            return channels;
+        }
+
+        run(sim) {
+            if (this.enabled === false) return;
+            if (++this._count % this.every !== 0) return;
+            this.rng ??= sim.rng;
+            const channels = this.channels(sim);
+            const k0 = this.tallies ? kineticOf(channels) : 0;
+            this.apply(channels, sim.dt * this.every, sim);
+            sim.projectVelocities?.();
+            if (this.tallies) this.heat += (kineticOf(channels) - k0) / FORCE_CONV;
+        }
+    }
+
+    function kineticOf(channels) {
+        let k = 0;
+        for (const c of channels) k += c.kinetic();
+        return k;
+    }
+
+    // Caps the speed of the group's atoms at maxDisplacement / dt, as LAMMPS fix nve/limit xmax. The integrator caps once a
+    // step, between the drifts after the thermostats, where only the kinetic energy changes, so the heat it tallies (the
+    // kinetic energy removed, kcal/mol) is exact, as a thermostat's; a cap after a kick would book a heat off by a first-
+    // order term. The displacement per step is therefore about maxDisplacement: the kicks around the cap add about
+    // dt^2 |F| / m. An atom held by holonomic constraints is slowed with every atom they join it to, by one factor, which
+    // keeps their velocities on the constraints. The group is a Group, a name of
+    // sim.groups or atom indices, copied at sim.addVelocityLimit; rigid members, fixed and kinematic atoms are left alone.
+    class VelocityLimit {
+        constructor(options = {}) {
+            rejectUnknown('VelocityLimit', options, ['group', 'maxDisplacement']);
+            const { group, maxDisplacement } = options;
+            if (!Number.isFinite(maxDisplacement) || maxDisplacement <= 0) throw new RangeError(`VelocityLimit: maxDisplacement must be a positive number, got ${maxDisplacement}`);
+            if (!(group instanceof Group) && typeof group !== 'string' && !(group && typeof group.length === 'number')) {
+                throw new TypeError('VelocityLimit: group must be a Group, a group name or an array of atom indices');
+            }
+            this.maxDisplacement = maxDisplacement;
+            this.heat = 0;
+            this.group = null;
+            this._given = group;
+            this._cache = null;
+        }
+
+        _attach(sim) {
+            if (this.group) throw new RangeError('addVelocityLimit: the VelocityLimit has been added to a simulation already');
+            const given = this._given, g = typeof given === 'string' ? sim.groups.get(given) : given;
+            if (!g) throw new RangeError(`addVelocityLimit: unknown group '${given}'`);
+            const indices = g instanceof Group ? g.indices : Array.from(g), n = sim.store.count;
+            for (const i of indices) if (!Number.isInteger(i) || i < 0 || i >= n) throw new RangeError(`addVelocityLimit: atom index ${i} is out of range 0 to ${n - 1}`);
+            this.group = new Group(g instanceof Group ? g.name : typeof given === 'string' ? given : 'limit', indices);
+            try { this._check(sim, sim._holonomic(), 'addVelocityLimit'); } catch (e) { this.group = null; throw e; }
+        }
+
+        // The atoms a holonomic constraint joins are read from its pairs; one without pairs must hold none of the group's
+        // atoms (dof(group) 0). The integrator checks at the start of each step, before it changes anything.
+        _check(sim, holonomic, where) {
+            for (const c of holonomic) {
+                if (!Array.isArray(c.pairs) && c.dof(this.group) > 0) throw new RangeError(`${where}: the holonomic ${c.constructor.name} holds atoms of the limit's group but lists no atom pairs (pairs), so the atoms it joins cannot be slowed together`);
+            }
+        }
+
+        cap(sim) {
+            const { vx, vy, mass, body, fixed, kinematic } = sim.store, idx = this.group.indices;
+            const vmax = this.maxDisplacement / sim.dt, v2max = vmax * vmax, clusters = this._clusters(sim);
+            let dk = 0, scale = null;
+            for (let n = 0; n < idx.length; n++) {
+                const i = idx[n];
+                if (body[i] >= 0 || fixed[i] || kinematic[i]) continue;
+                const s2 = vx[i] * vx[i] + vy[i] * vy[i];
+                if (!(s2 > v2max)) continue;
+                const f = vmax / Math.sqrt(s2), root = clusters ? clusters.root[i] : -1;
+                if (root >= 0) {
+                    scale ??= new Map();
+                    scale.set(root, Math.min(scale.get(root) ?? 1, f));
+                    continue;
+                }
+                vx[i] *= f;
+                vy[i] *= f;
+                dk += 0.5 * mass[i] * (f * f - 1) * s2;
+            }
+            if (scale) for (const [root, f] of scale) for (const j of clusters.members.get(root)) {
+                if (body[j] >= 0 || kinematic[j]) continue;
+                const s2 = vx[j] * vx[j] + vy[j] * vy[j];
+                vx[j] *= f;
+                vy[j] *= f;
+                dk += 0.5 * mass[j] * (f * f - 1) * s2;
+            }
+            if (dk) this.heat += dk / FORCE_CONV;
+        }
+
+        // The atoms the holonomic constraints join (root[i], -1 for an unconstrained atom, and members by root), rebuilt
+        // when the constraints, their pairs or the topology change.
+        _clusters(sim) {
+            const holonomic = sim._holonomic();
+            if (!holonomic.length) return null;
+            const pairs = [];
+            for (const c of holonomic) if (Array.isArray(c.pairs)) pairs.push(c.pairs);
+            const n = sim.store.count, key = sim.topologyVersion, c = this._cache;
+            if (c && c.key === key && c.n === n && c.pairs.length === pairs.length && c.pairs.every((p, k) => p === pairs[k] && p.length === c.lengths[k])) return c;
+            const parent = Int32Array.from({ length: n }, (_, k) => k), joined = new Uint8Array(n);
+            const find = i => { while (parent[i] !== i) i = parent[i] = parent[parent[i]]; return i; };
+            for (const list of pairs) for (const [i, j] of list) { parent[find(i)] = find(j); joined[i] = joined[j] = 1; }
+            const root = new Int32Array(n).fill(-1), members = new Map();
+            for (let i = 0; i < n; i++) {
+                if (!joined[i]) continue;
+                const r = root[i] = find(i);
+                if (!members.has(r)) members.set(r, []);
+                members.get(r).push(i);
+            }
+            return (this._cache = { key, n, pairs, lengths: pairs.map(p => p.length), root, members });
+        }
+
+        onRemove(index, last) { this.group.onRemove(index, last); }
+    }
+
+    // The scheme that advances a simulation by one dt. Subclasses implement step(sim); the simulation holds the parts
+    // (sets, forces, thermostats, constraints, hooks) and the integrator decides when each runs.
+    class Integrator {
+        step(sim) { throw new Error(`${this.constructor.name} must implement step`); }
+    }
+
+    // BAOAB (Leimkuhler and Matthews), with constraints as in their constrained scheme (Proc. R. Soc. A 472, 20160138,
+    // 2016): half kick, half drift, thermostats, half drift, forces, half kick, with holonomic constraints projecting the
+    // positions after each drift and the velocities after each kick and thermostat. Positions are then wrapped through the
+    // boundary; non-holonomic constraints (recentring) act after that, then rigid sets write their members' positions and
+    // kinematic sites move, before the forces. Rigid sets write their members' velocities after the last kick. Velocity
+    // limits cap between the drifts, after the thermostats, where only the kinetic energy changes, so their heat is exact.
+    class BAOABIntegrator extends Integrator {
+        constructor() {
+            super();
+            this._ref = { x: null, y: null };
+        }
+
+        step(sim) {
+            sim.refresh();
+            if (sim._forcesStale) sim.computeForces();
+            const h = 0.5 * sim.dt, holonomic = sim._holonomic(), limits = sim.velocityLimits.length ? sim.velocityLimits : null;
+            if (limits && holonomic.length) for (let k = 0; k < limits.length; k++) limits[k]._check(sim, holonomic, 'VelocityLimit');
+            this.kick(sim, h, holonomic);
+            this.drift(sim, h, holonomic);
+            this.thermostats(sim);
+            if (limits) for (let k = 0; k < limits.length; k++) limits[k].cap(sim);
+            this.drift(sim, h, holonomic);
+            let sets = sim.sets;
+            for (let k = 0; k < sets.length; k++) sets[k].wrap(sim);
+            if (sim.boundary.filterParticles) {
+                sim.boundary.filterParticles(sim.store, sim);
+                sim.refresh();
+                sets = sim.sets;
+            }
+            const { constraints, forces } = sim;
+            for (let k = 0; k < constraints.length; k++) if (!constraints[k].holonomic) constraints[k].adjust(sim);
+            for (let k = 0; k < sets.length; k++) sets[k].afterDrift(sim);
+            for (let k = 0; k < forces.length; k++) { const f = forces[k]; if (f.enabled !== false && f.move) f.move(sim); }
+            sim.computeForces();
+            this.kick(sim, h, holonomic);
+            for (let k = 0; k < sets.length; k++) sets[k].guard(sim);
+            for (let k = 0; k < sets.length; k++) sets[k].afterKick(sim);
+            if (sim.zeroCOMVelocity) sim.removeDrift();
+            const end = sim.hooks.endOfStep;
+            for (let k = 0; k < end.length; k++) end[k](sim);
+            sim.timeFs += sim.dt;
+        }
+
+        kick(sim, h, holonomic) {
+            const sets = sim.sets;
+            for (let k = 0; k < sets.length; k++) sets[k].kick(h, sim);
+            if (holonomic.length) jointly(holonomic, c => c.velocities(sim));
+        }
+
+        drift(sim, h, holonomic) {
+            let ref = null;
+            if (holonomic.length) {
+                const { x, y, count } = sim.store;
+                if (!this._ref.x || this._ref.x.length < count) this._ref = { x: new Float64Array(x.length), y: new Float64Array(y.length) };
+                this._ref.x.set(x.subarray(0, count));
+                this._ref.y.set(y.subarray(0, count));
+                ref = this._ref;
+            }
+            const sets = sim.sets;
+            for (let k = 0; k < sets.length; k++) sets[k].drift(h, sim);
+            if (holonomic.length) jointly(holonomic, c => c.positions(sim, ref, h));
+        }
+
+        thermostats(sim) {
+            const { thermostats, forces } = sim;
+            for (let k = 0; k < thermostats.length; k++) thermostats[k].run(sim);
+            // Forces that act on velocities rather than add forces (FlockForce) run in the same slot
+            for (let k = 0; k < forces.length; k++) { const f = forces[k]; if (f.enabled !== false && f.isLangevin) f.apply(sim.store, sim); }
+        }
+    }
+
+    // Velocity Verlet: BAOAB without the thermostat slot, so microcanonical (NVE) dynamics have an honest name.
+    class VelocityVerletIntegrator extends BAOABIntegrator {
+        thermostats() {}
+    }
+
+    const CHOICES = ['one', 'all'];
+    const EVENTS = ['react', 'reject'];
+    const positive$1 = (where, v) => {
+        if (!Number.isFinite(v) || v <= 0) throw new RangeError(`${where} must be a positive number, got ${v}`);
+        return v;
+    };
+    const fn = (where, v) => {
+        if (typeof v !== 'function') throw new TypeError(`${where} must be a function`);
+        return v;
+    };
+
+    // Instant topology edits accepted by probability or Metropolis, as LAMMPS fix bond/react without templates; added
+    // with sim.addReaction, it runs from the end-of-step hooks every `every` steps (none while sim.relax runs). A round
+    // takes candidates(sim, sim.query), keeps those accept(candidate, sim) passes, and tries one at random ('one') or each
+    // in order ('all'). apply(tx, candidate, sim) first runs in a plain transaction that is rolled back, to read the atoms
+    // it edits: a candidate that touches an atom a running Switch or stabilization holds, or under 'all' an atom an earlier
+    // accepted candidate of the round edited, is not counted (under 'one' another is picked). An eligible candidate passes
+    // the probability p, then under Metropolis min(1, exp(-(dU - offset) / kT)) (units style) in an energy transaction of
+    // its own, where apply runs again; without Metropolis the accepted candidates are applied again in one energy
+    // transaction, committed once, so a round with no acceptance evaluates no potential. apply must therefore make the
+    // same edits for a given state. The energy goes to ledger.topology; stats, stabilizations and events follow the
+    // round's commits. The atoms an accepted edit touched get a VelocityLimit of maxDisplacement
+    // (length) and stabilize.thermostat(group, sim), if given, for stabilize.steps steps. The reaction's own rng (or seed)
+    // draws the choices and acceptances, never the simulation's.
+    class Reaction {
+        constructor(options = {}) {
+            rejectUnknown('Reaction', options, ['every', 'candidates', 'accept', 'apply', 'choose', 'probability', 'metropolis', 'stabilize', 'rng']);
+            const { every = 1, candidates, accept = null, apply, choose = 'one', probability = 1, metropolis = null, stabilize = null, rng = createRng() } = options;
+            if (!Number.isInteger(every) || every <= 0) throw new RangeError(`Reaction: every must be a positive integer, got ${every}`);
+            if (!CHOICES.includes(choose)) throw new RangeError(`Reaction: choose must be 'one' or 'all', got ${JSON.stringify(choose)}`);
+            if (typeof probability !== 'number' || !(probability >= 0 && probability <= 1)) throw new RangeError(`Reaction: probability must be a number from 0 to 1, got ${probability}`);
+            this.every = every;
+            this.candidates = fn('Reaction: candidates', candidates);
+            this.accept = accept === null ? null : fn('Reaction: accept', accept);
+            this.apply = fn('Reaction: apply', apply);
+            this.choose = choose;
+            this.probability = probability;
+            this.metropolis = metropolis === null ? null : Reaction._metropolis(metropolis);
+            this.stabilize = stabilize === null ? null : Reaction._stabilize(stabilize);
+            if (Number.isInteger(rng)) this.rng = createRng(rng);
+            else if (rng && typeof rng.random === 'function') this.rng = rng;
+            else throw new TypeError('Reaction: rng must be a generator with random() (createRng) or an integer seed');
+            this.stats = { attempts: 0, accepted: 0, rejected: 0, dU: null };
+            this._listeners = { react: [], reject: [] };
+            this._stabilized = [];
+            this._sim = null;
+            this._steps = 0;
+            this._kT = 0;
+            this._xmax = 0;
+            this._hook = sim => this._step(sim);
+        }
+
+        static _metropolis(m) {
+            if (!m || typeof m !== 'object') throw new TypeError('Reaction: metropolis must be { temperature, offset }');
+            rejectUnknown('Reaction metropolis', m, ['temperature', 'offset']);
+            const { temperature, offset = 0 } = m;
+            if (!Number.isFinite(offset)) throw new RangeError(`Reaction metropolis: offset must be a finite number, got ${offset}`);
+            return { temperature: positive$1('Reaction metropolis: temperature', temperature), offset };
+        }
+
+        static _stabilize(s) {
+            if (!s || typeof s !== 'object') throw new TypeError('Reaction: stabilize must be { steps, maxDisplacement, thermostat }');
+            rejectUnknown('Reaction stabilize', s, ['steps', 'maxDisplacement', 'thermostat']);
+            const { steps, maxDisplacement, thermostat = null } = s;
+            if (!Number.isInteger(steps) || steps <= 0) throw new RangeError(`Reaction stabilize: steps must be a positive integer, got ${steps}`);
+            return { steps, maxDisplacement: positive$1('Reaction stabilize: maxDisplacement', maxDisplacement), thermostat: thermostat === null ? null : fn('Reaction stabilize: thermostat', thermostat) };
+        }
+
+        // listener({ candidate, dU }) after each accepted ('react') or rejected ('reject') attempt; dU is null without
+        // Metropolis.
+        on(event, listener) {
+            if (!EVENTS.includes(event)) throw new RangeError(`Reaction.on: event must be 'react' or 'reject', got ${JSON.stringify(event)}`);
+            this._listeners[event].push(fn('Reaction.on: listener', listener));
+            return this;
+        }
+
+        // Whether atom i is under one of this reaction's stabilizations.
+        holds(i) {
+            for (const s of this._stabilized) if (s.limit.group.has(i)) return true;
+            return false;
+        }
+
+        _attach(sim) {
+            if (this._sim) throw new RangeError('addReaction: the Reaction has been added to a simulation already');
+            this._thermostatting(sim, 'addReaction');
+            const u = sim.units;
+            if (this.metropolis) this._kT = u.toUser('energy', KB * u.toInternal('temperature', this.metropolis.temperature));
+            if (this.stabilize) this._xmax = u.toInternal('length', this.stabilize.maxDisplacement);
+            this._sim = sim;
+        }
+
+        _detach(sim) {
+            for (const s of this._stabilized) this._release(sim, s);
+            this._stabilized = [];
+            this._sim = null;
+        }
+
+        _step(sim) {
+            // A reaction removed by an earlier hook of the same step is still in that step's hook list.
+            if (sim._relaxing || this._sim !== sim) return;
+            if (sim.topology.inTransaction) throw new RangeError('Reaction: a topology transaction is open during a step; commit or roll it back before stepping');
+            if (this._stabilized.length) this._settle(sim);
+            if (++this._steps % this.every === 0) this._round(sim);
+        }
+
+        _round(sim) {
+            const found = this.candidates(sim, sim.query);
+            if (found === null || typeof found !== 'object' || typeof found[Symbol.iterator] !== 'function') throw new TypeError('Reaction: candidates must return an array of candidates');
+            const list = [];
+            for (const c of found) if (!this.accept || this.accept(c, sim)) list.push(c);
+            const reacted = this.choose === 'all' ? new Set() : null, outcomes = [], chosen = [];
+            if (this.stabilize) this._thermostatting(sim, 'Reaction');
+            if (reacted) for (const c of list) this._attempt(sim, c, reacted, outcomes, chosen);
+            else while (list.length) {
+                const k = Math.floor(this.rng.random() * list.length), c = list[k];
+                list[k] = list[list.length - 1];
+                list.pop();
+                if (this._attempt(sim, c, null, outcomes, chosen)) break;
+            }
+            if (chosen.length) this._commit(sim, chosen, outcomes);
+            for (const o of outcomes) this._record(sim, o);
+        }
+
+        // Whether the candidate was attempted (accepted or rejected) rather than skipped for the atoms it touches, which a
+        // plain transaction, rolled back, reads before any draw, so a held or rejected candidate evaluates nothing. Under
+        // Metropolis a candidate that passes the probability is applied again in an energy transaction for its dU; without
+        // it the accepted candidates are kept in chosen, for the round to apply again in one energy transaction.
+        _attempt(sim, candidate, reacted, outcomes, chosen) {
+            const touched = this._touches(sim, candidate);
+            if (Reaction._blocked(sim, touched, reacted)) return false;
+            const m = this.metropolis;
+            let accepted = this.probability >= 1 || this.rng.random() < this.probability, dU = null;
+            const outcome = { candidate, dU, accepted, touched };
+            if (accepted && !m) chosen.push(outcome);
+            else if (accepted) {
+                const tx = sim.topology.begin({ energy: true });
+                try {
+                    this._apply(tx, candidate, sim);
+                    Reaction._same(tx.touched(), touched);
+                    dU = tx.dU();
+                    const p = Math.min(1, Math.exp(-(dU - m.offset) / this._kT));
+                    accepted = p >= 1 || this.rng.random() < p;
+                    if (accepted) tx.commit();
+                    else tx.rollback();
+                } catch (e) {
+                    if (tx._open) tx.rollback();
+                    throw e;
+                }
+            }
+            if (accepted && reacted) for (const i of touched) reacted.add(i);
+            Object.assign(outcome, { dU, accepted });
+            outcomes.push(outcome);
+            return true;
+        }
+
+        _touches(sim, candidate) {
+            const tx = sim.topology.begin();
+            try {
+                this._apply(tx, candidate, sim);
+                return tx.touched();
+            } finally {
+                if (tx._open) tx.rollback();
+            }
+        }
+
+        // Each candidate runs again after the earlier accepted ones, on a state their edits changed. A candidate whose
+        // second run also edits their atoms breaks the 'all' rule, so the round starts over without it, which is then not
+        // counted; any other difference from its first run throws.
+        _commit(sim, chosen, outcomes) {
+            while (chosen.length) {
+                const tx = sim.topology.begin({ energy: true }), earlier = new Set();
+                let dropped = null;
+                try {
+                    for (const c of chosen) {
+                        const start = tx._touched.length;
+                        this._apply(tx, c.candidate, sim);
+                        const got = [...new Set(tx._touched.slice(start))].sort((x, y) => x - y), extra = got.filter(i => !c.touched.includes(i));
+                        if (extra.length && extra.every(i => earlier.has(i)) && c.touched.every(i => got.includes(i))) { dropped = c; break; }
+                        Reaction._same(got, c.touched);
+                        for (const i of got) earlier.add(i);
+                    }
+                    if (!dropped) return tx.commit();
+                    tx.rollback();
+                } catch (e) {
+                    if (tx._open) tx.rollback();
+                    throw e;
+                }
+                chosen = chosen.filter(c => c !== dropped);
+                outcomes.splice(outcomes.indexOf(dropped), 1);
+            }
+        }
+
+        static _same(got, want) {
+            if (got.length !== want.length || got.some((a, k) => a !== want[k])) {
+                throw new RangeError(`Reaction: apply edited atoms ${got.join(', ')} when applied again, ${want.join(', ')} at first; it must make the same edits for a given state`);
+            }
+        }
+
+        _apply(tx, candidate, sim) {
+            this.apply(tx, candidate, sim);
+            if (!tx._open) throw new RangeError('Reaction: apply must leave the transaction open; the reaction commits or rolls it back');
+        }
+
+        _record(sim, { candidate, dU, accepted, touched }) {
+            const stats = this.stats;
+            stats.attempts++;
+            stats.dU = dU;
+            if (accepted) {
+                stats.accepted++;
+                // A listener of this round may have removed the reaction, which then holds nothing.
+                if (this.stabilize && touched.length && this._sim === sim) this._hold(sim, touched);
+            } else stats.rejected++;
+            for (const listener of this._listeners[accepted ? 'react' : 'reject']) listener({ candidate, dU });
+        }
+
+        static _blocked(sim, touched, reacted) {
+            return touched.some(i => reacted?.has(i) || Reaction._held(sim, i));
+        }
+
+        static _held(sim, i) {
+            for (const s of sim.switches) if (s.holds(i)) return true;
+            for (const r of sim.reactions) if (r._stabilized.length && r.holds(i)) return true;
+            return false;
+        }
+
+        // VelocityVerletIntegrator has no thermostat step, so a stabilization thermostat would never act.
+        _thermostatting(sim, where) {
+            if (this.stabilize?.thermostat && sim.integrator instanceof VelocityVerletIntegrator) {
+                throw new RangeError(`${where}: the stabilization thermostat needs an integrator with a thermostat step; the simulation's ${sim.integrator.constructor.name} has none (use BAOAB)`);
+            }
+        }
+
+        _hold(sim, atoms) {
+            const { steps, thermostat: make } = this.stabilize;
+            const limit = new VelocityLimit({ group: new Group('reaction', atoms), maxDisplacement: this._xmax });
+            sim.addVelocityLimit(limit);
+            let thermostat = null;
+            try {
+                thermostat = make ? make(limit.group, sim) : null;
+                if (thermostat !== null && !(thermostat instanceof Thermostat)) throw new TypeError('Reaction stabilize: thermostat(group, sim) must return a Thermostat');
+            } catch (e) {
+                sim.removeVelocityLimit(limit);
+                throw e;
+            }
+            if (thermostat) sim.addThermostat(thermostat);
+            this._stabilized.push({ remaining: steps, limit, thermostat });
+        }
+
+        _settle(sim) {
+            let done = false;
+            for (const s of this._stabilized) if (--s.remaining <= 0) { this._release(sim, s); done = true; }
+            if (done) this._stabilized = this._stabilized.filter(s => s.remaining > 0);
+        }
+
+        _release(sim, s) {
+            sim.removeVelocityLimit(s.limit);
+            if (s.thermostat) sim.removeThermostat(s.thermostat);
         }
     }
 
@@ -1721,141 +3097,6 @@
         owns(i) { return this.indices.includes(i); }
     }
 
-    // The scheme that advances a simulation by one dt. Subclasses implement step(sim); the simulation holds the parts
-    // (sets, forces, thermostats, constraints, hooks) and the integrator decides when each runs.
-    class Integrator {
-        step(sim) { throw new Error(`${this.constructor.name} must implement step`); }
-    }
-
-    // BAOAB (Leimkuhler and Matthews), with constraints as in their constrained scheme (Proc. R. Soc. A 472, 20160138,
-    // 2016): half kick, half drift, thermostats, half drift, forces, half kick, with holonomic constraints projecting the
-    // positions after each drift and the velocities after each kick and thermostat. Positions are then wrapped through the
-    // boundary; non-holonomic constraints (recentring) act after that, then rigid sets write their members' positions and
-    // kinematic sites move, before the forces. Rigid sets write their members' velocities after the last kick.
-    class BAOABIntegrator extends Integrator {
-        constructor() {
-            super();
-            this._ref = { x: null, y: null };
-        }
-
-        step(sim) {
-            sim.refresh();
-            if (sim._forcesStale) sim.computeForces();
-            const h = 0.5 * sim.dt, holonomic = sim.constraints.filter(c => c.holonomic);
-            this.kick(sim, h, holonomic);
-            this.drift(sim, h, holonomic);
-            this.thermostats(sim);
-            this.drift(sim, h, holonomic);
-            for (const set of sim.sets) set.wrap(sim);
-            if (sim.boundary.filterParticles) {
-                sim.boundary.filterParticles(sim.store, sim);
-                sim.refresh();
-            }
-            for (const c of sim.constraints) if (!c.holonomic) c.adjust(sim);
-            for (const set of sim.sets) set.afterDrift(sim);
-            for (const f of sim.forces) if (f.enabled !== false && f.move) f.move(sim);
-            sim.computeForces();
-            this.kick(sim, h, holonomic);
-            for (const set of sim.sets) set.guard(sim);
-            for (const set of sim.sets) set.afterKick(sim);
-            if (sim.zeroCOMVelocity) sim.removeDrift();
-            for (const hook of sim.hooks.endOfStep) hook(sim);
-            sim.timeFs += sim.dt;
-        }
-
-        kick(sim, h, holonomic) {
-            for (const set of sim.sets) set.kick(h, sim);
-            jointly(holonomic, c => c.velocities(sim));
-        }
-
-        drift(sim, h, holonomic) {
-            let ref = null;
-            if (holonomic.length) {
-                const { x, y, count } = sim.store;
-                if (!this._ref.x || this._ref.x.length < count) this._ref = { x: new Float64Array(x.length), y: new Float64Array(y.length) };
-                this._ref.x.set(x.subarray(0, count));
-                this._ref.y.set(y.subarray(0, count));
-                ref = this._ref;
-            }
-            for (const set of sim.sets) set.drift(h, sim);
-            jointly(holonomic, c => c.positions(sim, ref, h));
-        }
-
-        thermostats(sim) {
-            for (const t of sim.thermostats) t.run(sim);
-            // Forces that act on velocities rather than add forces (FlockForce) run in the same slot
-            for (const f of sim.forces) if (f.enabled !== false && f.isLangevin) f.apply(sim.store, sim);
-        }
-    }
-
-    // What every thermostat shares. It acts every `every` steps, with an effective time step of every * dt, on the
-    // channels of its group (all channels when group is null), and tallies the heat it exchanges with the bath in
-    // kcal/mol: the kinetic energy of its channels after apply, and after any constraint projection that follows, less
-    // the kinetic energy before; enabled = false skips it. Subclasses implement apply(channels, dt, sim); reservoir() is the energy a deterministic
-    // thermostat stores (Nose-Hoover chains), which joins the conserved quantity instead of the heat.
-    class Thermostat {
-        constructor({ temperature = 300, group = null, every = 1, rng = null } = {}) {
-            if (!Number.isFinite(temperature) || temperature < 0) throw new RangeError(`${this.constructor.name}: temperature must be finite and non-negative`);
-            if (!Number.isInteger(every) || every <= 0) throw new RangeError(`${this.constructor.name}: every must be a positive integer`);
-            this.temperature = temperature;
-            this.group = group;
-            this.every = every;
-            this.rng = rng;
-            this.enabled = true;
-            this.heat = 0;
-            this.tallies = true;
-            this.conservesMomentum = false;
-            this._count = 0;
-            this._cache = null;
-        }
-
-        apply(channels, dt, sim) { throw new Error(`${this.constructor.name} must implement apply`); }
-
-        reservoir() { return 0; }
-
-        // Called when a topology edit changes the degrees of freedom; a thermostat whose reservoir depends on them
-        // updates it here, so that the energy commit takes in the jump.
-        followDof(sim) {}
-
-        // The degrees of freedom of one of its channels, less those the constraints remove from the atoms and, for a
-        // thermostat on the whole system, the momentum degrees of freedom, as Simulation.temperature() counts them.
-        dof(channel, sim) {
-            const group = typeof this.group === 'string' ? sim.groups.get(this.group) : this.group;
-            let dof = channel.dof;
-            if (channel.name === 'atoms') dof -= sim.constraintDof(group);
-            if (this.group === null && channel === sim.momentumChannel()) dof -= sim.momentumDof();
-            return dof;
-        }
-
-        // The channels this thermostat acts on, rebuilt when the simulation's topology changes.
-        channels(sim) {
-            if (this._cache?.version === sim.topologyVersion) return this._cache.channels;
-            const group = typeof this.group === 'string' ? sim.groups.get(this.group) : this.group;
-            if (this.group !== null && !group) throw new RangeError(`${this.constructor.name}: unknown group '${this.group}'`);
-            const all = sim.sets.flatMap(s => s.channels());
-            const channels = group ? all.map(c => c.subset(i => group.has(i))).filter(c => c.count) : all;
-            this._cache = { version: sim.topologyVersion, channels };
-            return channels;
-        }
-
-        run(sim) {
-            if (this.enabled === false) return;
-            if (++this._count % this.every !== 0) return;
-            this.rng ??= sim.rng;
-            const channels = this.channels(sim);
-            const k0 = this.tallies ? kineticOf(channels) : 0;
-            this.apply(channels, sim.dt * this.every, sim);
-            sim.projectVelocities?.();
-            if (this.tallies) this.heat += (kineticOf(channels) - k0) / FORCE_CONV;
-        }
-    }
-
-    function kineticOf(channels) {
-        let k = 0;
-        for (const c of channels) k += c.kinetic();
-        return k;
-    }
-
     // Langevin dynamics: the exact Ornstein-Uhlenbeck update of every velocity component, v = c1 v + sqrt((1 - c1^2) kT / m) g
     // with c1 = exp(-gamma dt), so the fluctuation-dissipation balance holds for any step. gamma is the friction in 1/fs.
     // It acts on each degree of freedom on its own, so it removes heat where it is made.
@@ -1881,6 +3122,7 @@
         }
     }
 
+    const NONE = Object.freeze([]);
     const SIM_OPTIONS = ['count', 'width', 'height', 'boundary', 'maxSpeed', 'dt', 'rng', 'units', 'integrator'];
     const MIXTURE_OPTIONS = ['width', 'height', 'boundary', 'dt', 'maxSpeed', 'rng'];
     const MIXTURE_GROUP = ['species', 'count', 'radius', 'radiusMin', 'radiusMax', 'radiusSampler', 'mass'];
@@ -1907,12 +3149,16 @@
             this.thermostats     = [];
             this.groups          = new Map();
             this.hooks           = { postForce: [], endOfStep: [] };
+            this.switches        = [];
+            this.reactions       = [];
+            this.velocityLimits  = [];
             this.ledger          = new EnergyLedger();
             this.integrator      = integrator;
             this.timeFs          = 0;
             this.stats           = { speedCaps: 0, omegaCaps: 0, bodyResets: 0 };
             this.sets            = [];
             this.topologyVersion = 0;
+            this._setsVersion    = 0;
             this.zeroCOMVelocity = false; // subtract COM drift every step (only meaningful without periodic boundaries)
             this._forcesStale    = true;
             this._forceEvaluations = 0;
@@ -1921,10 +3167,15 @@
             this._atoms          = null;
             this._topologyStale  = true;
             this._seen           = { count: -1, vx: null, sets: 0 };
+            this._relaxing       = false;
             this.store           = new ParticleStore(Math.max(count, 32));
             this.topology        = new Topology(this);
             for (let i = 0; i < count; i++) this.store.add(this._mkDesc());
         }
+
+        get staleMarks() { return this._staleMarks; }
+
+        get query() { return this._query ??= new NeighborQuery(this); }
 
         _mkDesc(species = 'default') {
             return {
@@ -2038,12 +3289,14 @@
             this._refuseInTransaction('removeParticle');
             const last = this.store.count - 1, id = this.store.id[index];
             // Forces first: a bonded force refuses by throwing, before any constraint has renumbered its indices.
-            for (const part of [...this.forces, ...this.constraints, ...this._userSets]) part.assertRemovable?.(index, this);
+            for (const part of [...this.forces, ...this.constraints, ...this._userSets, ...this.switches]) part.assertRemovable?.(index, this);
             this.topology._removeAtomTerms(index);
+            for (const sw of this.switches) sw.onRemove(index, last);
             for (const c of this.constraints) c.onRemove?.(index, last, this.store);
             for (const f of this.forces) f.onRemove?.(index, last, this.store);
             for (const set of this._userSets) set.onRemove(index, last, this.store);
             for (const g of this.groups.values()) g.onRemove(index, last);
+            for (const l of this.velocityLimits) l.onRemove(index, last);
             this.store.remove(index);
             this.topology._renumber(last, index, id);
             this._markForcesStale();
@@ -2071,19 +3324,89 @@
         }
 
         addThermostat(thermostat) {
-            this.thermostats.push(thermostat);
+            this._setThermostats([...this.thermostats, thermostat]);
             return this;
         }
 
         removeThermostat(thermostat) {
-            if (this.thermostats.includes(thermostat)) this.ledger.retire(thermostat);
-            this.thermostats = this.thermostats.filter(t => t !== thermostat);
+            if (!this.thermostats.includes(thermostat)) return this;
+            this.ledger.retire(thermostat);
+            this._setThermostats(this.thermostats.filter(t => t !== thermostat));
+            return this;
+        }
+
+        // A thermostat on part of the atoms changes momentumDof, and so the reservoir of a chain on the whole system;
+        // the ledger takes in that jump and a removed chain's reservoir, so conserved stays continuous.
+        _setThermostats(next) {
+            const ledger = this.ledger, before = ledger.reservoir(this.thermostats);
+            this.thermostats = next;
+            for (const t of next) t.followDof?.(this);
+            ledger.keepReservoir(before - ledger.reservoir(next));
+        }
+
+        // Starts a Switch: it sets its start values now and runs from the end-of-step hooks until it completes, when it
+        // removes itself. Refused inside an open transaction, whose rollback could not undo the start.
+        addSwitch(sw) {
+            this._refuseInTransaction('addSwitch');
+            if (!(sw instanceof Switch)) throw new TypeError('addSwitch: expects a Switch');
+            sw._start(this);
+            this.switches.push(sw);
+            this.hooks.endOfStep = [...this.hooks.endOfStep, sw._hook];
+            return this;
+        }
+
+        // Stops a running Switch where it is: what it set keeps its value, a blend included (topology.clearBlend clears
+        // it), nothing more is booked, its atoms are free again and onDone does not run.
+        removeSwitch(sw) {
+            if (!this.switches.includes(sw)) return this;
+            sw._stop();
+            this._endSwitch(sw);
+            return this;
+        }
+
+        // New arrays rather than splicing or pushing, so that a step's hooks are those it began with, all of them run.
+        _endSwitch(sw) {
+            this.switches = this.switches.filter(s => s !== sw);
+            this.hooks.endOfStep = this.hooks.endOfStep.filter(h => h !== sw._hook);
+        }
+
+        // Runs a Reaction from the end-of-step hooks until removed. Refused inside an open transaction.
+        addReaction(reaction) {
+            this._refuseInTransaction('addReaction');
+            if (!(reaction instanceof Reaction)) throw new TypeError('addReaction: expects a Reaction');
+            reaction._attach(this);
+            this.reactions = [...this.reactions, reaction];
+            this.hooks.endOfStep = [...this.hooks.endOfStep, reaction._hook];
+            return this;
+        }
+
+        // Ends its stabilizations at once.
+        removeReaction(reaction) {
+            if (!this.reactions.includes(reaction)) return this;
+            reaction._detach(this);
+            this.reactions = this.reactions.filter(r => r !== reaction);
+            this.hooks.endOfStep = this.hooks.endOfStep.filter(h => h !== reaction._hook);
+            return this;
+        }
+
+        addVelocityLimit(limit) {
+            if (!(limit instanceof VelocityLimit)) throw new TypeError('addVelocityLimit: expects a VelocityLimit');
+            limit._attach(this);
+            this.velocityLimits = [...this.velocityLimits, limit];
+            return this;
+        }
+
+        // Its heat stays in the ledger.
+        removeVelocityLimit(limit) {
+            if (this.velocityLimits.includes(limit)) this.ledger.retire(limit);
+            this.velocityLimits = this.velocityLimits.filter(l => l !== limit);
             return this;
         }
 
         addGroup(name, indices) {
             this.groups.set(name, new Group(name, indices));
             this.topologyVersion++;
+            this._setsVersion++;
             return this;
         }
 
@@ -2107,8 +3430,9 @@
         // boundary removes atoms.
         refresh() {
             const store = this.store;
+            const user = this._userSets;
             let sets = 0;
-            for (const s of this._userSets) sets += s.version;
+            for (let k = 0; k < user.length; k++) sets += user[k].version;
             if (!this._topologyStale && this._seen.count === store.count && this._seen.vx === store.vx && this._seen.sets === sets) return;
             const owned = new Uint8Array(store.count);
             for (const set of this._userSets) for (let i = 0; i < store.count; i++) if (set.owns(i)) owned[i] = 1;
@@ -2126,16 +3450,19 @@
             this._topologyStale = false;
             this._seen = { count: store.count, vx: store.vx, sets };
             this.topologyVersion++;
+            this._setsVersion++;
         }
 
         computeForces(context = {}) {
             this.store.resetForces();
-            for (const force of this.forces) {
+            const { forces, sets } = this, post = this.hooks.postForce;
+            for (let k = 0; k < forces.length; k++) {
+                const force = forces[k];
                 if (force.enabled === false || force.isLangevin) continue;
                 force.apply(this.store, this, context);
             }
-            for (const hook of this.hooks.postForce) hook(this);
-            for (const set of this.sets) set.gatherForces(this);
+            for (let k = 0; k < post.length; k++) post[k](this);
+            for (let k = 0; k < sets.length; k++) sets[k].gatherForces(this);
             this._forcesStale = false;
             this._forceEvaluations++;
         }
@@ -2206,12 +3533,13 @@
         }
 
         // Kinetic, potential and total energy in the units style (kcal/mol for real), and the ledger: heat the thermostats
-        // exchanged, work done by sites moved by code, and conserved = kinetic + potential - heat - work + reservoir -
-        // topology, which stays constant up to integration error while epoch stays the same.
+        // and velocity limits exchanged, work done by sites moved by code, and conserved = kinetic + potential - heat
+        // - work + reservoir - topology, which stays constant up to integration error while epoch stays the same.
         energy() {
             const kinetic = this.kineticEnergy() / FORCE_CONV, potential = this._potentialEnergy(), ledger = this.ledger;
             const e = v => this.units.toUser('energy', v);
-            const heat = ledger.heat(this.thermostats), work = ledger.work, reservoir = ledger.reservoir(this.thermostats);
+            const heat = ledger.heat(this.velocityLimits.length ? [...this.thermostats, ...this.velocityLimits] : this.thermostats);
+            const work = ledger.work, reservoir = ledger.reservoir(this.thermostats);
             return {
                 kinetic: e(kinetic), potential: e(potential), total: e(kinetic + potential),
                 heat: e(heat), work: e(work), conserved: e(kinetic + potential - heat - work + reservoir - ledger.topology), epoch: ledger.epoch,
@@ -2273,8 +3601,11 @@
 
         // Removes the velocity components the holonomic constraints forbid; thermostats call it after acting.
         projectVelocities() {
-            jointly(this.constraints.filter(c => c.holonomic), c => c.velocities(this));
+            const holonomic = this._holonomic();
+            if (holonomic.length) jointly(holonomic, c => c.velocities(this));
         }
+
+        _holonomic() { return this.constraints.length ? this.constraints.filter(c => c.holonomic) : NONE; }
 
         // Instantaneous temperature from 2D equipartition, KE = dof kBT / 2, in the units style (K for real).
         // KE is in amu·(Å/fs)²; kB in those units = KB * FORCE_CONV.
@@ -2341,9 +3672,11 @@
             this.dt = dt;
             this.maxSpeed = maxSpeed;
             for (const s of spun) s.maxOmega = maxOmega;
+            this._relaxing = true;
             try {
                 for (let k = 0; k < steps; k++) this.step();
             } finally {
+                this._relaxing = false;
                 this.integrator = saved.integrator;
                 this.thermostats = saved.thermostats;
                 this.ledger.retire(strong);
@@ -2396,28 +3729,17 @@
         }
     }
 
-    // What every force shares. A force adds to store.fx and store.fy in kcal/(mol Å) when the integrator calls apply, and
-    // may report its energy in kcal/mol; enabled = false skips it.
-    class Force {
-        enabled = true;
-
-        apply(store, sim) {}
-
-        potentialEnergy(store, sim) { return 0; }
-
-        // Throws if atom index cannot be removed; checked on every part before any is renumbered.
-        assertRemovable(index) {}
-
-        onRemove(index, last, store) {}
-    }
-
-    const ARITY = { bond: 2, angle: 3 };
+    const ARITY = { bond: 2, angle: 3, trigonal: 4 };
 
     // What the bonded forces share: a term table and a flat array of coefficients (keys, in that order) per term type.
     // On a topology ({ topology, kind, skipTypes }) the force reads the topology's table and coefficient rows on every
     // call, converting a coefficient with fromTopology[key] where the topology stores it in other units, and leaves out
-    // the terms whose type is in skipTypes. From an explicit list it holds a private table with one type per term, whose
-    // atom indices cannot follow a swap-remove, so removing a particle is refused.
+    // the terms whose type is in skipTypes; a style multiplies each term's energy and force by table.weight[t] and says
+    // so with weighted = true (topology.setWeight). A style implements applyTerms(store, sim, from, to), which apply calls
+    // for every term, and potentialEnergy(store, sim, from, to); with a range both take only the terms with index from to
+    // to - 1, which termEnergy and termForces read, and a weighted style must honour it. From an explicit list it holds a
+    // private table with one type per term, whose atom indices cannot follow a swap-remove, so removing a particle is
+    // refused.
     class BondedForce extends Force {
         constructor({ kind, keys, list, atoms, fromTopology = {} }, { topology = null, kind: given = kind, skipTypes = null } = {}) {
             super();
@@ -2460,6 +3782,24 @@
             this._coefficients = c;
             this._skip = this.skipTypes.size ? skip : null;
             this._typesSeen = rows.length;
+        }
+
+        apply(store, sim) { this.applyTerms(store, sim); }
+
+        // Adds scale times the forces of term t at weight 1 to store.fx and fy: with the weight change as scale, the force
+        // change of a setWeight at fixed positions.
+        termForces(store, sim, t, scale) {
+            const weight = this._table.weight, w = weight[t];
+            weight[t] = scale;
+            try { this.applyTerms(store, sim, t, t + 1); } finally { weight[t] = w; }
+        }
+
+        // The energy of term t at weight 1 (kcal/mol, 0 for a skipped type): the derivative of the energy in the term's
+        // weight, so a weight change dw at fixed positions changes the energy by dw times it.
+        termEnergy(store, sim, t) {
+            const weight = this._table.weight, w = weight[t];
+            weight[t] = 1;
+            try { return this.potentialEnergy(store, sim, t, t + 1); } finally { weight[t] = w; }
         }
 
         assertRemovable() {
@@ -2611,6 +3951,7 @@
     const fixStyles = new Map();
     const bondStyles = new Map();
     const angleStyles = new Map();
+    const trigonalStyles = new Map();
     const latticeStyles = new Map();
     const modelStyles = new Map();
     const sweepStyles = new Map();
@@ -2642,6 +3983,11 @@
         register(angleStyles, 'registerAngleStyle', name, spec && { keys: spec.keys ?? {}, coeffs: spec.coeffs ?? {}, check: spec.check ?? null, make: spec.make }, options);
     }
 
+    function registerTrigonalStyle(name, spec, options) {
+        rejectUnknown(`registerTrigonalStyle '${name}'`, spec ?? {}, ['keys', 'coeffs', 'check', 'make']);
+        register(trigonalStyles, 'registerTrigonalStyle', name, spec && { keys: spec.keys ?? {}, coeffs: spec.coeffs ?? {}, check: spec.check ?? null, make: spec.make }, options);
+    }
+
     const simple = (map, fn) => (name, spec, options) => {
         rejectUnknown(`${fn} '${name}'`, spec ?? {}, ['keys', 'make']);
         register(map, fn, name, spec && { keys: spec.keys ?? {}, make: spec.make }, options);
@@ -2663,13 +4009,15 @@
     const angleStyle = name => angleStyles.get(name);
     const bondStyleNames = () => [...bondStyles.keys()];
     const angleStyleNames = () => [...angleStyles.keys()];
+    const trigonalStyle = name => trigonalStyles.get(name);
+    const trigonalStyleNames = () => [...trigonalStyles.keys()];
     const pairStyle = name => pairStyles.get(name);
     const fixStyle = name => fixStyles.get(name);
     const pairStyleNames = (filter = () => true) => [...pairStyles].filter(([, s]) => filter(s)).map(([n]) => n);
     const fixStyleNames = () => [...fixStyles.keys()];
 
     // The createSystem flavour of the shared checks, so messages say where the bad value came from.
-    const positive = (where, v) => positive$1(`createSystem: ${where}`, v);
+    const positive = (where, v) => positive$2(`createSystem: ${where}`, v);
     const nonNegative = (where, v) => nonNegative$1(`createSystem: ${where}`, v);
 
     // Uniform cell list for O(n) spatial neighbour queries.
@@ -2797,6 +4145,122 @@
         }
     }
 
+    // The pair forces' blend correction (topology.setBlend). A blended atom i of species A, blend species B and weight w
+    // interacts with a partner j as (1 - w) U(A, j) + w U(B, j), and with a blended partner bilinearly; the main kernel has
+    // added U(A, j), so this adds the rest. Charges are not blended. The force supplies, on its own type tables,
+    // _blendType(name) (-1 for a species it has no type for), _blendScale(i, j) (the pair's special weight, 0 to leave it
+    // out as the main kernel does) and _blendPair(ta, tb, d2, i, j, energy) (for a pair of types, both >= 0, at d2 > 0: with
+    // energy its energy, else the force over r).
+    class BlendPartners {
+        constructor() {
+            this.start = new Int32Array(9);
+            this.list = new Int32Array(256);
+            this.slot = new Int32Array(0);
+            this.tB = new Int32Array(8);
+            this._ref = new Float64Array(16);
+            this._stamp = new Float64Array(6).fill(NaN);
+            this._sum = 0;
+        }
+
+        // Whether the stamp differs from the one at the last build, which keeps it.
+        stale(a, b, c, d, e, f) {
+            const s = this._stamp;
+            if (s[0] === a && s[1] === b && s[2] === c && s[3] === d && s[4] === e && s[5] === f) return false;
+            s[0] = a; s[1] = b; s[2] = c; s[3] = d; s[4] = e; s[5] = f;
+            return true;
+        }
+
+        // Whether a blended atom has moved more than sqrt(lim2) since the build.
+        moved(store, sim, top, lim2) {
+            const { x, y } = store, ref = this._ref, atoms = top._blendAtoms, W = sim.width, H = sim.height;
+            const px = !!sim.boundary?.periodicX, py = !!sim.boundary?.periodicY;
+            for (let k = 0, m = top._blendCount; k < m; k++) {
+                let dx = x[atoms[k]] - ref[2 * k], dy = y[atoms[k]] - ref[2 * k + 1];
+                if (px) dx -= W * Math.round(dx / W);
+                if (py) dy -= H * Math.round(dy / H);
+                if (dx * dx + dy * dy > lim2) return true;
+            }
+            return false;
+        }
+
+        // For each blended atom, the atoms within r of it in index order: the blended ones and those keep(j) passes (all
+        // without keep).
+        build(store, sim, top, r, keep = null) {
+            const { x, y, count } = store, m = top._blendCount, atoms = top._blendAtoms, r2 = r * r;
+            const W = sim.width, H = sim.height, hW = 0.5 * W, hH = 0.5 * H, px = !!sim.boundary?.periodicX, py = !!sim.boundary?.periodicY;
+            if (this.slot.length < count) this.slot = new Int32Array(Math.max(count, 2 * this.slot.length));
+            if (this.start.length < m + 1) this.start = new Int32Array(2 * m + 1);
+            if (this._ref.length < 2 * m) this._ref = new Float64Array(4 * m);
+            const slot = this.slot.fill(-1, 0, count), start = this.start, ref = this._ref;
+            for (let k = 0; k < m; k++) slot[atoms[k]] = k;
+            let n = 0;
+            for (let k = 0; k < m; k++) {
+                const i = atoms[k], xi = x[i], yi = y[i];
+                start[k] = n; ref[2 * k] = xi; ref[2 * k + 1] = yi;
+                for (let j = 0; j < count; j++) {
+                    if (j === i || (keep && slot[j] < 0 && !keep(j))) continue;
+                    let dx = xi - x[j];
+                    if (px && (dx > hW || dx < -hW)) dx -= W * Math.round(dx / W);
+                    if (dx * dx >= r2) continue;
+                    let dy = yi - y[j];
+                    if (py && (dy > hH || dy < -hH)) dy -= H * Math.round(dy / H);
+                    if (dx * dx + dy * dy >= r2) continue;
+                    if (n >= this.list.length) { const l = new Int32Array(2 * this.list.length); l.set(this.list); this.list = l; }
+                    this.list[n++] = j;
+                }
+            }
+            start[m] = n;
+        }
+
+        // Adds the correction's forces to fx and fy when given, else returns its energy. typeOf: the atoms' present types;
+        // r2max: the square of the largest cutoff.
+        correct(store, sim, top, force, typeOf, r2max, fx, fy) {
+            const { x, y } = store, W = sim.width, H = sim.height, hW = 0.5 * W, hH = 0.5 * H;
+            const px = !!sim.boundary?.periodicX, py = !!sim.boundary?.periodicY;
+            const m = top._blendCount, atoms = top._blendAtoms, w = top._blendW, names = top._blendSpecies;
+            if (this.tB.length < m) this.tB = new Int32Array(2 * m);
+            const tB = this.tB, { start, list, slot } = this, energy = !fx;
+            for (let k = 0; k < m; k++) tB[k] = force._blendType(names[k]);
+            let e = 0;
+            for (let k = 0; k < m; k++) {
+                const wi = w[k];
+                if (wi === 0) continue;
+                const i = atoms[k], ai = typeOf[i], bi = tB[k];
+                for (let p = start[k], end = start[k + 1]; p < end; p++) {
+                    const j = list[p], l = slot[j], wj = l >= 0 ? w[l] : 0;
+                    if (wj > 0 && l < k) continue;
+                    let dx = x[i] - x[j], dy = y[i] - y[j];
+                    if (px && (dx > hW || dx < -hW)) dx -= W * Math.round(dx / W);
+                    if (py && (dy > hH || dy < -hH)) dy -= H * Math.round(dy / H);
+                    const d2 = dx * dx + dy * dy;
+                    if (d2 === 0 || d2 >= r2max) continue;
+                    const s = force._blendScale(i, j);
+                    if (s === 0) continue;
+                    const aj = typeOf[j];
+                    this._sum = 0;
+                    if (wj === 0) {
+                        this._term(force, -wi, ai, aj, d2, i, j, energy);
+                        this._term(force, wi, bi, aj, d2, i, j, energy);
+                    } else {
+                        const bj = tB[l];
+                        this._term(force, wi * wj - wi - wj, ai, aj, d2, i, j, energy);
+                        this._term(force, wi * (1 - wj), bi, aj, d2, i, j, energy);
+                        this._term(force, wj * (1 - wi), ai, bj, d2, i, j, energy);
+                        this._term(force, wi * wj, bi, bj, d2, i, j, energy);
+                    }
+                    const g = s * this._sum;
+                    if (energy) e += g;
+                    else { fx[i] += g * dx; fy[i] += g * dy; fx[j] -= g * dx; fy[j] -= g * dy; }
+                }
+            }
+            return e;
+        }
+
+        _term(force, c, ta, tb, d2, i, j, energy) {
+            if (c !== 0 && ta >= 0 && tb >= 0) this._sum += c * force._blendPair(ta, tb, d2, i, j, energy);
+        }
+    }
+
     // The shared engine of the species pair styles: a table of per-pair entries built from species coefficients, a
     // mixing rule and explicit pairs, a cell list (or a Verlet list with skin > 0), and special-pair weights. A style
     // passes entry(raw, rc) to the constructor and defines force(entry, r2), the force over r, and energy(entry, r2);
@@ -2852,6 +4316,8 @@
             this._lastH   = 0;
             this._lastSkin = 0;
             this._lastRadius = 0;
+            this._blendPartners = null;
+            this._blendSpecial = null;
         }
 
         // The largest pair cutoff.
@@ -2966,6 +4432,7 @@
                 }
                 pe += indexed ? this.energy(p, d2, i, j) : this.energy(p, d2);
             }, periodic);
+            if (sim.topology?._blendCount) pe += this.blendCorrection(store, sim);
             return pe;
         }
 
@@ -3004,11 +4471,36 @@
                 if (this._needsRebuild(store, sim, periodic)) this._buildPairs(store, sim, periodic);
                 const pi = this._pi, pj = this._pj;
                 for (let k = 0, m = this._pairs; k < m; k++) pair(pi[k], pj[k]);
-                return;
+            } else {
+                this._grid.build(store, this._radius, sim.width, sim.height, bc);
+                this._grid.forEachPair(count, pair, periodic);
             }
+            if (sim.topology?._blendCount) this.blendCorrection(store, sim, fx, fy);
+        }
 
-            this._grid.build(store, this._radius, sim.width, sim.height, bc);
-            this._grid.forEachPair(count, pair, periodic);
+        // The pair blends (topology.setBlend), after the main kernel: adds the forces to fx and fy when given, or else
+        // returns the energy. The blended atoms' partners come from a scan over all atoms on every call.
+        blendCorrection(store, sim, fx = null, fy = null) {
+            const top = sim.topology;
+            if (!top?._blendCount) return 0;
+            const b = this._blendPartners ??= new BlendPartners(), rc = this.maxCutoff;
+            this._blendSpecial = this._special.now();
+            b.build(store, sim, top, rc);
+            return b.correct(store, sim, top, this, this._types(store), rc * rc, fx, fy);
+        }
+
+        _blendType(name) { return this._si[name] ?? -1; }
+
+        _blendScale(i, j) {
+            const special = this._blendSpecial;
+            return special ? this._special.w.lj[special.level(i, j)] : 1;
+        }
+
+        _blendPair(ta, tb, d2, i, j, energy) {
+            const p = this._fp[ta * this._n + tb];
+            if (!p || d2 >= p.rc2) return 0;
+            if (this._indexed) return energy ? this.energy(p, d2, i, j) : this.force(p, d2, i, j);
+            return energy ? this.energy(p, d2) : this.force(p, d2);
         }
     }
 
@@ -3094,7 +4586,7 @@
         constructor(options = {}) {
             rejectUnknown('BuckinghamForce', options, ['species', 'cutoff', 'overrides', 'skin']);
             const { species = {}, cutoff, overrides = {}, skin = 0 } = options;
-            positive$1('BuckinghamForce cutoff', cutoff);
+            positive$2('BuckinghamForce cutoff', cutoff);
             for (const [name, sp] of Object.entries(species)) rejectUnknown(`BuckinghamForce species '${name}'`, sp, ['A', 'rho', 'C', 'mass', 'q', 'radius']);
             const U = (p, r) => p.A * Math.exp(-r / p.rho) - p.C / r ** 6;
             super({
@@ -3106,7 +4598,7 @@
                 entry: (raw, rc, pair) => {
                     const where = `BuckinghamForce ${pair}`;
                     rejectUnknown(where, raw, ['A', 'rho', 'C', 'mass', 'q', 'radius']);
-                    finite(`${where} A`, raw.A); positive$1(`${where} rho`, raw.rho); nonNegative$1(`${where} C`, raw.C);
+                    finite$2(`${where} A`, raw.A); positive$2(`${where} rho`, raw.rho); nonNegative$1(`${where} C`, raw.C);
                     return { A: raw.A, rho: raw.rho, C: raw.C, shift: U(raw, rc) };
                 },
             });
@@ -3128,14 +4620,14 @@
             rejectUnknown('YukawaForce', options, ['species', 'kappa', 'cutoff', 'overrides', 'skin']);
             const { species = {}, kappa, cutoff, overrides = {}, skin = 0 } = options;
             nonNegative$1('YukawaForce kappa', kappa);
-            positive$1('YukawaForce cutoff', cutoff);
+            positive$2('YukawaForce cutoff', cutoff);
             for (const [name, sp] of Object.entries(species)) rejectUnknown(`YukawaForce species '${name}'`, sp, ['A', 'mass', 'q', 'radius']);
             super({
                 species, overrides, skin, cutoff: () => cutoff,
                 mix: (a, b) => ({ A: Math.sign(a.A * b.A) * Math.sqrt(Math.abs(a.A * b.A)) }),
                 entry: (raw, rc, pair) => {
                     rejectUnknown(`YukawaForce ${pair}`, raw, ['A', 'mass', 'q', 'radius']);
-                    finite(`YukawaForce ${pair} A`, raw.A);
+                    finite$2(`YukawaForce ${pair} A`, raw.A);
                     return { A: raw.A, shift: raw.A * Math.exp(-kappa * rc) / rc };
                 },
             });
@@ -3159,14 +4651,14 @@
         constructor(options = {}) {
             rejectUnknown('SoftForce', options, ['species', 'cutoff', 'overrides', 'skin']);
             const { species = {}, cutoff, overrides = {}, skin = 0 } = options;
-            positive$1('SoftForce cutoff', cutoff);
+            positive$2('SoftForce cutoff', cutoff);
             for (const [name, sp] of Object.entries(species)) rejectUnknown(`SoftForce species '${name}'`, sp, ['A', 'mass', 'q', 'radius']);
             super({
                 species, overrides, skin, cutoff: () => cutoff,
                 mix: (a, b) => ({ A: Math.sign(a.A * b.A) * Math.sqrt(Math.abs(a.A * b.A)) }),
                 entry: (raw, rc, pair) => {
                     rejectUnknown(`SoftForce ${pair}`, raw, ['A', 'mass', 'q', 'radius']);
-                    finite(`SoftForce ${pair} A`, raw.A);
+                    finite$2(`SoftForce ${pair} A`, raw.A);
                     return { A: raw.A, k: Math.PI / rc };
                 },
             });
@@ -3273,6 +4765,12 @@
 
         // Charges are read per atom, so a species defined later changes nothing here.
         adoptTypes() {}
+
+        // Pair blends leave the charges alone (a Switch interpolates them with setCharge), so there is nothing to correct,
+        // and a simulation with no other pair force refuses setBlend.
+        blendsSpecies = false;
+
+        blendCorrection() { return 0; }
 
         assertRemovable() { if (this._special.special) SpecialPairs.refuseRemoval(this); }
 
@@ -3633,35 +5131,37 @@
     // Harmonic bonds, E = K (r - r0)^2 as LAMMPS bond_style harmonic (K holds the 1/2). bonds: [{ i, j, K, r0 }], or the
     // bonds of a topology ({ topology, skipTypes }).
     class HarmonicBondForce extends BondedForce {
+        weighted = true;
+
         constructor({ bonds = [], ...topology } = {}) {
             super({ kind: 'bond', keys: ['K', 'r0'], list: bonds, atoms: ['i', 'j'] }, topology);
         }
 
-        _each(store, sim, visit) {
+        _each(store, sim, visit, from = 0, to = this._table.count) {
             const { x, y } = store, bc = sim.boundary, c = this._coeffs(), skip = this._skip;
-            const { atoms, type, count } = this._table;
-            for (let b = 0; b < count; b++) {
-                const t = type[b];
-                if (skip && skip[t]) continue;
+            const { atoms, type, weight } = this._table;
+            for (let b = from; b < to; b++) {
+                const t = type[b], w = weight[b];
+                if ((skip && skip[t]) || w === 0) continue;
                 const i = atoms[2 * b], j = atoms[2 * b + 1];
                 const [dx, dy] = bc.minImage(x[i] - x[j], y[i] - y[j], sim);
-                visit(i, j, dx, dy, Math.sqrt(dx * dx + dy * dy), c[2 * t], c[2 * t + 1]);
+                visit(i, j, dx, dy, Math.sqrt(dx * dx + dy * dy), w * c[2 * t], c[2 * t + 1]);
             }
         }
 
-        apply(store, sim) {
+        applyTerms(store, sim, from, to) {
             const { fx, fy } = store;
             this._each(store, sim, (i, j, dx, dy, r, K, r0) => {
                 if (r === 0) return;
                 const f = -2 * K * (r - r0) / r;
                 fx[i] += f * dx; fy[i] += f * dy;
                 fx[j] -= f * dx; fy[j] -= f * dy;
-            });
+            }, from, to);
         }
 
-        potentialEnergy(store, sim) {
+        potentialEnergy(store, sim, from, to) {
             let e = 0;
-            this._each(store, sim, (i, j, dx, dy, r, K, r0) => { e += K * (r - r0) * (r - r0); });
+            this._each(store, sim, (i, j, dx, dy, r, K, r0) => { e += K * (r - r0) * (r - r0); }, from, to);
             return e;
         }
     }
@@ -3671,16 +5171,18 @@
     // the bonds of a topology ({ topology, skipTypes }). As in LAMMPS, a bond stretched to where 1 - (r/R0)^2 < 0.1 is
     // held at 0.1, and one past -3 throws.
     class FENEBondForce extends BondedForce {
+        weighted = true;
+
         constructor({ bonds = [], ...topology } = {}) {
             super({ kind: 'bond', keys: ['K', 'R0', 'epsilon', 'sigma'], list: bonds, atoms: ['i', 'j'] }, topology);
         }
 
-        _each(store, sim, visit) {
+        _each(store, sim, visit, from = 0, to = this._table.count) {
             const { x, y } = store, bc = sim.boundary, c = this._coeffs(), skip = this._skip;
-            const { atoms, type, count } = this._table;
-            for (let b = 0; b < count; b++) {
-                const t = type[b];
-                if (skip && skip[t]) continue;
+            const { atoms, type, weight } = this._table;
+            for (let b = from; b < to; b++) {
+                const t = type[b], w = weight[b];
+                if ((skip && skip[t]) || w === 0) continue;
                 const i = atoms[2 * b], j = atoms[2 * b + 1], K = c[4 * t], R0 = c[4 * t + 1], epsilon = c[4 * t + 2], sigma = c[4 * t + 3];
                 const [dx, dy] = bc.minImage(x[i] - x[j], y[i] - y[j], sim);
                 const r2 = dx * dx + dy * dy;
@@ -3695,21 +5197,21 @@
                     fWCA = 24 * epsilon * (2 * sr6 * sr6 - sr6) / r2;
                     eWCA = 4 * epsilon * (sr6 * sr6 - sr6) + epsilon;
                 }
-                visit(i, j, dx, dy, -K / arg + fWCA, -0.5 * K * R0 * R0 * Math.log(arg) + eWCA);
+                visit(i, j, dx, dy, w * (-K / arg + fWCA), w * (-0.5 * K * R0 * R0 * Math.log(arg) + eWCA));
             }
         }
 
-        apply(store, sim) {
+        applyTerms(store, sim, from, to) {
             const { fx, fy } = store;
             this._each(store, sim, (i, j, dx, dy, f) => {
                 fx[i] += f * dx; fy[i] += f * dy;
                 fx[j] -= f * dx; fy[j] -= f * dy;
-            });
+            }, from, to);
         }
 
-        potentialEnergy(store, sim) {
+        potentialEnergy(store, sim, from, to) {
             let e = 0;
-            this._each(store, sim, (i, j, dx, dy, f, u) => { e += u; });
+            this._each(store, sim, (i, j, dx, dy, f, u) => { e += u; }, from, to);
             return e;
         }
     }
@@ -3717,42 +5219,90 @@
     // Harmonic angles, E = K (theta - theta0)^2 as LAMMPS angle_style harmonic, j the vertex. angles: [{ i, j, k, K,
     // theta0 }] with theta0 in radians, or the angles of a topology ({ topology }), whose theta0 is in degrees.
     class HarmonicAngleForce extends BondedForce {
+        weighted = true;
+
         constructor({ angles = [], ...topology } = {}) {
             super({ kind: 'angle', keys: ['K', 'theta0'], list: angles, atoms: ['i', 'j', 'k'], fromTopology: { theta0: deg => deg * Math.PI / 180 } }, topology);
         }
 
-        _each(store, sim, visit) {
+        _each(store, sim, visit, from = 0, to = this._table.count) {
             const { x, y } = store, bc = sim.boundary, c = this._coeffs(), skip = this._skip;
-            const { atoms, type, count } = this._table;
-            for (let a = 0; a < count; a++) {
-                const t = type[a];
-                if (skip && skip[t]) continue;
+            const { atoms, type, weight } = this._table;
+            for (let a = from; a < to; a++) {
+                const t = type[a], w = weight[a];
+                if ((skip && skip[t]) || w === 0) continue;
                 const i = atoms[3 * a], j = atoms[3 * a + 1], k = atoms[3 * a + 2];
                 const [x1, y1] = bc.minImage(x[i] - x[j], y[i] - y[j], sim);
                 const [x2, y2] = bc.minImage(x[k] - x[j], y[k] - y[j], sim);
                 const r1s = x1 * x1 + y1 * y1, r2s = x2 * x2 + y2 * y2, r1 = Math.sqrt(r1s), r2 = Math.sqrt(r2s);
                 const cos = Math.max(-1, Math.min(1, (x1 * x2 + y1 * y2) / (r1 * r2)));
                 const s = 1 / Math.max(Math.sqrt(1 - cos * cos), 0.001);
-                const dtheta = Math.acos(cos) - c[2 * t + 1], tk = c[2 * t] * dtheta;
+                const dtheta = Math.acos(cos) - c[2 * t + 1], tk = w * c[2 * t] * dtheta;
                 const g = -2 * tk * s, a11 = g * cos / r1s, a12 = -g / (r1 * r2), a22 = g * cos / r2s;
                 visit(i, j, k, a11 * x1 + a12 * x2, a11 * y1 + a12 * y2, a22 * x2 + a12 * x1, a22 * y2 + a12 * y1, tk * dtheta);
             }
         }
 
-        apply(store, sim) {
+        applyTerms(store, sim, from, to) {
             const { fx, fy } = store;
             this._each(store, sim, (i, j, k, f1x, f1y, f3x, f3y) => {
                 fx[i] += f1x; fy[i] += f1y;
                 fx[j] -= f1x + f3x; fy[j] -= f1y + f3y;
                 fx[k] += f3x; fy[k] += f3y;
-            });
+            }, from, to);
         }
 
-        potentialEnergy(store, sim) {
+        potentialEnergy(store, sim, from, to) {
             let e = 0;
-            this._each(store, sim, (i, j, k, f1x, f1y, f3x, f3y, u) => { e += u; });
+            this._each(store, sim, (i, j, k, f1x, f1y, f3x, f3y, u) => { e += u; }, from, to);
             return e;
         }
+    }
+
+    // Planar trigonal terms, E = K |u1 + u2 + u3|^2 with u the unit vectors from the centre i to its ligands, which is
+    // 2K sum over ligand pairs of (cos theta + 1/2). Its only minimum is at 120 degree gaps, where it is (K/2) sum (gap -
+    // 2 pi/3)^2 to second order, so K is in energy per rad^2; unlike three harmonic angles, it leaves no minimum with the
+    // ligands on one side. trigonals: [{ i, j, k, l, K }], or the trigonals of a topology ({ topology }).
+    class TrigonalForce extends BondedForce {
+        weighted = true;
+
+        constructor({ trigonals = [], ...topology } = {}) {
+            super({ kind: 'trigonal', keys: ['K'], list: trigonals, atoms: ['i', 'j', 'k', 'l'] }, topology);
+            this._u = new Float64Array(9);
+        }
+
+        // The energy, adding the forces to fx and fy when given: -2K (I - u u^T) S / r on each ligand, S the sum of the u.
+        _sum(store, sim, fx, fy, from = 0, to = this._table.count) {
+            const { x, y } = store, bc = sim.boundary, c = this._coeffs(), skip = this._skip, u = this._u;
+            const { atoms, type, weight } = this._table;
+            let e = 0;
+            for (let a = from; a < to; a++) {
+                const t = type[a], w = weight[a];
+                if ((skip && skip[t]) || w === 0) continue;
+                const i = atoms[4 * a];
+                let sx = 0, sy = 0;
+                for (let m = 0; m < 3; m++) {
+                    const l = atoms[4 * a + 1 + m], [dx, dy] = bc.minImage(x[l] - x[i], y[l] - y[i], sim), r = Math.sqrt(dx * dx + dy * dy);
+                    const inv = r > 0 ? 1 / r : 0;
+                    u[3 * m] = dx * inv; u[3 * m + 1] = dy * inv; u[3 * m + 2] = inv;
+                    sx += dx * inv; sy += dy * inv;
+                }
+                const K = w * c[t];
+                e += K * (sx * sx + sy * sy);
+                if (!fx) continue;
+                for (let m = 0; m < 3; m++) {
+                    const ux = u[3 * m], uy = u[3 * m + 1], g = -2 * K * u[3 * m + 2], dot = ux * sx + uy * sy;
+                    const gx = g * (sx - dot * ux), gy = g * (sy - dot * uy), l = atoms[4 * a + 1 + m];
+                    fx[l] += gx; fy[l] += gy;
+                    fx[i] -= gx; fy[i] -= gy;
+                }
+            }
+            return e;
+        }
+
+        applyTerms(store, sim, from, to) { this._sum(store, sim, store.fx, store.fy, from, to); }
+
+        potentialEnergy(store, sim, from, to) { return this._sum(store, sim, null, null, from, to); }
     }
 
     function checkWeights(where, { lj, coul }) {
@@ -3764,6 +5314,13 @@
 
     // Cells per list radius in x and y; each column of the stencil reaches only the rows within the list radius of it.
     const CX = 3, CY = 6;
+
+    // What a build fills: the packed sites, the lists and what they were built from (_seen: the topology's keys). ljType
+    // is not among them: it is the atoms' present types, which a KinematicSite shares.
+    const LIST = ['map', 'lx', 'ly', 'xp', 'yp', 'lx0', 'ly0', 'lq', 'lfx', 'lfy', '_lc', '_lt', '_lm', '_lfix', '_lcell', '_lb',
+        'cStart', 'fStart', 'lStart', 'cj', 'cs', 'cx', 'fj', 'fs', 'fx', 'lj', 'ls', 'lxs', 'ltp', 'xa', 'xb', 'xsx', 'xsy',
+        '_builtType', '_charged', '_mol', '_bonded', '_special', '_wl', '_wc', '_seen', 'n', 'nNear', 'nFar', 'nLJ', 'nX', '_px', '_H', '_W'];
+    const blank = v => (ArrayBuffer.isView(v) ? new v.constructor(v.length) : typeof v === 'number' ? 0 : null);
 
     // DSF Coulomb and shifted-force Lennard-Jones over cell-sorted, packed copies of the sites.
     // Per step the sites are gathered into local arrays in cell order, each site's y is kept unwrapped,
@@ -3780,10 +5337,10 @@
     // On a topology, pairs within one rigid molecule (level 4) and bonded pairs whose special weight is 0 are left out of
     // the lists; special weights must be 0 or 1. With a kernel that has exclusion tables (EwaldKernel), left-out charged
     // pairs get its correction every step, since the reciprocal sum includes them. LJ types (ljTypes by species name),
-    // charges and exclusions are read at each list build, and a topology edit or a change in atom count rebuilds the lists
-    // at the next evaluation. alwaysCharged flags neutral atoms kept in the Coulomb lists because they are charged between
-    // builds (electrodes); pairs between two anchored atoms have no LJ. Atoms added later are not always charged, and are
-    // anchored when fixed.
+    // charges and exclusions are read at each list build, and a topology edit that changes them or a change in atom count
+    // rebuilds the lists at the next evaluation. alwaysCharged flags neutral atoms kept in the Coulomb lists because they
+    // are charged between builds (electrodes); pairs between two anchored atoms have no LJ. Atoms added later are not
+    // always charged, and are anchored when fixed.
     class PackedPairForce extends Force {
         constructor({ kernel, ljCutoff, skin = 2.0, shellEvery = 1, topology = null, ljTypes = {}, ljPairs = [], alwaysCharged = null, anchored = null, clamp = null }) {
             super();
@@ -3821,7 +5378,11 @@
             this.anchored = anchored ?? new Uint8Array(0);
             this._flagged = Math.min(this.alwaysCharged.length, this.anchored.length);
             this.topology = null;
-            this._seen = { version: -1, specialVersion: -1, speciesVersion: -1, count: -1 };
+            this._seen = { special: -1, species: -1, pos: -1, count: -1 };
+            this._charged = new Uint8Array(0);
+            this._builtType = new Int32Array(0);
+            this._spare = null;
+            this._blendPartners = null;
             if (topology) this.setSpecial(topology);
             this.stale = true;
             this.phase = 0;
@@ -3844,17 +5405,17 @@
             checkWeights('PackedPairForce.setSpecial', topology.weights);
             this.topology = topology;
             this._types(topology.sim.store);
-            this.stale = true;
+            this.invalidate();
             return this;
         }
 
-        invalidate() { this.stale = true; }
+        invalidate() { this.stale = true; this._spare = null; }
 
         // The LJ tables of a force made for a larger species table (topology.defineSpecies). The clamp stays this force's:
         // its default comes from the smallest sigma, and an unused species must not change the system.
         adoptTypes(from) {
             for (const key of ['_typeOf', 'nt', 'a12', 'a6', 'fc']) this[key] = from[key];
-            this.stale = true;
+            this.invalidate();
         }
 
         _grow(...names) {
@@ -3878,7 +5439,7 @@
             ac[index] = ac[last]; an[index] = an[last];
             ac[last] = 0; an[last] = 0;
             this._flagged = last;
-            this.stale = true;
+            this.invalidate();
         }
 
         // Atoms added since the flags were last sized: not always charged, anchored as store.fixed.
@@ -3918,13 +5479,38 @@
             }
         }
 
-        // Lists go stale on a topology edit (terms, special pairs, species or charges by command) or a change in atom count.
+        // Lists go stale on a change in atom count, or on a topology edit that changes what they were built from: special
+        // levels or weights, or an atom's LJ type or whether it is charged. During a transaction the lists of the state
+        // before it are kept aside, and a rollback, which gives that state its key back, takes them up again, so the steps
+        // after it are those of a simulation that never began the transaction.
         _current(store) {
             const top = this.topology, seen = this._seen;
-            if (store.count === seen.count && (!top || (top.version === seen.version && top.specialVersion === seen.specialVersion && top.speciesVersion === seen.speciesVersion))) return;
-            seen.count = store.count;
-            if (top) { seen.version = top.version; seen.specialVersion = top.specialVersion; seen.speciesVersion = top.speciesVersion; }
+            if (store.count !== seen.count) { this.stale = true; return; }
+            if (!top || this.stale || (top._specialKey === seen.special && top._speciesKey === seen.species)) return;
+            const spare = this._spare?._seen;
+            if (spare && spare.count === store.count && spare.special === top._specialKey && spare.species === top._speciesKey) {
+                this._swap();
+                this.ljType.set(this._builtType.subarray(0, store.count));
+                return;
+            }
+            if (top._specialKey === seen.special && top._posKey === seen.pos && this._sameSites(store)) { seen.species = top._speciesKey; return; }
+            if (top._tx && this._spare?.tx !== top._txCount) { this._swap(); this._spare.tx = top._txCount; }
             this.stale = true;
+        }
+
+        _swap() {
+            const spare = this._spare ??= {};
+            for (const k of LIST) { const v = this[k]; this[k] = k in spare ? spare[k] : blank(v); spare[k] = v; }
+            this._seen ??= { special: -1, species: -1, pos: -1, count: -1 };
+        }
+
+        // Whether every atom has the LJ type and the charged flag the lists were built with.
+        _sameSites(store) {
+            const { count, species, charge } = store, { _typeOf: typeOf, _builtType: built, _charged: charged, alwaysCharged } = this;
+            for (let i = 0; i < count; i++) {
+                if ((typeOf.get(species[i]) ?? -1) !== built[i] || (charge[i] !== 0 || alwaysCharged[i] ? 1 : 0) !== charged[i]) return false;
+            }
+            return true;
         }
 
         build(store, sim) {
@@ -3935,6 +5521,12 @@
             const W = sim.width, H = sim.height, hH = 0.5 * H, hW = 0.5 * W;
             const px = !!sim.boundary?.periodicX, excl = !!this.k.exclusionFOverR;
             const { ljType, alwaysCharged, anchored, nt, _special: special } = this;
+            const charged = this._buf('_charged', Uint8Array, count);
+            for (let i = 0; i < count; i++) charged[i] = charge[i] !== 0 || alwaysCharged[i] ? 1 : 0;
+            this._buf('_builtType', Int32Array, count).set(ljType.subarray(0, count));
+            const top = this.topology, seen = this._seen;
+            seen.count = count;
+            if (top) { seen.special = top._specialKey; seen.species = top._speciesKey; seen.pos = top._posKey; }
             const molId = special ? this._mol : null, bonded = special ? this._bonded : null, wl = this._wl, wc = this._wc;
             const rl = Math.max(this.rcC, this.rcL) + this.skin, rl2 = rl * rl;
             const rC2 = (this.rcC + this.skin) ** 2, rL2 = (this.rcL + this.skin) ** 2;
@@ -4168,6 +5760,45 @@
             }
             const { fx, fy } = store, map = this.map;
             for (let a = 0; a < n; a++) { const m = map[a]; fx[m] += lfx[a]; fy[m] += lfy[a]; }
+            if (sim.topology?._blendCount) this._blendCorrection(store, sim, fx, fy);
+        }
+
+        // The LJ part of the pair blends (topology.setBlend): adds the forces to fx and fy when given, or else returns the
+        // energy, with the lists brought up to date first as apply and potentialEnergy do.
+        blendCorrection(store, sim, fx = null, fy = null) {
+            if (!sim.topology?._blendCount) return 0;
+            this._prepare(store, sim);
+            return this._blendCorrection(store, sim, fx, fy);
+        }
+
+        // After _prepare, which the partner list's validity rests on. The blended atoms' partners come from a scan at the LJ
+        // cutoff plus two skins, kept while the lists stand and no blended atom has moved half a skin: a listed site moves
+        // at most a skin meanwhile, and a blended atom need not be a site.
+        _blendCorrection(store, sim, fx, fy) {
+            const top = sim.topology;
+            const b = this._blendPartners ??= new BlendPartners(), ljType = this.ljType;
+            if (b.stale(this.rebuilds, top._specialKey, top._speciesKey, top._posKey, store.count, top._blendKey) || b.moved(store, sim, top, 0.25 * this.skin * this.skin)) {
+                b.build(store, sim, top, this.rcL + 2 * this.skin, j => ljType[j] >= 0);
+            }
+            return b.correct(store, sim, top, this, ljType, this.rcL2, fx, fy);
+        }
+
+        _blendType(name) { return this._typeOf.get(name) ?? -1; }
+
+        _blendScale(i, j) {
+            const an = this.anchored, special = this._special;
+            if (an[i] && an[j]) return 0;
+            return special ? this._wl[special.level(i, j)] : 1;
+        }
+
+        _blendPair(ta, tb, d2, i, j, energy) {
+            const tp = ta * this.nt + tb, { a12, a6, fc, rcL2, clamp2 } = this;
+            const r2 = d2 < clamp2 ? clamp2 : d2;
+            if (!energy) { const r2i = 1 / r2, r6i = r2i * r2i * r2i; return r2i * (a12[tp] * r6i * r6i - a6[tp] * r6i) - fc[tp]; }
+            const i6 = 1 / (r2 * r2 * r2), c6 = 1 / (rcL2 * rcL2 * rcL2);
+            let u = a12[tp] / 12 * i6 * i6 - a6[tp] / 6 * i6 - (a12[tp] / 12 * c6 * c6 - a6[tp] / 6 * c6) + fc[tp] * (r2 - rcL2) / 2;
+            if (d2 < clamp2) u += (i6 / r2 * (a12[tp] * i6 - a6[tp]) - fc[tp]) * (clamp2 - d2) / 2;
+            return u;
         }
 
         potentialEnergy(store, sim) {
@@ -4207,6 +5838,7 @@
                     if (d2 < clamp2) lj += (i6 / r2 * (a12[tp] * i6 - a6[tp]) - fc[tp]) * (clamp2 - d2) / 2;
                 }
             }
+            if (sim.topology?._blendCount) lj += this._blendCorrection(store, sim, null, null);
             return { coulomb: coul, lj };
         }
     }
@@ -4466,6 +6098,8 @@
     }
 
     const MODES = ['potential', 'charge', 'thermo'];
+    // The arrays a solve leaves for the next one; the others are filled before each use.
+    const STATE = ['volt', 'x', 'yL', 'yR', 'active', '_actA', '_mask', '_cholL', '_cholR'];
 
     // A_ii = e(selfRadius = 1 A) keeps A positive definite and sets the capacitance.
     // Add before the Coulomb force: the charges it solves make that force the exact derivative of E = U_coul - sum q V.
@@ -4560,6 +6194,7 @@
             this._cholN = 0;
             this._cholL = null;
             this._cholR = null;
+            this._cholKept = false;
             this._factorAge = 0;
             this._needFactor = true;
             this.factorizations = 0;
@@ -4606,19 +6241,20 @@
 
         invalidate() { this._stale = true; }
 
-        // Its whole state (solved charges, warm starts, factorization, schedule), so that a rolled-back topology
-        // transaction that re-solved it leaves the next steps as they would have been.
+        // Its whole state (warm starts, site selection, factorization, schedule and counters), so that a rolled-back
+        // topology transaction that re-solved it leaves the next steps as they would have been. The factorization is kept
+        // rather than copied: a refactorization while it is kept writes a new array.
         saveState() {
             const own = {};
-            for (const [key, v] of Object.entries(this)) {
-                if (ArrayBuffer.isView(v)) own[key] = v.slice();
-                else if (v === null || (typeof v !== 'object' && typeof v !== 'function')) own[key] = v;
-            }
-            return { own, field: this.field?.field };
+            for (const [key, v] of Object.entries(this)) if (v === null || (typeof v !== 'object' && typeof v !== 'function')) own[key] = v;
+            for (const key of STATE) own[key] = this[key]?.slice() ?? null;
+            this._cholKept = true;
+            return { own, chol: this._chol, field: this.field?.field };
         }
 
-        restoreState({ own, field }) {
+        restoreState({ own, chol, field }) {
             Object.assign(this, own);
+            this._chol = chol;
             if (this.field) this.field.field = field;
         }
 
@@ -4770,6 +6406,8 @@
         _refactor(store, sim, m) {
             if (!this._needFactor && this._factorAge < this.invertEvery && this._cholN === m) return true;
             if (!this._chol || this._chol.length < m * m) { this._chol = new Float64Array(m * m); this._cholL = new Float64Array(m); this._cholR = new Float64Array(m); }
+            else if (this._cholKept) this._chol = new Float64Array(this._chol.length);
+            this._cholKept = false;
             const L = this._chol.fill(0, 0, m * m);
             if (this.kspace) this._fillDense(L, store, sim, m);
             else {
@@ -5198,6 +6836,24 @@
         },
     });
 
+    // Tethers to a point and distance restraints: entries [{ atom, point: { x, y }, k, r0, w }] and [{ atoms: [i, j], k, r0, w }]
+    // with k in energy/length^2 and r0 and the point in length.
+    registerFixStyle('restrain', {
+        keys: { entries: null },
+        make({ entries }, { sim }) {
+            if (!Array.isArray(entries)) throw new TypeError("createSystem fix 'restrain': entries must be an array");
+            const u = sim.units, length = v => (typeof v === 'number' ? u.toInternal('length', v) : v);
+            return new RestraintForce({
+                entries: entries.map(e => !e || typeof e !== 'object' ? e : {
+                    ...e,
+                    ...(typeof e.k === 'number' && { k: u.toInternal('energy/length^2', e.k) }),
+                    ...(e.r0 !== undefined && { r0: length(e.r0) }),
+                    ...(e.point && typeof e.point === 'object' && { point: { x: length(e.point.x), y: length(e.point.y) } }),
+                }),
+            });
+        },
+    });
+
     const skinOf = neighbor => (neighbor.skin !== undefined ? { skin: neighbor.skin } : {});
     const withCutoff = build => (params, context) => {
         positive('pair cutoff', params.cutoff);
@@ -5274,6 +6930,17 @@
             return null;
         },
     });
+    // Caps the group's speed once a step, between the drifts, at xmax (length) per step, as LAMMPS fix nve/limit but with
+    // an approximate displacement bound, tallying the kinetic energy it removes as heat.
+    registerFixStyle('nve/limit', {
+        keys: { group: null, xmax: 'length' },
+        make({ group, xmax }, { sim }) {
+            positive("createSystem fix 'nve/limit' xmax", xmax);
+            if (!sim.groups.has(group)) throw new RangeError(`createSystem fix 'nve/limit': unknown group '${group}'`);
+            sim.addVelocityLimit(new VelocityLimit({ group, maxDisplacement: xmax }));
+            return null;
+        },
+    });
     registerFixStyle('langevin', thermostat({ temperature: 'temperature', damp: 'time' }, (f, { scope }) => new LangevinThermostat({ temperature: f.temperature, gamma: 1 / f.damp, ...scope })));
     registerFixStyle('nvt', thermostat({ temperature: 'temperature', damp: 'time' }, (f, { scope }) => new NoseHooverChainThermostat({ temperature: f.temperature, tau: f.damp, ...scope })));
     registerFixStyle('temp/berendsen', thermostat({ temperature: 'temperature', damp: 'time' }, (f, { scope }) => new BerendsenThermostat({ temperature: f.temperature, tau: f.damp, ...scope })));
@@ -5290,7 +6957,7 @@
 
     registerBondStyle('fene', {
         coeffs: { K: 'energy/length^2', R0: 'length', epsilon: 'energy', sigma: 'length' },
-        check: (c, where) => { nonNegative$1(`${where} K`, c.K); positive$1(`${where} R0`, c.R0); nonNegative$1(`${where} epsilon`, c.epsilon); positive$1(`${where} sigma`, c.sigma); },
+        check: (c, where) => { nonNegative$1(`${where} K`, c.K); positive$2(`${where} R0`, c.R0); nonNegative$1(`${where} epsilon`, c.epsilon); positive$2(`${where} sigma`, c.sigma); },
         make: (params, { topology, skipTypes }) => new FENEBondForce({ topology, skipTypes }),
     });
 
@@ -5303,10 +6970,12 @@
         make: (params, { topology }) => new HarmonicAngleForce({ topology }),
     });
 
-    // Velocity Verlet: BAOAB without the thermostat slot, so microcanonical (NVE) dynamics have an honest name.
-    class VelocityVerletIntegrator extends BAOABIntegrator {
-        thermostats() {}
-    }
+    // E = K |u1 + u2 + u3|^2; K in energy per rad^2, as the harmonic angle's K.
+    registerTrigonalStyle('cosine', {
+        coeffs: { K: 'energy' },
+        check: (c, where) => nonNegative$1(`${where} K`, c.K),
+        make: (params, { topology }) => new TrigonalForce({ topology }),
+    });
 
     // Fixed distances between atom pairs, [[i, j, length], ...] in Å. Positions by SHAKE (Ryckaert, Ciccotti and
     // Berendsen 1977) against the bond vectors before the drift, which also corrects the velocities by the displacement
@@ -5942,11 +7611,14 @@
         }
     }
 
-    // The bonded terms of a createSystem input: a style per kind (bond, angle), coefficients per type in
-    // forceField.bonds / forceField.angles, and lists of [type, atom indices] (an angle's vertex in the middle).
+    // The bonded terms of a createSystem input: a style per kind (bond, angle, trigonal), coefficients per type in
+    // forceField.bonds / .angles / .trigonals, and lists of [type, atom indices] (an angle's vertex in the middle, a
+    // trigonal's centre first). key names a term the same whichever order its atoms may be given in.
+    const sorted = atoms => [...atoms].sort((a, b) => a - b);
     const TERMS = {
-        bond:  { list: 'bonds',  arity: 2, atoms: ['i', 'j'],      find: bondStyle,  names: bondStyleNames },
-        angle: { list: 'angles', arity: 3, atoms: ['i', 'j', 'k'], find: angleStyle, names: angleStyleNames },
+        bond:     { list: 'bonds',     arity: 2, atoms: ['i', 'j'],           find: bondStyle,     names: bondStyleNames,     key: a => sorted(a).join('-') },
+        angle:    { list: 'angles',    arity: 3, atoms: ['i', 'j', 'k'],      find: angleStyle,    names: angleStyleNames,    key: ([i, j, k]) => { const [a, b] = sorted([i, k]); return `${a}-${j}-${b}`; } },
+        trigonal: { list: 'trigonals', arity: 4, atoms: ['i', 'j', 'k', 'l'], find: trigonalStyle, names: trigonalStyleNames, key: ([i, ...l]) => `${i}:${sorted(l).join('-')}` },
     };
 
     function findTermStyle(kind, style, list) {
@@ -5983,7 +7655,7 @@
             if (!(type in types)) throw new RangeError(`createSystem: ${t.list}[${n}] type '${type}' is not in forceField.${t.list}`);
             if (atoms.some(a => !Number.isInteger(a) || a < 0 || a >= atomCount) || new Set(atoms).size !== atoms.length)
                 throw new RangeError(`createSystem: ${t.list}[${n}] needs ${t.arity} different atom indices from 0 to ${atomCount - 1}`);
-            const ends = [atoms[0], atoms[t.arity - 1]].sort((a, b) => a - b), key = t.arity === 2 ? ends.join('-') : `${ends[0]}-${atoms[1]}-${ends[1]}`;
+            const key = t.key(atoms);
             if (seen.has(key)) throw new RangeError(`createSystem: ${t.list}[${n}] ${JSON.stringify(term)} repeats ${t.list}[${seen.get(key)}]; each ${kind} is listed once`);
             seen.set(key, n);
             return { type, ...Object.fromEntries(t.atoms.map((k, m) => [k, atoms[m]])), ...types[type] };
@@ -6008,7 +7680,7 @@
 
     const KSPACE_STYLES = ['ewald', 'pppm'];
 
-    const TOP$1 = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'bond', 'angle', 'bonds', 'angles', 'special', 'neighbor', 'velocity', 'fixes', 'seed', 'properties', 'integrator', 'groups', 'constraints', 'rigid', 'limit', 'kspace', 'dielectric'];
+    const TOP$1 = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'bond', 'angle', 'trigonal', 'bonds', 'angles', 'trigonals', 'special', 'neighbor', 'velocity', 'fixes', 'seed', 'properties', 'integrator', 'groups', 'constraints', 'rigid', 'limit', 'kspace', 'dielectric'];
     const INTEGRATORS = { baoab: BAOABIntegrator, verlet: VelocityVerletIntegrator };
     const BASE_SPECIES = { mass: 'mass', q: 'charge' };
     const ATOM_FIELDS = { x: 'length', y: 'length', vx: 'velocity', vy: 'velocity', q: 'charge' };
@@ -6036,7 +7708,7 @@
 
     function readForceField(forceField, coeffs) {
         if (!forceField || typeof forceField !== 'object') throw new RangeError('createSystem: forceField is required');
-        const { pairs = {}, bonds, angles, ...species } = forceField;
+        const { pairs = {}, bonds, angles, trigonals, ...species } = forceField;
         const names = Object.keys(species);
         if (!names.length) throw new RangeError('createSystem: forceField needs at least one species');
         const allowed = [...Object.keys(BASE_SPECIES), ...Object.keys(coeffs)];
@@ -6146,16 +7818,17 @@
 
     function toInternal(input, u, pairSpec, termSpecs) {
         const map = (o, dims) => isObj(o) ? Object.fromEntries(Object.entries(o).map(([k, v]) => [k, dims[k] && typeof v === 'number' ? u.toInternal(dims[k], v) : v])) : o;
-        const { forceField, atoms, box, timestep, pair, neighbor, velocity, fixes, bond, angle } = input;
+        const { forceField, atoms, box, timestep, pair, neighbor, velocity, fixes, bond, angle, trigonal } = input;
         const coeffs = pairSpec?.species ?? {}, speciesDims = { ...BASE_SPECIES, ...coeffs };
         let ff = forceField;
         if (isObj(forceField)) {
-            const { pairs, bonds, angles, ...species } = forceField;
+            const { pairs, bonds, angles, trigonals, ...species } = forceField;
             const byType = (types, dims) => isObj(types) ? Object.fromEntries(Object.entries(types).map(([k, c]) => [k, map(c, dims)])) : types;
             ff = Object.fromEntries(Object.entries(species).map(([n, sp]) => [n, map(sp, speciesDims)]));
             if (pairs !== undefined) ff.pairs = byType(pairs, coeffs);
             if (bonds !== undefined) ff.bonds = byType(bonds, termSpecs.bond?.coeffs ?? {});
             if (angles !== undefined) ff.angles = byType(angles, termSpecs.angle?.coeffs ?? {});
+            if (trigonals !== undefined) ff.trigonals = byType(trigonals, termSpecs.trigonal?.coeffs ?? {});
         }
         return {
             ...input,
@@ -6166,6 +7839,7 @@
             pair: map(pair, pairSpec?.keys ?? {}),
             bond: map(bond, termSpecs.bond?.keys ?? {}),
             angle: map(angle, termSpecs.angle?.keys ?? {}),
+            trigonal: map(trigonal, termSpecs.trigonal?.keys ?? {}),
             neighbor: map(neighbor, { skin: 'length' }),
             velocity: map(velocity, { temperature: 'temperature' }),
             limit: map(input.limit, { speed: 'velocity', omega: 'frequency' }),
@@ -6184,9 +7858,9 @@
         rejectUnknown('createSystem', input, TOP$1);
         const u = createUnits(input.units);
         const pairSpec = findPairStyle(input.pair);
-        const termSpecs = { bond: findTermStyle('bond', input.bond, input.bonds), angle: findTermStyle('angle', input.angle, input.angles) };
+        const termSpecs = Object.fromEntries(Object.entries(TERMS).map(([kind, t]) => [kind, findTermStyle(kind, input[kind], input[t.list])]));
         const {
-            units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed, bond, angle, bonds, angles, special, properties, integrator = 'baoab', groups = {}, constraints = [], rigid, limit, kspace, dielectric = 1,
+            units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed, bond, angle, trigonal, bonds, angles, trigonals, special, properties, integrator = 'baoab', groups = {}, constraints = [], rigid, limit, kspace, dielectric = 1,
         } = toInternal(input, u, pairSpec, termSpecs);
         if (!box || typeof box !== 'object') throw new RangeError('createSystem: box { width, height } is required');
         rejectUnknown('createSystem box', box, ['width', 'height']);
@@ -6218,10 +7892,11 @@
         if (kspace && !(boundaryObject.periodicX && boundaryObject.periodicY)) throw new RangeError("createSystem: kspace needs boundary 'p p'");
         const sim = new Simulation({ width: box.width, height: box.height, boundary: boundaryObject, rng, units, integrator: new Integrator(), ...(timestep !== undefined && { dt: timestep }), ...(limit?.speed !== undefined && { maxSpeed: limit.speed }) });
         placeAtoms(sim, atoms, species, box, rng, addProperties(sim.store, properties));
-        if ((bonds?.length || angles?.length) && !Array.isArray(atoms)) throw new RangeError('createSystem: bonds and angles need explicit atoms (an array), whose order gives the indices');
+        if ((bonds?.length || angles?.length || trigonals?.length) && !Array.isArray(atoms)) throw new RangeError('createSystem: bonds, angles and trigonals need explicit atoms (an array), whose order gives the indices');
         const terms = {
             bond: readTerms('bond', termSpecs.bond, bond, forceField.bonds ?? undefined, bonds, sim.store.count),
             angle: readTerms('angle', termSpecs.angle, angle, forceField.angles ?? undefined, angles, sim.store.count),
+            trigonal: readTerms('trigonal', termSpecs.trigonal, trigonal, forceField.trigonals ?? undefined, trigonals, sim.store.count),
         };
         const molecules = addRigid(sim, rigid, species, limit?.omega);
         for (const members of molecules) sim.topology._setRigid(members, members);
@@ -6279,6 +7954,7 @@
             for (const [name, coeffs] of Object.entries(input.forceField[list] ?? {})) top._defineType(kind, `createSystem forceField.${list}`, name, coeffs);
             for (const e of t.entries) top._addTerm(kind, top.typeIndex(kind, e.type), TERMS[kind].atoms.map(a => e[a]));
             if (force && force.topology !== top) top._keepsList(kind, input[kind].style, force);
+            else if (force) top._readsTable(kind, input[kind].style, force);
             if (force) sim.addForce(force);
         }
 
@@ -6290,6 +7966,8 @@
         for (const c of others) sim.addConstraint(c);
 
         if (velocity) setTemperature(sim, velocity);
+        // Places the rigid members, so that positions read before the first step (sim.query, store.x) are the bodies'.
+        sim.refresh();
         return sim;
     }
 
@@ -6351,7 +8029,7 @@
     // The species table, from the input's own values: the topology converts them from the units style as toInternal does.
     function defineSpecies(topology, pairSpec, forceField) {
         if (pairSpec) topology.defineStyle('pair', pairSpec);
-        const { pairs, bonds, angles, ...species } = forceField;
+        const { pairs, bonds, angles, trigonals, ...species } = forceField;
         for (const [name, values] of Object.entries(species)) {
             topology.defineSpecies(name, Object.fromEntries(Object.entries(values).filter(([, v]) => v !== undefined)));
         }
@@ -6422,7 +8100,7 @@
         get temperature() { return this.units.toUser('temperature', this._T); }
         set temperature(t) {
             const T = this.units.toInternal('temperature', t);
-            positive$1('LatticeSimulation temperature', T);
+            positive$2('LatticeSimulation temperature', T);
             this._T = T;
         }
         get kT() { return KB * this._T; }
@@ -6538,7 +8216,7 @@
     // Square lattice, 4 neighbours.
     function squareLattice({ nx, ny, spacing = 1 }) {
         checkSize('sq', nx, ny);
-        positive$1('sq lattice spacing', spacing);
+        positive$2('sq lattice spacing', spacing);
         const id = (ix, iy) => wrap(iy, ny) * nx + wrap(ix, nx);
         const x = [], y = [], neighbors = [];
         for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
@@ -6551,7 +8229,7 @@
     // Triangular lattice, 6 neighbours: rows of nx sites, odd rows shifted by half a spacing, so ny must be even.
     function triangularLattice({ nx, ny, spacing = 1 }) {
         checkSize('tri', nx, ny, { min: [3, 4], even: [false, true] });
-        positive$1('tri lattice spacing', spacing);
+        positive$2('tri lattice spacing', spacing);
         const id = (ix, iy) => wrap(iy, ny) * nx + wrap(ix, nx);
         const h = spacing * Math.sqrt(3) / 2;
         const x = [], y = [], neighbors = [];
@@ -6567,7 +8245,7 @@
     // and up when ix + iy is even, down otherwise.
     function honeycombLattice({ nx, ny, spacing = 1 }) {
         checkSize('hex', nx, ny, { min: [4, 2], even: [true, true] });
-        positive$1('hex lattice spacing', spacing);
+        positive$2('hex lattice spacing', spacing);
         const id = (ix, iy) => wrap(iy, ny) * nx + wrap(ix, nx);
         const x = [], y = [], neighbors = [];
         for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
@@ -6619,8 +8297,8 @@
     class IsingModel extends LatticeModel {
         constructor({ lattice, J, h = 0 }) {
             super(lattice);
-            finite('ising J', J);
-            finite('ising h', h);
+            finite$2('ising J', J);
+            finite$2('ising h', h);
             this.J = J;
             this.h = h;
             this.values = [-1, 1];
@@ -6643,8 +8321,8 @@
         constructor({ lattice, q, J, h = 0 }) {
             super(lattice);
             if (!Number.isInteger(q) || q < 2 || q > 127) throw new RangeError(`potts q must be an integer from 2 to 127, got ${q}`);
-            finite('potts J', J);
-            finite('potts h', h);
+            finite$2('potts J', J);
+            finite$2('potts h', h);
             this.q = q;
             this.J = J;
             this.h = h;
@@ -6669,8 +8347,8 @@
     class LatticeGasModel extends LatticeModel {
         constructor({ lattice, epsilon, mu = 0 }) {
             super(lattice);
-            finite('latticegas epsilon', epsilon);
-            finite('latticegas mu', mu);
+            finite$2('latticegas epsilon', epsilon);
+            finite$2('latticegas mu', mu);
             this.epsilon = epsilon;
             this.mu = mu;
             this.values = [0, 1];
@@ -7077,6 +8755,104 @@
                 }
             }
         }
+    }
+
+    const bondType = (where, sim, type) => {
+        const t = sim.topology.typeIndex('bond', type);
+        if (t < 0) throw new RangeError(`${where}: unknown bond type '${type}'; defined: ${sim.topology.typeNames('bond').join(', ') || 'none'}`);
+        return t;
+    };
+    const length = (where, name, v) => {
+        if (!Number.isFinite(v) || v < 0) throw new RangeError(`${where}: ${name} must be a non-negative number, got ${v}`);
+        return v;
+    };
+
+    // Each atom picks its best partner by better(r, best) (ties to the lower index), and only mutual picks remain, so every
+    // atom is in at most one candidate, as LAMMPS bond/break and bond/create choose.
+    const mutual = (pairs, better) => {
+        const best = new Map(), pick = (i, j, r) => {
+            const b = best.get(i);
+            if (!b || better(r, b.r) || (r === b.r && j < b.j)) best.set(i, { j, r });
+        };
+        for (const [i, j, r] of pairs) { pick(i, j, r); pick(j, i, r); }
+        const out = [];
+        for (const [i, { j, r }] of best) if (i < j && best.get(j).j === i) out.push({ atoms: [i, j], r });
+        return out;
+    };
+
+    // The angle and trigonal terms that contain the bond i-j: an angle with it as an arm, a trigonal with i or j as the
+    // centre and the other a ligand.
+    const termsOver = (top, i, j) => {
+        const out = new Map();
+        for (const { atoms } of top.terms('angle', i)) {
+            const [a, v, c] = atoms;
+            if ((v === i && (a === j || c === j)) || (v === j && (a === i || c === i))) out.set(`angle ${v} ${Math.min(a, c)} ${Math.max(a, c)}`, ['angle', atoms]);
+        }
+        for (const { atoms } of top.terms('trigonal', i)) {
+            const [centre, ...ligands] = atoms;
+            if ((centre === i && ligands.includes(j)) || (centre === j && ligands.includes(i))) out.set(`trigonal ${centre} ${[...ligands].sort((x, y) => x - y)}`, ['trigonal', atoms]);
+        }
+        return out.values();
+    };
+
+    // Breaks bonds of a type longer than rmax (length, units style), every `every` steps, as LAMMPS fix bond/break: each
+    // atom picks its longest such bond, a bond whose two atoms both picked it breaks with the probability, and the angle
+    // and trigonal terms over it go with it. The energy goes to ledger.topology.
+    function bondBreak(options = {}) {
+        rejectUnknown('bondBreak', options, ['type', 'rmax', 'probability', 'every', 'rng']);
+        const { type, rmax, probability = 1, every = 1, rng } = options;
+        if (typeof type !== 'string') throw new TypeError('bondBreak: type must be a bond type name');
+        length('bondBreak', 'rmax', rmax);
+        return new Reaction({
+            every, probability, choose: 'all', ...(rng !== undefined && { rng }),
+            candidates: (sim, query) => {
+                const table = sim.topology.tables.bond, t0 = bondType('bondBreak', sim, type), long = [];
+                for (let t = 0; t < table.count; t++) {
+                    if (table.type[t] !== t0) continue;
+                    const i = table.atoms[2 * t], j = table.atoms[2 * t + 1], r = query.distance(i, j);
+                    if (r > rmax) long.push([i, j, r]);
+                }
+                return mutual(long, (r, best) => r > best);
+            },
+            apply: (tx, { atoms: [i, j] }, sim) => {
+                for (const [kind, atoms] of termsOver(sim.topology, i, j)) tx.removeTerm(kind, atoms);
+                tx.removeBond(i, j);
+            },
+        });
+    }
+
+    // Bonds pairs of species a and b from rmin to rmax apart (length, units style) with a bond of the type, every `every`
+    // steps, as LAMMPS fix bond/create: each atom with fewer than maxBonds bonds of the type picks its nearest such
+    // partner it is not bonded to, and a pair that picked each other bonds with the probability. The energy goes to
+    // ledger.topology.
+    function bondCreate(options = {}) {
+        rejectUnknown('bondCreate', options, ['species', 'rmin', 'rmax', 'type', 'probability', 'maxBonds', 'every', 'rng']);
+        const { species, rmin = 0, rmax, type, probability = 1, maxBonds = Infinity, every = 1, rng } = options;
+        if (!Array.isArray(species) || species.length !== 2 || !species.every(s => typeof s === 'string')) throw new TypeError('bondCreate: species must be two species names, [a, b]');
+        if (typeof type !== 'string') throw new TypeError('bondCreate: type must be a bond type name');
+        length('bondCreate', 'rmin', rmin);
+        length('bondCreate', 'rmax', rmax);
+        if (rmax < rmin) throw new RangeError(`bondCreate: rmax must be at least rmin, got ${rmin} and ${rmax}`);
+        if (maxBonds !== Infinity && (!Number.isInteger(maxBonds) || maxBonds < 1)) throw new RangeError(`bondCreate: maxBonds must be a positive integer, got ${maxBonds}`);
+        const [a, b] = species;
+        return new Reaction({
+            every, probability, choose: 'all', ...(rng !== undefined && { rng }),
+            candidates: (sim, query) => {
+                const top = sim.topology, table = top.tables.bond, t0 = bondType('bondCreate', sim, type), near = [];
+                const room = i => {
+                    let n = 0;
+                    for (const t of table.termsOf(i)) if (table.type[t] === t0) n++;
+                    return n < maxBonds;
+                };
+                const p = query.pairs(a, b, rmin, rmax);
+                for (let k = 0; k < p.length; k += 2) {
+                    const i = p[k], j = p[k + 1];
+                    if (!top.has('bond', i, j) && room(i) && room(j)) near.push([i, j, query.distance(i, j)]);
+                }
+                return mutual(near, (r, best) => r < best);
+            },
+            apply: (tx, { atoms: [i, j] }) => tx.addBond(type, i, j),
+        });
     }
 
     // A site moved by code rather than by the dynamics, as LAMMPS fix move: a stored atom (index) that is never integrated,
@@ -7821,10 +9597,10 @@
     // along y at `spacing` (optimised when null, as a cell relaxation) and layer gaps relaxed in x.
     function relaxGoldSlab({ auLayers = 3, ljCutoff = 6, spacing = null, gold = WATER_SLAB_FF.Au } = {}) {
         positiveInt('auLayers', auLayers);
-        positive$1('ljCutoff', ljCutoff);
-        if (spacing !== null) positive$1('spacing', spacing);
+        positive$2('ljCutoff', ljCutoff);
+        if (spacing !== null) positive$2('spacing', spacing);
         const { epsilon, sigma } = gold;
-        positive$1('gold.sigma', sigma);
+        positive$2('gold.sigma', sigma);
         nonNegative$1('gold.epsilon', epsilon);
         const key = `${auLayers},${ljCutoff},${spacing},${epsilon},${sigma}`;
         if (goldCache.has(key)) return goldCache.get(key);
@@ -7978,9 +9754,9 @@
     function checkElectrodeOptions({ auLayers, electrodeMode, charge, chargeMode, chargeModes, potential, cpmEvery, cpmSites }) {
         positiveInt('auLayers', auLayers);
         oneOf('electrode mode', electrodeMode, ELECTRODE_MODES);
-        finite('charge', charge);
+        finite$2('charge', charge);
         oneOf('charge mode', chargeMode, chargeModes);
-        finite('potential', potential);
+        finite$2('potential', potential);
         positiveInt('cpmEvery', cpmEvery);
         oneOf('cpmSites', cpmSites, ['surface', 'all']);
     }
@@ -8084,7 +9860,7 @@
             setCharge(q) {
                 onChange();
                 if (cpm) throw new Error(`setCharge needs chargeMode 'uniform'; use ${cpm.mode === 'charge' ? 'setElectrodeCharge' : 'setPotential'}`);
-                finite('charge', q);
+                finite$2('charge', q);
                 for (const i of surfL) store.charge[i] = q;
                 for (const i of surfR) store.charge[i] = -q;
             },
@@ -8165,23 +9941,23 @@
         const ff = resolveForceField(givenForceField);
         const LJ_TYPES = [ff.Au, ff.Na, ff.Cl, { epsilon: ff.water.epsilon, sigma: ff.water.sigma }];
         const charges = { Na: ff.Na.q, Cl: ff.Cl.q, O: ff.water.qO };
-        for (const [name, v] of Object.entries({ width, height, dt, coulombCutoff, ljCutoff, maxSpeed, cursorSigma, cursorCutoff })) positive$1(name, v);
+        for (const [name, v] of Object.entries({ width, height, dt, coulombCutoff, ljCutoff, maxSpeed, cursorSigma, cursorCutoff })) positive$2(name, v);
         positiveInt('auLayers', auLayers);
         if (latticeA === null) latticeA = relaxGoldSlab({ auLayers: 2 * auLayers, ljCutoff, gold: ff.Au }).spacing;
-        positive$1('latticeA', latticeA);
+        positive$2('latticeA', latticeA);
         for (const [name, v] of Object.entries({ coulombAlpha, temperature, cursorEpsilon, gamma, ionGamma, waterDensity, pairsPerWater, skin })) nonNegative$1(name, v);
         for (const [name, v] of Object.entries({ shellEvery, thermostatEvery })) positiveInt(name, v);
         const custom = thermostatKind instanceof Thermostat || (Array.isArray(thermostatKind) && thermostatKind.length && thermostatKind.every(t => t instanceof Thermostat));
         if (!custom) oneOf('thermostat', thermostatKind, THERMOSTATS);
-        positive$1('region', region);
-        positive$1('tau', tau);
+        positive$2('region', region);
+        positive$2('tau', tau);
         checkElectrodeOptions({ auLayers, electrodeMode, charge, chargeMode, chargeModes: ['uniform', 'potential', 'charge', 'thermo'], potential, cpmEvery, cpmSites });
         oneOf('coulomb solver', coulombKind, ['dsf', 'ewald', 'pppm']);
         const longRange = coulombKind !== 'dsf';
         if (longRange && !['potential', 'thermo'].includes(chargeMode)) throw new RangeError("a long-range coulomb needs chargeMode 'potential' or 'thermo' (the voltage is a finite field)");
-        finite('electrodeCharge', electrodeCharge);
-        positive$1('thermoTau', thermoTau);
-        finite('cursorCharge', cursorCharge);
+        finite$2('electrodeCharge', electrodeCharge);
+        positive$2('thermoTau', thermoTau);
+        finite$2('cursorCharge', cursorCharge);
         positiveInt0('cursorGrowSteps', cursorGrowSteps);
         if (healSteps !== null) nonNegative$1('healSteps', healSteps);
         const ljPairs = Object.entries(ff.pairs ?? {}).map(([key, p]) => {
@@ -8402,7 +10178,7 @@
         const setThermostat = (next, given = {}) => {
             oneOf('thermostat', next, THERMOSTATS);
             rejectUnknown('setThermostat', given, Object.keys(times));
-            if (given.tau !== undefined) positive$1('tau', given.tau);
+            if (given.tau !== undefined) positive$2('tau', given.tau);
             for (const name of ['gamma', 'ionGamma']) if (given[name] !== undefined) nonNegative$1(name, given[name]);
             Object.assign(times, given);
             for (const t of [...sim.thermostats]) sim.removeThermostat(t);
@@ -8618,7 +10394,7 @@
             // forces.
             energy() {
                 const k = kinetic().total, u = potentialEnergy(), ledger = sim.ledger;
-                const heat = ledger.heat(sim.thermostats), work = ledger.work, reservoir = ledger.reservoir(sim.thermostats);
+                const heat = ledger.heat([...sim.thermostats, ...sim.velocityLimits]), work = ledger.work, reservoir = ledger.reservoir(sim.thermostats);
                 return { kinetic: k, potential: u, heat, work, conserved: k + u - heat - work + reservoir - ledger.topology, epoch: ledger.epoch };
             },
             get timeFs() { return sim.timeFs; },
@@ -8650,7 +10426,7 @@
             fields: Object.fromEntries(sites.map(k => [k, ['epsilon', 'sigma', 'mass', 'q']])), pairSpecies: sites,
         });
         const rng = createRng(seed);
-        for (const [name, value] of Object.entries({ width, height, latticeA, lambda, ljCutoff })) positive$1(name, value);
+        for (const [name, value] of Object.entries({ width, height, latticeA, lambda, ljCutoff })) positive$2(name, value);
         nonNegative$1('ljSkin', ljSkin);
         nonNegative$1('coupling', coupling);
         checkElectrodeOptions({ auLayers, electrodeMode, charge, chargeMode, chargeModes: ['uniform', 'potential'], potential, cpmEvery, cpmSites });
@@ -10874,9 +12650,11 @@ void main() { o = u_color * v_alpha; }`;
     exports.PottsModel = PottsModel;
     exports.RadialDistribution = RadialDistribution;
     exports.RattleConstraint = RattleConstraint;
+    exports.Reaction = Reaction;
     exports.ReflectiveBoundary = ReflectiveBoundary;
     exports.RegionalCSVRThermostat = RegionalCSVRThermostat;
     exports.RepulsionForce = RepulsionForce;
+    exports.RestraintForce = RestraintForce;
     exports.RigidBodySet = RigidBodySet;
     exports.RollingProfile = RollingProfile;
     exports.ScreenedCoulomb2DForce = ScreenedCoulomb2DForce;
@@ -10886,17 +12664,22 @@ void main() { o = u_color * v_alpha; }`;
     exports.SoftForce = SoftForce;
     exports.SpecialPairs = SpecialPairs;
     exports.SpringForce = SpringForce;
+    exports.Switch = Switch;
     exports.TIP3P = TIP3P;
     exports.TermTable = TermTable;
     exports.Thermostat = Thermostat;
     exports.Topology = Topology;
+    exports.TrigonalForce = TrigonalForce;
     exports.UNIT_STYLES = UNIT_STYLES;
+    exports.VelocityLimit = VelocityLimit;
     exports.VelocityVerletIntegrator = VelocityVerletIntegrator;
     exports.VortexForce = VortexForce;
     exports.WATER_SLAB_FF = WATER_SLAB_FF;
     exports.WATER_SLAB_PALETTE = WATER_SLAB_PALETTE;
     exports.WATER_SLAB_SIZES = WATER_SLAB_SIZES;
     exports.YukawaForce = YukawaForce;
+    exports.bondBreak = bondBreak;
+    exports.bondCreate = bondCreate;
     exports.createElectrodeSlab = createElectrodeSlab;
     exports.createLattice = createLattice;
     exports.createLatticeScene = createScene;
@@ -10920,6 +12703,7 @@ void main() { o = u_color * v_alpha; }`;
     exports.registerModelStyle = registerModelStyle;
     exports.registerPairStyle = registerPairStyle;
     exports.registerSweepStyle = registerSweepStyle;
+    exports.registerTrigonalStyle = registerTrigonalStyle;
     exports.relaxGoldSlab = relaxGoldSlab;
     exports.squareLattice = squareLattice;
     exports.swendsenWang = swendsenWang;
