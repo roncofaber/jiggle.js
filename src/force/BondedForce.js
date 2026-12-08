@@ -9,9 +9,18 @@ const ARITY = { bond: 2, angle: 3, trigonal: 4 };
 // the terms whose type is in skipTypes; a style multiplies each term's energy and force by table.weight[t] and says
 // so with weighted = true (topology.setWeight). A style implements applyTerms(store, sim, from, to), which apply calls
 // for every term, and potentialEnergy(store, sim, from, to); with a range both take only the terms with index from to
-// to - 1, which termEnergy and termForces read, and a weighted style must honour it. From an explicit list it holds a
-// private table with one type per term, whose atom indices cannot follow a swap-remove, so removing a particle is
-// refused.
+// to - 1, which termEnergy and termForces read, and a weighted style must honour it. The built-in styles say they
+// weight their terms only while their own term loops run, so a subclass that replaces one says so for itself. From an
+// explicit list it holds a private table with one type per term, whose atom indices cannot follow a swap-remove, so
+// removing a particle is refused.
+const LOOPS = ['applyTerms', 'potentialEnergy', '_each', '_sum'];
+
+// Whether force runs Style's own term loops, which weight each term and honour a term range.
+export const runsLoopsOf = (force, Style) => LOOPS.every(k => force[k] === Style.prototype[k]);
+
+// An assignment to an accessor property becomes a plain value on the instance, as on a class without the accessor.
+export const ownValue = (object, key, value) => Object.defineProperty(object, key, { value, writable: true, enumerable: true, configurable: true });
+
 export class BondedForce extends Force {
     constructor({ kind, keys, list, atoms, fromTopology = {} }, { topology = null, kind: given = kind, skipTypes = null } = {}) {
         super();

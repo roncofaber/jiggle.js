@@ -116,35 +116,62 @@ export class Reaction {
         if (found === null || typeof found !== 'object' || typeof found[Symbol.iterator] !== 'function') throw new TypeError('Reaction: candidates must return an array of candidates');
         const list = [];
         for (const c of found) if (!this.accept || this.accept(c, sim)) list.push(c);
-        const reacted = this.choose === 'all' ? new Set() : null, outcomes = [], chosen = [];
+        const outcomes = [];
         if (this.stabilize) this._thermostatting(sim, 'Reaction');
-        if (reacted) for (const c of list) this._attempt(sim, c, reacted, outcomes, chosen);
-        else while (list.length) {
-            const k = Math.floor(this.rng.random() * list.length), c = list[k];
-            list[k] = list[list.length - 1];
-            list.pop();
-            if (this._attempt(sim, c, null, outcomes, chosen)) break;
+        if (this.choose === 'all') this._all(sim, list, outcomes);
+        else {
+            const chosen = [];
+            while (list.length) {
+                const k = Math.floor(this.rng.random() * list.length), c = list[k];
+                list[k] = list[list.length - 1];
+                list.pop();
+                if (this._attempt(sim, c, null, outcomes, chosen) === true) break;
+            }
+            if (chosen.length) this._commit(sim, chosen, outcomes);
         }
-        if (chosen.length) this._commit(sim, chosen, outcomes);
         for (const o of outcomes) this._record(sim, o);
     }
 
-    // Whether the candidate was attempted (accepted or rejected) rather than skipped for the atoms it touches, which a
-    // plain transaction, rolled back, reads before any draw, so a held or rejected candidate evaluates nothing. Under
+    // Each candidate in order, skipping those that touch an atom an earlier accepted one edits. A candidate the commit
+    // drops gives its atoms back, so the candidates they alone kept out are tried again, accept included, on the state
+    // the commit left.
+    _all(sim, list, outcomes) {
+        let pending = list, reacted = new Set();
+        while (pending.length) {
+            const waiting = [], chosen = [];
+            for (const c of pending) {
+                const got = this._attempt(sim, c, reacted, outcomes, chosen);
+                if (Array.isArray(got)) waiting.push({ c, touched: got });
+            }
+            const dropped = chosen.length ? this._commit(sim, chosen, outcomes) : [];
+            if (!dropped.length || !waiting.length) return;
+            const freed = new Set(dropped.flatMap(o => o.touched));
+            reacted = new Set(outcomes.flatMap(o => (o.accepted ? o.touched : [])));
+            pending = waiting.filter(w => w.touched.some(i => freed.has(i)) && !w.touched.some(i => reacted.has(i))).map(w => w.c)
+                .filter(c => !this.accept || this.accept(c, sim));
+        }
+    }
+
+    // true for a candidate attempted (accepted or rejected); 'held' for one skipped for an atom a Switch or a
+    // stabilization holds, or the atoms it touches for one skipped for an atom an earlier accepted candidate of the
+    // round edits, which a plain
+    // transaction, rolled back, reads before any draw, so a skipped or rejected candidate evaluates nothing. Under
     // Metropolis a candidate that passes the probability is applied again in an energy transaction for its dU; without
     // it the accepted candidates are kept in chosen, for the round to apply again in one energy transaction.
     _attempt(sim, candidate, reacted, outcomes, chosen) {
-        const touched = this._touches(sim, candidate);
-        if (Reaction._blocked(sim, touched, reacted)) return false;
+        const { touched, print } = this._touches(sim, candidate);
+        if (touched.some(i => Reaction._held(sim, i))) return 'held';
+        if (reacted && touched.some(i => reacted.has(i))) return touched;
         const m = this.metropolis;
         let accepted = this.probability >= 1 || this.rng.random() < this.probability, dU = null;
-        const outcome = { candidate, dU, accepted, touched };
+        const outcome = { candidate, dU, accepted, touched, print };
         if (accepted && !m) chosen.push(outcome);
         else if (accepted) {
             const tx = sim.topology.begin({ energy: true });
             try {
                 this._apply(tx, candidate, sim);
                 Reaction._same(tx.touched(), touched);
+                Reaction._sameValues(Reaction._print(sim, touched), print, touched);
                 dU = tx.dU();
                 const p = Math.min(1, Math.exp(-(dU - m.offset) / this._kT));
                 accepted = p >= 1 || this.rng.random() < p;
@@ -165,43 +192,75 @@ export class Reaction {
         const tx = sim.topology.begin();
         try {
             this._apply(tx, candidate, sim);
-            return tx.touched();
+            const touched = tx.touched();
+            return { touched, print: Reaction._print(sim, touched) };
         } finally {
             if (tx._open) tx.rollback();
         }
     }
 
     // Each candidate runs again after the earlier accepted ones, on a state their edits changed. A candidate whose
-    // second run also edits their atoms breaks the 'all' rule, so the round starts over without it, which is then not
-    // counted; any other difference from its first run throws.
+    // second run also edits their atoms, or leaves its own atoms otherwise than its first run did, depends on them and
+    // breaks the 'all' rule, so the round starts over without it, which is then not counted; for the first, which runs
+    // on the state of its first run, any difference throws. Returns the dropped ones.
     _commit(sim, chosen, outcomes) {
+        const dropped = [];
         while (chosen.length) {
             const tx = sim.topology.begin({ energy: true }), earlier = new Set();
-            let dropped = null;
+            let drop = null;
             try {
                 for (const c of chosen) {
                     const start = tx._touched.length;
                     this._apply(tx, c.candidate, sim);
                     const got = [...new Set(tx._touched.slice(start))].sort((x, y) => x - y), extra = got.filter(i => !c.touched.includes(i));
-                    if (extra.length && extra.every(i => earlier.has(i)) && c.touched.every(i => got.includes(i))) { dropped = c; break; }
+                    if (earlier.size && extra.every(i => earlier.has(i)) && c.touched.every(i => got.includes(i))
+                        && (extra.length || !Reaction._equal(Reaction._print(sim, got), c.print))) { drop = c; break; }
                     Reaction._same(got, c.touched);
+                    Reaction._sameValues(Reaction._print(sim, got), c.print, got);
                     for (const i of got) earlier.add(i);
                 }
-                if (!dropped) return tx.commit();
+                if (!drop) { tx.commit(); return dropped; }
                 tx.rollback();
             } catch (e) {
                 if (tx._open) tx.rollback();
                 throw e;
             }
-            chosen = chosen.filter(c => c !== dropped);
-            outcomes.splice(outcomes.indexOf(dropped), 1);
+            chosen = chosen.filter(c => c !== drop);
+            outcomes.splice(outcomes.indexOf(drop), 1);
+            dropped.push(drop);
         }
+        return dropped;
     }
 
     static _same(got, want) {
         if (got.length !== want.length || got.some((a, k) => a !== want[k])) {
             throw new RangeError(`Reaction: apply edited atoms ${got.join(', ')} when applied again, ${want.join(', ')} at first; it must make the same edits for a given state`);
         }
+    }
+
+    static _sameValues(got, want, atoms) {
+        if (!Reaction._equal(got, want)) throw new RangeError(`Reaction: apply left atoms ${atoms.join(', ')} otherwise when applied again than at first; it must make the same edits for a given state`);
+    }
+
+    static _equal(a, b) { return a.length === b.length && a.every((v, k) => Object.is(v, b[k])); }
+
+    // What the edits left on the atoms: their store fields, blends and the terms on them, each named as its table
+    // matches it, so a term given again with its atoms in an order the table takes as the same is the same.
+    static _print(sim, atoms) {
+        const s = sim.store, top = sim.topology, out = [];
+        for (const i of atoms) {
+            const b = top._blends.get(i);
+            out.push(s.x[i], s.y[i], s.vx[i], s.vy[i], s.charge[i], s.mass[i], s.species[i], s.body[i], b ? `${b.species} ${b.w}` : '');
+            for (const table of Object.values(top.tables)) {
+                const n = table.arity, terms = table.termsOf(i).map(t => {
+                    const a = Array.from(table.atoms.subarray(t * n, t * n + n));
+                    const key = table.match === 'centre' ? [a[0], ...a.slice(1).sort((p, q) => p - q)] : (a.join() > [...a].reverse().join() ? a.reverse() : a);
+                    return `${table.type[t]} ${table.weight[t]} ${key.join()}`;
+                });
+                out.push(terms.sort().join(';'));
+            }
+        }
+        return out;
     }
 
     _apply(tx, candidate, sim) {
@@ -219,10 +278,6 @@ export class Reaction {
             if (this.stabilize && touched.length && this._sim === sim) this._hold(sim, touched);
         } else stats.rejected++;
         for (const listener of this._listeners[accepted ? 'react' : 'reject']) listener({ candidate, dU });
-    }
-
-    static _blocked(sim, touched, reacted) {
-        return touched.some(i => reacted?.has(i) || Reaction._held(sim, i));
     }
 
     static _held(sim, i) {

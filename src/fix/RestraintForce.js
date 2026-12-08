@@ -58,6 +58,7 @@ export class RestraintForce extends Force {
     apply(store, sim) {
         const { fx, fy } = store;
         this._each(store, sim, (e, dx, dy, r) => {
+            // At r = 0 the force has no direction: zero for r0 = 0, and for r0 > 0 the unstable top of the energy.
             if (r === 0 || e.w === 0) return;
             const f = -e.w * e.k * (r - e.r0) / r;
             fx[e.i] += f * dx; fy[e.i] += f * dy;

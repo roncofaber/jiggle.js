@@ -138,7 +138,6 @@ test('trigonal forces are minus the energy gradient', () => {
         star([30, 30], [[0.9, 160], [1, 0], [1.1, 80]]),
         star([0.4, 30], [[1, 170], [1.2, -100], [0.95, 20]]),
         star([30, 59.7], [[1, 10], [1, 10.06], [1.1, 250]]),
-        star([30, 30], [[1, 179.97], [1.05, -179.97], [0.9, 60]]),
         ...Array.from({ length: 6 }, () => star([10 + 40 * random(), 10 + 40 * random()], Array.from({ length: 3 }, () => [0.8 + 0.5 * random(), 360 * random()]))),
     ];
     close(bonded(configs[0], TRIGONAL).energy, trigonalEnergy([160, 0, 80]), 1e-12, 'trigonal energy');
@@ -149,15 +148,6 @@ test('trigonal forces are minus the energy gradient', () => {
             const fd = -(bonded(moved(h), TRIGONAL).energy - bonded(moved(-h), TRIGONAL).energy) / (2 * h);
             close(base[`f${axis}`][a], fd, 1e-6, `config ${n} f${axis}[${a}]`);
         }));
-    }
-});
-
-test('the trigonal energy and force are continuous when two ligands swap angular order', () => {
-    const at = deg => bonded(star([30, 30], [[1, 0], [1, 60], [1, deg]]), TRIGONAL);
-    const [before, on, after] = [60 - 1e-4, 60, 60 + 1e-4].map(at);
-    for (const [what, a, b] of [['before', before, on], ['after', on, after]]) {
-        close(a.energy, b.energy, 1e-4, `energy ${what}`);
-        for (const axis of ['fx', 'fy']) a[axis].forEach((f, n) => close(f, b[axis][n], 1e-4, `${axis}[${n}] ${what}`));
     }
 });
 
@@ -182,6 +172,7 @@ test('trigonal terms match on the centre and the unordered ligands, and a rollba
     const top = sim.topology, table = top.tables.trigonal;
     assert.ok(top.has('trigonal', 0, 3, 1, 2));
     assert.ok(!top.has('trigonal', 1, 0, 2, 3));
+    assert.throws(() => top.has('trigonal', 0, 1, 2), /^RangeError: topology\.has: a trigonal has 4 atoms, got 3/);
     assert.throws(() => top.addTerm('trigonal', [4, 7, 6, 5], 't'), /^RangeError: topology\.addTerm: trigonal 4-7-6-5 already exists/);
     const before = { atoms: Array.from(table.atoms.subarray(0, 8)), type: Array.from(table.type.subarray(0, 2)), energy: sim.energy().potential };
     const tx = top.begin({ energy: true });

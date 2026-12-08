@@ -158,6 +158,7 @@ export class Simulation {
     relax(options?: { steps?: number; temperature?: number; gamma?: number; every?: number; dt?: number; maxSpeed?: number; maxOmega?: number }): this;
     resize(width: number, height: number): void;
     addForce(force: object): this;
+    /** Refuses the only force that blends species while atoms have blends. */
     removeForce(force: object): this;
     addConstraint(constraint: Constraint): this;
     removeConstraint(constraint: Constraint): this;
@@ -379,7 +380,7 @@ export abstract class Constraint {
     adjust(sim: Simulation): void;
     /** Degrees of freedom it removes from a group (all atoms when null). */
     dof(group: Group | null): number;
-    /** For a holonomic constraint, the atom pairs [i, j, ...] it joins, which a VelocityLimit reads to slow joined atoms together; one without pairs must hold no limited atom (dof(group) 0). */
+    /** For a holonomic constraint, the atom pairs [i, j, ...] it joins, which a VelocityLimit reads to slow joined atoms together; one without pairs must hold no limited atom, which the limit reads from dof(group) (0: none held). */
     readonly pairs?: readonly (readonly number[])[];
     assertRemovable(index: number, sim: Simulation): void;
     onRemove(index: number, last: number, store: ParticleStore): void;
@@ -1245,7 +1246,7 @@ export interface SwitchOptions {
     terms?: ({ kind: 'bond' | 'angle' | 'trigonal'; atoms: number[] } & SwitchRamp<number>)[];
     /** Charges in the units style (topology.setCharge); each step with charges is an energy transaction. */
     charges?: ({ atom: number } & SwitchRamp<number>)[];
-    /** Pair blends of an atom to a species, 0 to 1 (topology.setBlend); at completion cleared, and the atom takes the species (keeping its charge) where `to` is 1. */
+    /** Pair blends of an atom to a species, 0 to 1 (topology.setBlend); at completion one with `to` 1 is cleared and the atom takes the species (keeping its charge), one with `to` 0 is cleared, and one in between stays. */
     blends?: ({ atom: number; species: string } & SwitchRamp<number>)[];
     /** An entry of a RestraintForce added to the simulation (RestraintForce.set); from and to give the same keys, in internal units (kcal/(mol Å²), Å) as RestraintForce takes them. */
     restraints?: ({ force: RestraintForce; index: number } & SwitchRamp<{ point?: { x: number; y: number }; k?: number; r0?: number; w?: number }>)[];
@@ -1253,7 +1254,7 @@ export interface SwitchOptions {
     onDone?: ((sim: Simulation) => void) | null;
 }
 
-/** A schedule that ramps term weights, charges, pair blends and restraints over time (LAMMPS fix adapt), with its work at fixed positions in sim.ledger.topology so that conserved stays flat. Without charges a step is measured locally (blend corrections, termEnergy, restraint energies) and booked, and the forces are patched locally (blend correction, termForces and restraint forces, after minus before); it evaluates no full potential or forces. */
+/** A schedule that ramps term weights, charges, pair blends and restraints over time (LAMMPS fix adapt), with its work at fixed positions in sim.ledger.topology so that conserved stays flat. Without charges a step is measured locally (blend corrections, termEnergy, restraint energies) and booked, and the forces are patched locally (blend correction, termForces and restraint forces, after minus before); it evaluates no full potential or forces, unless a bonded style other than the built-in ones has its weights ramped, which is measured from its whole energy and evaluated again. */
 export class Switch {
     constructor(options: SwitchOptions);
     readonly duration: number;
@@ -1288,7 +1289,7 @@ export interface ReactionOptions {
     candidates: (sim: Simulation, query: NeighborQuery) => Iterable<unknown>;
     /** A filter on the candidates, applied before choosing. */
     accept?: ((candidate: any, sim: Simulation) => boolean) | null;
-    /** Edits with the transaction's commands and leaves it open; the reaction commits or rolls it back. It runs twice for a candidate, first in a plain transaction that is rolled back, to read the atoms it edits (so tx.dU() is not available), then in the energy transaction. It must therefore make the same edits for a given state. Its side effects outside the transaction happen twice, held and rejected candidates included, and it must not draw from sim.rng. Under 'all' without Metropolis, the second run follows the edits of the candidates accepted before it in the round: a second run that also edits their atoms drops the candidate (not counted), and any other difference from the first run throws. */
+    /** Edits with the transaction's commands and leaves it open; the reaction commits or rolls it back. It runs twice for a candidate, first in a plain transaction that is rolled back, to read the atoms it edits (so tx.dU() is not available), then in the energy transaction. It must therefore make the same edits for a given state, which is checked atom by atom (the atoms edited, their positions, velocities, charges, masses, species, blends and terms). Its side effects outside the transaction happen at least twice (again for a candidate tried a second time), held and rejected candidates included, and it must not draw from sim.rng. Under 'all' without Metropolis, the second run follows the edits of the candidates accepted before it in the round: one that also edits their atoms, or leaves its own otherwise, is dropped (not counted) and gives its atoms back, and the candidates its atoms alone kept out are tried again, accept included, on the state the commit left; any other difference from the first run throws. */
     apply: (tx: TopologyTransaction, candidate: any, sim: Simulation) => void;
     /** 'one' (default): one candidate at random, another if its edit touches a held atom; 'all': each in order, skipping those that touch a held atom or an atom an earlier accepted candidate of the round edited. */
     choose?: 'one' | 'all';
@@ -1416,7 +1417,7 @@ export interface TopologyTransaction {
     setSpecies(i: number, name: string, options?: { keepCharge?: boolean }): void;
     /** Charge in the units style; a nonzero charge under a createSystem pair style without Coulomb throws. */
     setCharge(i: number, q: number): void;
-    /** Moves atom i to (x, y) in the units style, folded by the boundary as a step folds it (keeping the image counters); refused for rigid members, kinematic atoms and electrode atoms. */
+    /** Moves atom i to (x, y) in the units style, folded by the boundary as a step folds it; along a periodic axis the image counters take the shortest displacement from the old position. An energy transaction's constraint projection leaves the atom where it was put, unless a constraint joins it to another atom set in the same transaction or to a fixed atom. Refused for rigid members, kinematic atoms and electrode atoms. */
     setPosition(i: number, x: number, y: number): void;
     /** Atom i's velocity in the units style; refused for rigid members and fixed atoms. The energy commit counts the kinetic energy it changes. */
     setVelocity(i: number, vx: number, vy: number): void;
@@ -1440,8 +1441,8 @@ export interface TopologyTransaction {
     touched(): number[];
 }
 
-/** A transaction begun with { work: true }: the caller measures the energy change of its edits and books it. Commands that change masses, charges, positions or degrees of freedom throw. */
-export interface TopologyWorkTransaction extends TopologyTransaction {
+/** A transaction begun with { work: true }: the caller measures the energy change of its edits and books it. It takes only the weights, blends and force edits (RestraintForce.set); the other commands throw in it. */
+export interface TopologyWorkTransaction extends Pick<TopologyTransaction, 'setWeight' | 'setBlend' | 'clearBlend' | 'onRollback' | 'touched' | 'rollback'> {
     /** Adds dU (units style), the energy change at fixed positions of the edits made, to what the commit puts in the ledger. */
     book(dU: number): void;
     /** Adds the booked sum to sim.ledger.topology without evaluating the potential or starting a new epoch, and returns it. */
@@ -1476,7 +1477,10 @@ export class Topology {
     /** The atoms bonded to i; with out, into that array (emptied first), allocating nothing. */
     partners(i: number, out?: number[]): number[];
     bondCount(i: number): number;
-    has(kind: 'bond' | 'angle' | 'trigonal', ...atoms: number[]): boolean;
+    /** Throws on another kind or a wrong number of atoms. */
+    has(kind: 'bond', i: number, j: number): boolean;
+    has(kind: 'angle', i: number, j: number, k: number): boolean;
+    has(kind: 'trigonal', i: number, j: number, k: number, l: number): boolean;
     terms(kind: 'bond' | 'angle' | 'trigonal', i: number): { type: string; atoms: number[] }[];
     /** The special level of a pair (0 none, 1 to 3 for 1-2 to 1-4, 4 within a rigid body), read without compiling special(). */
     level(i: number, j: number): number;
@@ -1627,7 +1631,7 @@ export class BondedForce extends Force {
     readonly topology: Topology | null;
     /** Bond types left out because SHAKE holds them (on a topology only). */
     readonly skipTypes: Set<string>;
-    /** True on the built-in styles, which multiply each term's energy and force by table.weight[t] and take only the terms from to to - 1 in applyTerms and potentialEnergy(store, sim, from, to); a style that sets it must do both. topology.setWeight refuses a kind whose force does not say so. */
+    /** True on the built-in styles while their own term loops run, which multiply each term's energy and force by table.weight[t] and take only the terms from to to - 1 in applyTerms and potentialEnergy(store, sim, from, to); a subclass that replaces either, or a style of your own, must set it itself and do both. topology.setWeight refuses a kind whose force does not say so; a Switch measures a style other than the built-in ones from its whole energy. */
     weighted?: boolean;
     /** The energy of term t of the force's table at weight 1 (kcal/mol, 0 for a skipped type): the derivative of the energy in the term's weight. */
     termEnergy(store: ParticleStore, sim: Simulation, t: number): number;

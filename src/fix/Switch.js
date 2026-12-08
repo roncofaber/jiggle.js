@@ -1,7 +1,16 @@
 import { rejectUnknown } from '../utils/validate.js';
 import { RestraintForce } from './RestraintForce.js';
+import { runsLoopsOf } from '../force/BondedForce.js';
+import { HarmonicBondForce } from '../bond/HarmonicBondForce.js';
+import { FENEBondForce } from '../bond/FENEBondForce.js';
+import { HarmonicAngleForce } from '../angle/HarmonicAngleForce.js';
+import { TrigonalForce } from '../angle/TrigonalForce.js';
 
 const SHAPES = { linear: s => s, smooth: s => s * s * (3 - 2 * s) };
+// The styles whose single-term energy and forces (termEnergy, termForces) are known to keep to the term asked for; the
+// work in any other bonded force is measured from its whole energy, and its forces evaluated again.
+const TERM_STYLES = [HarmonicBondForce, FENEBondForce, HarmonicAngleForce, TrigonalForce];
+const byTerm = f => TERM_STYLES.some(S => runsLoopsOf(f, S));
 const RESTRAINT_KEYS = ['point', 'k', 'r0', 'w'];
 
 const finite = (where, name, v) => {
@@ -32,9 +41,9 @@ const entry = (where, e, keys) => {
 // ledger's topology term, so conserved stays flat. Without charges the change is measured from the terms, blends and
 // restraints alone and booked ({ work: true }), and the forces are patched the same way; a charge moves Coulomb,
 // k-space and constant-potential energies, so a step that sets charges, and the completion when it changes a species,
-// is measured by an energy transaction. At the end the blends are cleared, an atom blended to 1 takes its blend
-// species (keeping its charge), the Switch removes itself and onDone(sim) runs. Restraint values are in internal units,
-// as RestraintForce.set takes them.
+// is measured by an energy transaction. At the end an atom blended to 1 takes its blend species (keeping its charge),
+// a blend to 0 is cleared and one in between stays, the Switch removes itself and onDone(sim) runs. Restraint values
+// are in internal units, as RestraintForce.set takes them.
 export class Switch {
     constructor(options = {}) {
         rejectUnknown('Switch', options, ['duration', 'shape', 'terms', 'charges', 'blends', 'restraints', 'onDone']);
@@ -73,6 +82,7 @@ export class Switch {
         this._duration = 0;
         this._atoms = new Set();
         this._termForces = null;
+        this._wholeForces = [];
         this._restraintForces = [];
         this._fx = null;
         this._fy = null;
@@ -146,6 +156,7 @@ export class Switch {
         for (const i of [...held].sort((a, b) => a - b)) if (sim.switches.some(s => s.holds(i))) throw new RangeError(`addSwitch: atom ${i} is held by another active Switch`);
         for (const e of this.blends) if (top._blends.has(e.atom)) throw new RangeError(`addSwitch: atom ${e.atom} has a blend another owner set; clear it first`);
         this._termForces = this._readers(sim);
+        this._wholeForces = [...new Set([...this._termForces.values()].flat())].filter(f => !byTerm(f));
         this._restraintForces = [...new Set(this.restraints.map(e => e.force))];
         this._duration = sim.units.toInternal('time', this.duration);
         this._sim = sim;
@@ -153,16 +164,15 @@ export class Switch {
         try { this._apply(sim, 0); } catch (e) { this._sim = null; this._atoms = new Set(); throw e; }
     }
 
-    // The forces that read each term kind's table, which give one term's energy and forces (termEnergy, applyTerms) for a
-    // step without charges.
+    // The forces that read each term kind's table, whose energy gives the work of a step without charges.
     _readers(sim) {
         const out = new Map(), top = sim.topology;
         for (const e of this.terms) {
             if (!Object.hasOwn(top.tables, e.kind) || out.has(e.kind)) continue;
             const table = top.tables[e.kind], forces = sim.forces.filter(f => f._table === table);
             out.set(e.kind, forces);
-            const f = this.charges.length ? null : forces.find(force => typeof force.termEnergy !== 'function' || typeof force.applyTerms !== 'function');
-            if (f) throw new RangeError(`addSwitch: the ${e.kind} force ${f.constructor.name} gives no single term's energy and forces (termEnergy, applyTerms), so the Switch cannot measure its work`);
+            const f = this.charges.length ? null : forces.find(force => !byTerm(force) && typeof force.potentialEnergy !== 'function');
+            if (f) throw new RangeError(`addSwitch: the ${e.kind} force ${f.constructor.name} has no potentialEnergy, so the Switch cannot measure its work`);
         }
         return out;
     }
@@ -194,15 +204,17 @@ export class Switch {
         const top = sim.topology, store = sim.store, w = SHAPES[this.shape](s), end = s >= 1;
         const mix = (a, b) => (end ? b : a + w * (b - a)), at = e => mix(e.from, e.to);
         const measured = this.charges.length > 0 || (end && this.blends.some(e => e.to === 1));
-        const patched = patch && !measured && !sim._forcesStale && !sim.hooks.postForce.length ? this._before(sim) : null;
+        const whole = measured ? [] : this._wholeForces.filter(f => f.enabled !== false);
+        const patched = patch && !measured && !whole.length && !sim._forcesStale && !sim.hooks.postForce.length ? this._before(sim) : null;
         const tx = top.begin(measured ? { energy: true } : { work: true });
         try {
             let dU = measured ? 0 : -this._local(sim);
+            for (const f of whole) dU -= f.potentialEnergy(store, sim);
             for (const e of this.terms) {
                 const value = at(e), forces = measured ? null : this._termForces.get(e.kind);
                 const t = forces ? top.tables[e.kind].find(e.atoms) : -1, old = t >= 0 ? top.tables[e.kind].weight[t] : 0;
                 tx.setWeight(e.kind, e.atoms, value);
-                if (t >= 0) for (const f of forces) if (f.enabled !== false) {
+                if (t >= 0) for (const f of forces) if (f.enabled !== false && !whole.includes(f)) {
                     dU += (value - old) * f.termEnergy(store, sim, t);
                     if (patched && value !== old) patched.terms.push(f, t, value - old);
                 }
@@ -217,9 +229,10 @@ export class Switch {
                 e.force.set(e.index, values);
             }
             if (end) for (const e of this.blends) {
-                tx.clearBlend(e.atom);
+                if (e.to === 0 || e.to === 1) tx.clearBlend(e.atom);
                 if (e.to === 1) tx.setSpecies(e.atom, e.species, { keepCharge: true });
             }
+            for (const f of whole) dU += f.potentialEnergy(store, sim);
             if (!measured) tx.book(sim.units.toUser('energy', dU + this._local(sim)));
             this.work += tx.commit().dU;
         } catch (e) {

@@ -1,9 +1,10 @@
 const MATCHES = ['reversed', 'centre'];
 
 // Bonded terms of one kind (bonds: arity 2, angles: arity 3 with the vertex in the middle, dihedrals: 4, trigonals: 4
-// with the centre first) as flat typed arrays, with per-atom incidence. Holds type indices and per-term weights (1 unless
-// set; the bonded forces multiply each term's energy and force by it); coefficients live with the force field. match is
-// the rule find() names the same term by.
+// with the centre first) as flat typed arrays, with per-atom incidence in term order, so that a layout restored
+// (insertAt after removeAt) restores the order termsOf and partners list too. Holds type indices and per-term weights
+// (1 unless set; the bonded forces multiply each term's energy and force by it); coefficients live with the force
+// field. match is the rule find() names the same term by.
 export class TermTable {
     constructor({ kind, arity, match = 'reversed' }) {
         if (!Number.isInteger(arity) || arity < 2) throw new RangeError(`TermTable: arity must be an integer of at least 2, got ${arity}`);
@@ -30,17 +31,21 @@ export class TermTable {
         const t = this.count++;
         this.type[t] = type;
         this.weight[t] = weight;
-        for (let k = 0; k < n; k++) { this.atoms[t * n + k] = atoms[k]; this._list(atoms[k]).push(t); }
+        for (let k = 0; k < n; k++) { this.atoms[t * n + k] = atoms[k]; this._link(atoms[k], t); }
         this.version++;
         return t;
     }
 
-    _list(i) { return this._inc[i] ??= []; }
+    _link(i, t) {
+        const l = this._inc[i] ??= [];
+        let at = l.length;
+        while (at > 0 && l[at - 1] > t) at--;
+        l.splice(at, 0, t);
+    }
 
     _unlink(i, t) {
-        const l = this._inc[i], at = l.indexOf(t);
-        l[at] = l[l.length - 1];
-        l.pop();
+        const l = this._inc[i];
+        l.splice(l.indexOf(t), 1);
     }
 
     removeAt(t) {
@@ -50,7 +55,8 @@ export class TermTable {
             for (let k = 0; k < n; k++) {
                 const a = this.atoms[last * n + k];
                 this.atoms[t * n + k] = a;
-                this._inc[a][this._inc[a].indexOf(last)] = t;
+                this._unlink(a, last);
+                this._link(a, t);
             }
             this.type[t] = this.type[last];
             this.weight[t] = this.weight[last];
@@ -66,7 +72,7 @@ export class TermTable {
         for (let k = 0; k < n; k++) this._unlink(this.atoms[t * n + k], t);
         this.type[t] = type;
         this.weight[t] = weight;
-        for (let k = 0; k < n; k++) { this.atoms[t * n + k] = atoms[k]; this._list(atoms[k]).push(t); }
+        for (let k = 0; k < n; k++) { this.atoms[t * n + k] = atoms[k]; this._link(atoms[k], t); }
         return t;
     }
 

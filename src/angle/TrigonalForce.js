@@ -1,11 +1,12 @@
-import { BondedForce } from '../force/BondedForce.js';
+import { BondedForce, runsLoopsOf, ownValue } from '../force/BondedForce.js';
 
 // Planar trigonal terms, E = K |u1 + u2 + u3|^2 with u the unit vectors from the centre i to its ligands, which is
 // 2K sum over ligand pairs of (cos theta + 1/2). Its only minimum is at 120 degree gaps, where it is (K/2) sum (gap -
 // 2 pi/3)^2 to second order, so K is in energy per rad^2; unlike three harmonic angles, it leaves no minimum with the
 // ligands on one side. trigonals: [{ i, j, k, l, K }], or the trigonals of a topology ({ topology }).
 export class TrigonalForce extends BondedForce {
-    weighted = true;
+    get weighted() { return runsLoopsOf(this, TrigonalForce); }
+    set weighted(v) { ownValue(this, 'weighted', v); }
 
     constructor({ trigonals = [], ...topology } = {}) {
         super({ kind: 'trigonal', keys: ['K'], list: trigonals, atoms: ['i', 'j', 'k', 'l'] }, topology);

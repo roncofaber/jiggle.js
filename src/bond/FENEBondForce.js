@@ -1,11 +1,12 @@
-import { BondedForce } from '../force/BondedForce.js';
+import { BondedForce, runsLoopsOf, ownValue } from '../force/BondedForce.js';
 
 // FENE bonds as LAMMPS bond_style fene: E = -K R0^2 / 2 ln(1 - (r/R0)^2) plus a WCA repulsion
 // 4 epsilon [(sigma/r)^12 - (sigma/r)^6] + epsilon for r < 2^(1/6) sigma. bonds: [{ i, j, K, R0, epsilon, sigma }], or
 // the bonds of a topology ({ topology, skipTypes }). As in LAMMPS, a bond stretched to where 1 - (r/R0)^2 < 0.1 is
 // held at 0.1, and one past -3 throws.
 export class FENEBondForce extends BondedForce {
-    weighted = true;
+    get weighted() { return runsLoopsOf(this, FENEBondForce); }
+    set weighted(v) { ownValue(this, 'weighted', v); }
 
     constructor({ bonds = [], ...topology } = {}) {
         super({ kind: 'bond', keys: ['K', 'R0', 'epsilon', 'sigma'], list: bonds, atoms: ['i', 'j'] }, topology);

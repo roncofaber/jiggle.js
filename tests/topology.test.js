@@ -92,7 +92,7 @@ test('a transaction rolls back exactly, also after a command threw', () => {
     top.defineSpecies('B', { mass: 16, q: -0.8 });
     for (let i = 0; i < 6; i++) top.setSpecies(i, 'A');
     const snap = () => ({
-        atoms: [...b.atoms.subarray(0, 2 * b.count)], type: [...b.type.subarray(0, b.count)],
+        atoms: [...b.atoms.subarray(0, 2 * b.count)], type: [...b.type.subarray(0, b.count)], partners: Array.from({ length: 6 }, (_, i) => top.partners(i)),
         levels: Array.from({ length: 36 }, (_, n) => top.special()?.level(Math.floor(n / 6), n % 6) ?? 0),
         species: store.species.slice(0, 6), mass: [...store.mass.subarray(0, 6)], charge: [...store.charge.subarray(0, 6)],
         epoch: sim.ledger.epoch,
@@ -510,6 +510,22 @@ test('a rollback gives lj/sf/coul/dsf back the lists of the state before begin()
     for (const key of ['x', 'y', 'vx', 'vy']) assert.deepEqual([...b.store[key].subarray(0, n)], [...a.store[key].subarray(0, n)], key);
 });
 
+test('a rollback gives a generic pair force with a Verlet list back its list, so the steps after it are bit for bit those of a twin', () => {
+    const make = () => createSystem({
+        box: { width: 30, height: 30 }, timestep: 1, seed: 3, velocity: { temperature: 600, seed: 3 },
+        forceField: { Ar: { mass: 39.95, epsilon: 0.238, sigma: 3.4 } }, atoms: { Ar: 120 }, pair: { style: 'lj/cut', cutoff: 8 }, neighbor: { skin: 1 },
+    });
+    const a = make(), b = make(), n = a.store.count;
+    for (let k = 0; k < 13; k++) { a.step(); b.step(); }
+    const tx = b.topology.begin({ energy: true });
+    tx.setPosition(5, b.store.x[5] + 9, b.store.y[5] + 4);
+    b.computeForces();
+    tx.rollback();
+    b.topology.begin().rollback();
+    for (let k = 0; k < 100; k++) { a.step(); b.step(); }
+    for (const key of ['x', 'y', 'vx', 'vy']) assert.deepEqual([...b.store[key].subarray(0, n)], [...a.store[key].subarray(0, n)], key);
+});
+
 test('a constrained bond added in an energy commit acts at once and keeps conserved flat', () => {
     const sim = createSystem({
         box: { width: 40, height: 40 }, boundary: 'p p', integrator: 'verlet', timestep: 0.5,
@@ -564,11 +580,16 @@ test('a position edit rolls back exactly and dU after it equals a fresh evaluati
     const a = dsfWaters(), b = dsfWaters(), n = a.store.count;
     for (let k = 0; k < 11; k++) { a.step(); b.step(); }
     const snap = () => ['x', 'y', 'vx', 'vy', 'imageX', 'imageY'].map(key => [...b.store[key].subarray(0, n)]);
-    const before = snap(), u0 = b.energy().potential;
+    const before = snap(), u0 = b.energy().potential, s = b.store, L = 25.2, unwrapped = () => [s.x[3] + L * s.imageX[3], s.y[3] + L * s.imageY[3]];
+    const [ux, uy] = unwrapped(), target = [-2.3, 28.1], from = [s.x[3], s.y[3]];
     const tx = b.topology.begin({ energy: true });
-    tx.setPosition(3, -2.3, 28.1);
-    const dU = tx.dU(), moved = { x: b.store.x[3], y: b.store.y[3], ix: b.store.imageX[3], iy: b.store.imageY[3] };
-    assert.ok(moved.x >= 0 && moved.x < 25.2 && moved.y >= 0 && moved.y < 25.2 && moved.ix === -1 && moved.iy === 1, JSON.stringify(moved));
+    tx.setPosition(3, ...target);
+    const dU = tx.dU(), [vx, vy] = unwrapped();
+    assert.ok(s.x[3] >= 0 && s.x[3] < L && s.y[3] >= 0 && s.y[3] < L, `${s.x[3]}, ${s.y[3]}`);
+    [vx - ux, vy - uy].forEach((d, k) => {
+        const turns = (d - (target[k] - from[k])) / L;
+        assert.ok(Math.abs(d) <= L / 2 && Math.abs(turns - Math.round(turns)) < 1e-9, `the unwrapped position moves by the shortest image of the edit, got ${d}`);
+    });
     const fresh = dsfWaters();
     for (const key of ['x', 'y']) fresh.store[key].set(b.store[key].subarray(0, n));
     assert.ok(Math.abs(dU - (fresh.energy().potential - u0)) <= 1e-12 * Math.max(1, Math.abs(dU)), `dU ${dU}`);
@@ -616,21 +637,30 @@ test('setPosition refuses kinematic and electrode atoms', () => {
     cell.topology.setPosition(32, 9, 14);
 });
 
-test('a position edit in an energy transaction leaves the atoms the projection moved inside the box, and rolls back', () => {
-    const sim = createSystem({
-        box: { width: 40, height: 40 }, boundary: 'p p', integrator: 'verlet', timestep: 0.5,
-        forceField: { A: { mass: 12, epsilon: 0.01, sigma: 1 }, bonds: { C: { K: 100, r0: 1.5 } } },
-        atoms: [{ species: 'A', x: 0.1, y: 20 }, { species: 'A', x: 1.5, y: 20 }, { species: 'A', x: 25, y: 20 }],
-        pair: { style: 'lj/cut', cutoff: 8 }, bond: { style: 'harmonic' }, bonds: [['C', 0, 1]], constraints: [{ style: 'shake', bonds: ['C'] }],
-    });
-    const store = sim.store, keys = ['x', 'y', 'vx', 'vy', 'imageX', 'imageY'], snap = () => keys.map(k => [...store[k].subarray(0, 3)]);
-    const before = snap(), tx = sim.topology.begin({ energy: true });
-    tx.setPosition(1, 0.9, 20);
-    tx.dU();
-    assert.equal(store.imageX[0], -1);
-    for (let i = 0; i < 3; i++) assert.ok(store.x[i] >= 0 && store.x[i] < 40, `x[${i}] = ${store.x[i]}`);
-    tx.rollback();
-    assert.deepEqual(snap(), before);
+test('the projection of a position edit keeps the atom where it was put, folds what it moves along periodic axes only, and rolls back', () => {
+    for (const boundary of ['p p', 'f f']) {
+        const sim = createSystem({
+            box: { width: 40, height: 40 }, boundary, integrator: 'verlet', timestep: 0.5, velocity: { temperature: 300, seed: 2 },
+            forceField: { A: { mass: 12, epsilon: 0.01, sigma: 1 }, bonds: { C: { K: 100, r0: 1.5 } } },
+            atoms: [{ species: 'A', x: 0.1, y: 20 }, { species: 'A', x: 1.5, y: 20 }, { species: 'A', x: 25, y: 20 }],
+            pair: { style: 'lj/cut', cutoff: 8 }, bond: { style: 'harmonic' }, bonds: [['C', 0, 1]], constraints: [{ style: 'shake', bonds: ['C'] }],
+        });
+        const store = sim.store, keys = ['x', 'y', 'vx', 'vy', 'imageX', 'imageY'], snap = () => keys.map(k => [...store[k].subarray(0, 3)]);
+        const before = snap(), tx = sim.topology.begin({ energy: true });
+        tx.setPosition(1, 0.9, 20);
+        tx.dU();
+        assert.deepEqual([store.x[1], store.y[1]], [0.9, 20], boundary);
+        if (boundary === 'p p') {
+            assert.equal(store.imageX[0], -1);
+            for (let i = 0; i < 3; i++) assert.ok(store.x[i] >= 0 && store.x[i] < 40, `x[${i}] = ${store.x[i]}`);
+        } else assert.ok(store.x[0] < 0 && Math.sign(store.vx[0]) === Math.sign(before[2][0]), `a wall leaves x[0] = ${store.x[0]} and its velocity to the next step`);
+        tx.rollback();
+        assert.deepEqual(snap(), before);
+        store.fixed[0] = 1;
+        sim.markTopologyStale();
+        sim.topology.edit(t => t.setPosition(1, 3, 20), { energy: true });
+        assert.ok(Math.abs(Math.hypot(...sim.boundary.minImage(store.x[1] - store.x[0], store.y[1] - store.y[0], sim)) - 1.5) < 1e-9, `${boundary}: a set atom joined to a fixed one moves onto the constraint`);
+    }
 });
 
 const blendSystem = style => createSystem({

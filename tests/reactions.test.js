@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Simulation, LJForce, RattleConstraint, VelocityVerletIntegrator, PeriodicBoundary, ReflectiveBoundary, SlabBoundary, RestraintForce, Switch, Reaction, VelocityLimit, LangevinThermostat, NoseHooverChainThermostat, bondBreak, bondCreate, createRng, createSystem } from '../src/index.js';
+import { Simulation, LJForce, HarmonicBondForce, RattleConstraint, VelocityVerletIntegrator, PeriodicBoundary, ReflectiveBoundary, SlabBoundary, RestraintForce, Switch, Reaction, VelocityLimit, LangevinThermostat, NoseHooverChainThermostat, bondBreak, bondCreate, createRng, createSystem } from '../src/index.js';
 import { FORCE_CONV } from '../src/utils/units.js';
 
 function box(boundary, seed) {
@@ -134,6 +134,7 @@ test('a restraint edit inside a transaction is rolled back and committed with it
     const u0 = sim._potentialEnergy(), c0 = sim.energy().conserved;
     const tx = sim.topology.begin({ energy: true });
     r.set(1, { k: 9, r0: 1, w: 0.2 });
+    tx.setPosition(3, 5, 5);
     r.set(0, { point: { x: 2, y: 3 } });
     assert.ok(Math.abs(tx.dU() - (sim._potentialEnergy() - u0)) < 1e-12);
     tx.rollback();
@@ -149,6 +150,16 @@ test('a restraint edit inside a transaction is rolled back and committed with it
     const tx2 = sim.topology.begin(); r.set(0, { k: 5 }); tx2.rollback();
     assert.deepEqual([sim.topology.version, sim.topologyVersion], v);
     assert.ok(!sim.topology.inTransaction);
+});
+
+test('a restrained atom cannot be removed, and removing another renumbers the restraints', () => {
+    const sim = new Simulation({ width: 20, height: 20, boundary: new PeriodicBoundary(), rng: createRng(5) });
+    for (const [x, y] of [[1, 1], [5, 5], [9, 9]]) sim.addParticle({ x, y, mass: 12 });
+    const r = new RestraintForce({ entries: [{ atoms: [0, 2], k: 2, r0: 4 }] });
+    sim.addForce(r);
+    assert.throws(() => sim.removeParticle(2), /^RangeError: RestraintForce: cannot remove atom 2, which has a restraint/);
+    sim.removeParticle(1);
+    assert.deepEqual([r.entries[0].i, r.entries[0].j, sim.store.x[1]], [0, 1, 9]);
 });
 
 const waterDimer = ({ style = 'lj/cut/coul/dsf', timestep = 0.25, temperature = 300, rigid = false } = {}) => {
@@ -286,7 +297,26 @@ test('the work a switch books equals the potential change at fixed positions', (
         assert.equal(full, 2, `${style}: the full potential is evaluated only by the species change at completion`);
         assert.ok(Math.abs(sw.work - du) <= 1e-9 * Math.abs(u0), `${style}: booked ${sw.work}, potential change ${du}`);
         assert.ok(Math.abs(sim.ledger.topology - l0 - du) <= 1e-9 * Math.abs(u0), `${style}: ledger`);
+        assert.deepEqual(sim.topology.blends(), [{ atom: 5, species: 'Hx', w: 0.8 }], `${style}: a blend that ends between 0 and 1 stays`);
     }
+});
+
+test('a switch measures a bonded style that replaces the term loops from its whole energy, and such a style weights only by declaring it', () => {
+    class Whole extends HarmonicBondForce {
+        weighted = true;
+        potentialEnergy(store, sim) { return super.potentialEnergy(store, sim); }
+    }
+    const assigned = new HarmonicBondForce();
+    assigned.weighted = false;
+    assert.deepEqual([new HarmonicBondForce().weighted, new (class extends HarmonicBondForce { applyTerms() {} })().weighted, new Whole().weighted, assigned.weighted], [true, false, true, false]);
+    const sim = waterDimer({ temperature: 0 });
+    sim.removeForce(sim.forces.find(f => f instanceof HarmonicBondForce));
+    sim.addForce(new Whole({ topology: sim.topology }));
+    const u0 = sim.energy().potential, sw = new Switch({ duration: 10, terms: [{ kind: 'bond', atoms: [0, 1], from: 1, to: 0.2 }] });
+    sim.addSwitch(sw);
+    while (sim.switches.length) for (const h of sim.hooks.endOfStep) h(sim);
+    const du = sim.energy().potential - u0;
+    assert.ok(Math.abs(sw.work - du) <= 1e-9 * Math.abs(u0), `booked ${sw.work}, potential change ${du}`);
 });
 
 test('a switch refuses held atoms, foreign blends and an open transaction, and a work transaction only soft edits', () => {
@@ -297,6 +327,7 @@ test('a switch refuses held atoms, foreign blends and an open transaction, and a
     assert.throws(() => sim.addSwitch(new Switch({ duration: 10, charges: [{ atom: 1, from: 0.415, to: 0 }] })), /^RangeError: addSwitch: atom 1 is held by another active Switch/);
     top.setBlend(4, 'Hx', 0.5);
     assert.throws(() => sim.addSwitch(new Switch({ duration: 10, blends: [{ atom: 4, species: 'Hx', from: 0, to: 1 }] })), /^RangeError: addSwitch: atom 4 has a blend another owner set/);
+    assert.throws(() => sim.removeForce(sim.forces.find(f => f.blendCorrection && f.blendsSpecies !== false)), /^RangeError: removeForce: the \w+ is the only force that blends species/);
     const tx = top.begin();
     assert.throws(() => sim.addSwitch(new Switch({ duration: 10, blends: [{ atom: 5, species: 'Hx', from: 0, to: 1 }] })), /^RangeError: addSwitch: a topology transaction is open/);
     assert.throws(() => tx.book(1), /^RangeError: topology\.book: needs a transaction begun with \{ work: true \}/);
@@ -392,13 +423,24 @@ test('choose all applies each atom once per round', () => {
     assert.deepEqual(r.stats, { attempts: 5, accepted: 5, rejected: 0, dU: null });
 
     const twice = chain(), late = new Reaction({
-        choose: 'all', candidates: () => [[0, 1], [2, 3]],
-        apply: (tx, [i, j], s) => { tx.addBond('AA', i, j); if (i === 2 && s.topology.has('bond', 0, 1)) tx.setVelocity(1, 0, 0); },
+        choose: 'all', candidates: () => [[0, 1], [2, 3], [3, 4], [5, 6], [6, 7]],
+        apply: (tx, [i, j], s) => {
+            tx.addBond('AA', i, j);
+            if (i === 2 && s.topology.has('bond', 0, 1)) tx.setVelocity(1, 0, 0);
+            if (i === 5) tx.setVelocity(5, s.topology.has('bond', 0, 1) ? 1 : 0, 0);
+        },
     });
     twice.store.vx[1] = 0.3;
     twice.addReaction(late);
     for (const h of twice.hooks.endOfStep) h(twice);
-    assert.deepEqual([twice.topology.has('bond', 0, 1), twice.topology.has('bond', 2, 3), twice.store.vx[1], late.stats.attempts], [true, false, 0.3, 1], 'a second run that edits an atom of an earlier accepted candidate drops the candidate');
+    const bonds = [[0, 1], [2, 3], [3, 4], [5, 6], [6, 7]].map(([i, j]) => twice.topology.has('bond', i, j));
+    assert.deepEqual([bonds, twice.store.vx[1], twice.store.vx[5], late.stats.attempts], [[true, false, true, false, true], 0.3, 0, 3],
+        'a second run that edits an atom of an earlier accepted candidate, or leaves its own otherwise, drops the candidate, and the candidates its atoms kept out are tried');
+
+    let calls = 0;
+    const drifting = chain();
+    drifting.addReaction(new Reaction({ candidates: () => [[0, 1]], apply: tx => tx.setVelocity(0, ++calls, 0) }));
+    assert.throws(() => drifting.step(), /^RangeError: Reaction: apply left atoms 0 otherwise when applied again than at first/);
 });
 
 test('an accepted reaction stabilizes the atoms it edited, and reactions skip atoms a Switch or a stabilization holds', () => {

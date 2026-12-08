@@ -1,9 +1,10 @@
-import { BondedForce } from '../force/BondedForce.js';
+import { BondedForce, runsLoopsOf, ownValue } from '../force/BondedForce.js';
 
 // Harmonic angles, E = K (theta - theta0)^2 as LAMMPS angle_style harmonic, j the vertex. angles: [{ i, j, k, K,
 // theta0 }] with theta0 in radians, or the angles of a topology ({ topology }), whose theta0 is in degrees.
 export class HarmonicAngleForce extends BondedForce {
-    weighted = true;
+    get weighted() { return runsLoopsOf(this, HarmonicAngleForce); }
+    set weighted(v) { ownValue(this, 'weighted', v); }
 
     constructor({ angles = [], ...topology } = {}) {
         super({ kind: 'angle', keys: ['K', 'theta0'], list: angles, atoms: ['i', 'j', 'k'], fromTopology: { theta0: deg => deg * Math.PI / 180 } }, topology);

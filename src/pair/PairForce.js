@@ -104,7 +104,35 @@ export class PairForce extends Force {
         return false;
     }
 
+    // A Verlet list rebuilt inside a topology transaction leaves the list of the state before it aside, and a rollback
+    // takes it up again, so the steps after it are those of a simulation that never began the transaction. A list kept
+    // is valid whatever its age: the evaluation checks each atom's distance from where the list saw it.
+    _keepAside(top) {
+        const a = this._aside ??= { pi: null, pj: null, ref: null, kept: false };
+        if (!top?._tx || a.kept) return;
+        this._trade(a);
+        a.tx = top._txCount;
+        a.kept = true;
+    }
+
+    _transactionClosed(id, rolledBack) {
+        const a = this._aside;
+        if (!a?.kept || a.tx !== id) return;
+        if (rolledBack) {
+            const stale = this._stale;
+            this._trade(a);
+            this._stale ||= stale;
+        }
+        a.kept = false;
+    }
+
+    _trade(a) {
+        for (const k of ['_pi', '_pj', '_ref']) { const v = this[k]; this[k] = a[k.slice(1)]; a[k.slice(1)] = v; }
+        for (const k of ['_pairs', '_stale', '_lastN', '_lastW', '_lastH', '_lastSkin', '_lastRadius']) { const v = this[k]; this[k] = a[k] ?? (k === '_stale' ? true : v); a[k] = v; }
+    }
+
     _buildPairs(store, sim, periodic) {
+        this._keepAside(sim.topology);
         const { x, y, count } = store;
         const bc   = sim.boundary;
         const rl   = this._radius + this.skin;

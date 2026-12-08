@@ -1,9 +1,10 @@
-import { BondedForce } from '../force/BondedForce.js';
+import { BondedForce, runsLoopsOf, ownValue } from '../force/BondedForce.js';
 
 // Harmonic bonds, E = K (r - r0)^2 as LAMMPS bond_style harmonic (K holds the 1/2). bonds: [{ i, j, K, r0 }], or the
 // bonds of a topology ({ topology, skipTypes }).
 export class HarmonicBondForce extends BondedForce {
-    weighted = true;
+    get weighted() { return runsLoopsOf(this, HarmonicBondForce); }
+    set weighted(v) { ownValue(this, 'weighted', v); }
 
     constructor({ bonds = [], ...topology } = {}) {
         super({ kind: 'bond', keys: ['K', 'r0'], list: bonds, atoms: ['i', 'j'] }, topology);

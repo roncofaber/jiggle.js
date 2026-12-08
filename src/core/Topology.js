@@ -134,6 +134,8 @@ export class Topology {
 
     has(kind, a, b, c, d) {
         const atoms = this._find[kind];
+        if (!Object.hasOwn(this.tables, kind)) throw new RangeError(`topology.has: kind must be ${Object.keys(this.tables).map(k => `'${k}'`).join(', ')}, got ${JSON.stringify(kind)}`);
+        if (arguments.length - 1 !== this.tables[kind].arity) throw new RangeError(`topology.has: a ${kind} has ${this.tables[kind].arity} atoms, got ${arguments.length - 1}`);
         if (!atoms) return this.tables[kind].find([a, b, c, d]) >= 0;
         atoms[0] = a; atoms[1] = b;
         if (atoms.length > 2) atoms[2] = c;
@@ -460,6 +462,8 @@ class Transaction {
         this._open = true;
         this._atomsChanged = false;
         this._touched = [];
+        this._placed = [];
+        this._id = topology._txCount;
         // Solvers of charges the other forces read (ConstantPotential): forces with resolve(store, sim) and gold.
         this._solvers = sim.forces.filter(f => typeof f.resolve === 'function' && f.enabled !== false);
         this._electrodes = this._solvers.map(s => ({ charge: this._gold(s, new Float64Array(s.gold.length)), field: s.field?.field }));
@@ -682,8 +686,11 @@ class Transaction {
         this._changed(true);
     }
 
-    // Moves atom i to (x, y) in the units style, folded by the boundary as a step folds a position (which also keeps
-    // the image counters, and reflects the velocity where the boundary does). Rigid members move with their body.
+    // Moves atom i to (x, y) in the units style, folded by the boundary as a step folds a position (reflecting the
+    // velocity where the boundary does). Along a periodic axis the image counters take the shortest displacement from
+    // the old position, so a hop across the seam keeps the unwrapped trajectory continuous whether the target is given
+    // folded or not. An energy transaction's constraint projection leaves the atom where it was put. Rigid members move
+    // with their body.
     setPosition(i, x, y) {
         const where = this._where('setPosition'), top = this._top, sim = top.sim, store = sim.store;
         this._atoms(where, [i]);
@@ -691,13 +698,19 @@ class Transaction {
         if (store.kinematic[i]) throw new RangeError(`${where}: atom ${i} is moved by a KinematicSite; set the site's target instead`);
         if (this._solvers.some(s => s.gold.includes(i))) throw new RangeError(`${where}: atom ${i} is an electrode atom of a ConstantPotential, whose charges are solved for its position`);
         if (!Number.isFinite(x) || !Number.isFinite(y)) throw new RangeError(`${where}: x and y must be finite numbers, got ${x}, ${y}`);
-        const restore = this._keep([i]);
+        const restore = this._keep([i]), x0 = store.x[i], y0 = store.y[i], ix = store.imageX[i], iy = store.imageY[i];
         store.x[i] = sim.units.toInternal('length', x);
         store.y[i] = sim.units.toInternal('length', y);
         const boundary = sim.boundary;
         if (boundary && !boundary.contains(store.x[i], store.y[i], sim)) boundary.applyPosition(store, i, sim);
+        if (boundary?.periodicX || boundary?.periodicY) {
+            const [dx, dy] = boundary.minImage(store.x[i] - x0, store.y[i] - y0, sim);
+            if (boundary.periodicX) store.imageX[i] = ix + Math.round((x0 + dx - store.x[i]) / sim.width);
+            if (boundary.periodicY) store.imageY[i] = iy + Math.round((y0 + dy - store.y[i]) / sim.height);
+        }
         this._undo.push(restore);
         this._touched.push(i);
+        this._placed.push(i);
         top._posKey = top._speciesKey = ++top._clock;
         sim._forcesStale = true;
     }
@@ -901,7 +914,7 @@ class Transaction {
     rollback(...args) {
         const where = this._where('rollback');
         this._noArguments(where, args);
-        this._close();
+        this._close(true);
         for (let k = this._undo.length - 1; k >= 0; k--) this._undo[k]();
         for (let k = this._hooks.length - 1; k >= 0; k--) this._hooks[k]();
         const top = this._top, sim = top.sim, invalidated = this._restoreElectrodes();
@@ -929,24 +942,55 @@ class Transaction {
         if (args.length) throw new RangeError(`${where}: takes no arguments; ask for the energy change with begin({ energy: true }), then tx.dU() or tx.commit()`);
     }
 
+    // The atoms setPosition put are held in the position pass as fixed atoms are (RattleConstraint gives them no share
+    // of a correction), but where a constraint joins one to another set or fixed atom, which it could then not satisfy,
+    // the set atoms take their mass-weighted share. The velocities are then projected from where they were, every atom
+    // taking its mass-weighted share. An atom the projection moves out of the box is folded along the periodic axes
+    // only, its velocity kept: a wall would reflect it as a step's drift does and flip its velocity, which the next
+    // step's wall does anyway.
     _project() {
         const sim = this._top.sim, holonomic = sim._holonomic();
         if (!holonomic.length) return;
         const store = sim.store, keys = ['x', 'y', 'vx', 'vy', 'imageX', 'imageY'], kept = keys.map(k => store[k].slice(0, store.count));
         const put = () => keys.forEach((k, n) => store[k].set(kept[n]));
-        try { jointly(holonomic, c => c.project(sim)); } catch (e) { put(); throw e; }
+        const pinned = this._pins(holonomic), fixed = store.fixed;
+        try {
+            if (!pinned.length) jointly(holonomic, c => c.project(sim));
+            else {
+                for (const i of pinned) fixed[i] = 1;
+                try { jointly(holonomic, c => c.project(sim)); } finally { for (const i of pinned) fixed[i] = 0; }
+                store.vx.set(kept[2]); store.vy.set(kept[3]);
+                jointly(holonomic, c => c.velocities(sim));
+            }
+        } catch (e) { put(); throw e; }
         if (keys.every((k, n) => kept[n].every((v, i) => store[k][i] === v))) return;
-        const { x, y, count } = store, boundary = sim.boundary;
-        for (let i = 0; i < count; i++) {
-            if ((x[i] !== kept[0][i] || y[i] !== kept[1][i]) && boundary && !boundary.contains(x[i], y[i], sim)) boundary.applyPosition(store, i, sim);
+        const { x, y, vx, vy, count } = store, boundary = sim.boundary, px = !!boundary?.periodicX, py = !!boundary?.periodicY;
+        if (px || py) for (let i = 0; i < count; i++) {
+            if ((x[i] === kept[0][i] && y[i] === kept[1][i]) || boundary.contains(x[i], y[i], sim)) continue;
+            const xi = x[i], yi = y[i], vxi = vx[i], vyi = vy[i];
+            boundary.applyPosition(store, i, sim);
+            vx[i] = vxi; vy[i] = vyi;
+            if (!px) x[i] = xi;
+            if (!py) y[i] = yi;
         }
         sim._forcesStale = true;
         this._undo.push(put);
     }
 
-    _close() {
+    // The free atoms setPosition put, less those a constraint's pairs join to another of them or to a fixed atom.
+    _pins(holonomic) {
+        if (!this._placed.length) return [];
+        const fixed = this._top.sim.store.fixed, placed = new Set(this._placed.filter(i => !fixed[i])), shared = new Set();
+        const held = a => placed.has(a) || fixed[a];
+        for (const c of holonomic) if (Array.isArray(c.pairs)) for (const [i, j] of c.pairs) if (held(i) && held(j)) { shared.add(i); shared.add(j); }
+        return [...placed].filter(i => !shared.has(i));
+    }
+
+    // Forces that keep state aside for the transaction (PairForce's Verlet list) hear how it ended.
+    _close(rolledBack = false) {
         this._open = false;
         this._top._tx = null;
+        for (const f of this._top.sim.forces) f._transactionClosed?.(this._id, rolledBack);
     }
 
     // A solver that ran while the transaction was open (begin({ energy: true }) solves them) gets back the state it had

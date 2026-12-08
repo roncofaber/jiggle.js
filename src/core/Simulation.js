@@ -396,6 +396,10 @@ export class Simulation {
     }
 
     removeForce(force) {
+        const blends = (f => typeof f.blendCorrection === 'function' && f.blendsSpecies !== false);
+        if (this.forces.includes(force) && blends(force) && this.topology?._blendCount && !this.forces.some(f => f !== force && blends(f))) {
+            throw new RangeError(`removeForce: the ${force.constructor.name} is the only force that blends species, and atoms still have blends (topology.setBlend); clear them first`);
+        }
         this.forces = this.forces.filter(f => f !== force);
         this._markForcesStale();
         return this;
