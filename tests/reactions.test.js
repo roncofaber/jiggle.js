@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Simulation, PeriodicBoundary, ReflectiveBoundary, SlabBoundary, RestraintForce, createRng, createSystem } from '../src/index.js';
+import { Simulation, PeriodicBoundary, ReflectiveBoundary, SlabBoundary, RestraintForce, Switch, createRng, createSystem } from '../src/index.js';
 
 function box(boundary, seed) {
     const sim = new Simulation({ width: 40, height: 30, boundary, rng: createRng(seed) });
@@ -148,4 +148,113 @@ test('a restraint edit inside a transaction is rolled back and committed with it
     const tx2 = sim.topology.begin(); r.set(0, { k: 5 }); tx2.rollback();
     assert.deepEqual([sim.topology.version, sim.topologyVersion], v);
     assert.ok(!sim.topology.inTransaction);
+});
+
+const waterDimer = ({ style = 'lj/cut/coul/dsf', timestep = 0.25, temperature = 300 } = {}) => {
+    const h = (ox, oy, deg) => ({ species: 'Hw', x: ox + 0.9572 * Math.cos(deg * Math.PI / 180), y: oy + 0.9572 * Math.sin(deg * Math.PI / 180) });
+    return createSystem({
+        box: { width: 30, height: 30 }, integrator: 'verlet', timestep, seed: 3,
+        pair: { style, cutoff: 9 }, special: { lj: [0, 0, 0], coul: [0, 0, 0] },
+        forceField: {
+            Ow: { mass: 15.9994, q: -0.83, epsilon: 0.102, sigma: 3.188 },
+            Hw: { mass: 1.008, q: 0.415, epsilon: 0.01, sigma: 1 },
+            Hx: { mass: 2.016, q: 0.415, epsilon: 0.05, sigma: 1.6 },
+            bonds: { OH: { K: 450, r0: 0.9572 } }, angles: { HOH: { K: 55, theta0: 104.52 } },
+        },
+        atoms: [{ species: 'Ow', x: 12, y: 15 }, h(12, 15, 0), h(12, 15, 104.52), { species: 'Ow', x: 14.9, y: 15 }, h(14.9, 15, 52.26), h(14.9, 15, -52.26)],
+        bond: { style: 'harmonic' }, angle: { style: 'harmonic' },
+        bonds: [['OH', 0, 1], ['OH', 0, 2], ['OH', 3, 4], ['OH', 3, 5]], angles: [['HOH', 1, 0, 2], ['HOH', 4, 3, 5]],
+        ...(temperature && { velocity: { temperature } }),
+    });
+};
+
+test('conserved stays flat across a switch in NVE', () => {
+    const drift = withSwitch => {
+        const sim = waterDimer(), c0 = sim.energy().conserved;
+        if (withSwitch) sim.addSwitch(new Switch({ duration: 100, terms: [{ kind: 'bond', atoms: [0, 1], from: 1, to: 0 }], blends: [{ atom: 1, species: 'Hx', from: 0, to: 1 }] }));
+        let worst = 0;
+        for (let n = 0; n < 600; n++) {
+            sim.step();
+            worst = Math.max(worst, Math.abs(sim.energy().conserved - c0));
+        }
+        if (withSwitch) assert.deepEqual([sim.switches.length, sim.store.species[1], sim.topology.blends().length, sim.topology.tables.bond.weight[0]], [0, 'Hx', 0, 0]);
+        return worst;
+    };
+    const base = drift(false), switched = drift(true);
+    assert.ok(switched < 2 * base, `conserved drifted ${switched} across the switch against ${base} without it`);
+});
+
+test('a finished switch leaves the same state as instant edits', () => {
+    const build = () => {
+        const sim = waterDimer({ timestep: 0.5 });
+        sim.addForce(new RestraintForce({ entries: [{ atoms: [1, 3], k: 0, r0: 2 }] }));
+        return sim;
+    };
+    const sim = build(), restraint = sim.forces.at(-1);
+    let done = 0;
+    sim.addSwitch(new Switch({
+        duration: 40, shape: 'linear', onDone: s => { done++; assert.equal(s, sim); },
+        terms: [{ kind: 'bond', atoms: [0, 1], from: 1, to: 0 }, { kind: 'angle', atoms: [4, 3, 5], from: 1, to: 0.5 }],
+        charges: [{ atom: 1, from: 0.415, to: 0.2 }, { atom: 3, from: -0.83, to: -0.615 }],
+        blends: [{ atom: 1, species: 'Hx', from: 0, to: 1 }, { atom: 4, species: 'Hx', from: 0.3, to: 0 }],
+        restraints: [{ force: restraint, index: 0, from: { k: 0, r0: 2 }, to: { k: 5, r0: 1.5 } }],
+    }));
+    for (let n = 0; n < 80 && sim.switches.length; n++) sim.step();
+    assert.deepEqual([done, sim.switches.length, sim.hooks.endOfStep.length], [1, 0, 0]);
+    const twin = build(), s = sim.store, t = twin.store;
+    for (const k of ['x', 'y', 'vx', 'vy']) t[k].set(s[k].subarray(0, s.count));
+    twin.topology.edit(tx => {
+        tx.setWeight('bond', [0, 1], 0);
+        tx.setWeight('angle', [4, 3, 5], 0.5);
+        tx.setSpecies(1, 'Hx');
+        tx.setCharge(1, 0.2);
+        tx.setCharge(3, -0.615);
+        twin.forces.at(-1).set(0, { k: 5, r0: 1.5 });
+    });
+    const state = x => [[...x.store.species.slice(0, 6)], [...x.store.charge.subarray(0, 6)], [...x.store.mass.subarray(0, 6)],
+        [...x.topology.tables.bond.weight.subarray(0, 4)], [...x.topology.tables.angle.weight.subarray(0, 2)], x.topology.blends()];
+    assert.deepEqual(state(sim), state(twin));
+    const u = sim.energy().potential, v = twin.energy().potential;
+    assert.ok(Math.abs(u - v) <= 1e-12 * Math.abs(v), `${u} vs ${v}`);
+});
+
+test('the work a switch books equals the potential change at fixed positions', () => {
+    for (const style of ['lj/cut/coul/dsf', 'lj/sf/coul/dsf']) {
+        const sim = waterDimer({ style, temperature: 0 });
+        sim.addForce(new RestraintForce({ entries: [{ atom: 2, point: { x: 10, y: 17 }, k: 1, r0: 0.5 }] }));
+        const u0 = sim.energy().potential, l0 = sim.ledger.topology, sw = new Switch({
+            duration: 10,
+            terms: [{ kind: 'bond', atoms: [0, 1], from: 1, to: 0.2 }, { kind: 'angle', atoms: [1, 0, 2], from: 0.7, to: 0 }],
+            blends: [{ atom: 1, species: 'Hx', from: 0, to: 1 }, { atom: 5, species: 'Hx', from: 0.1, to: 0.8 }],
+            restraints: [{ force: sim.forces.at(-1), index: 0, from: { k: 1, point: { x: 10, y: 17 } }, to: { k: 6, point: { x: 11, y: 16 } } }],
+        });
+        sim.addSwitch(sw);
+        const potential = sim._potentialEnergy.bind(sim);
+        let full = 0;
+        sim._potentialEnergy = () => { full++; return potential(); };
+        while (sim.switches.length) for (const h of sim.hooks.endOfStep) h(sim);
+        sim._potentialEnergy = potential;
+        const du = sim.energy().potential - u0;
+        assert.equal(full, 2, `${style}: the full potential is evaluated only by the species change at completion`);
+        assert.ok(Math.abs(sw.work - du) <= 1e-9 * Math.abs(u0), `${style}: booked ${sw.work}, potential change ${du}`);
+        assert.ok(Math.abs(sim.ledger.topology - l0 - du) <= 1e-9 * Math.abs(u0), `${style}: ledger`);
+    }
+});
+
+test('a switch refuses held atoms, foreign blends and an open transaction, and a work transaction only soft edits', () => {
+    const sim = waterDimer(), top = sim.topology;
+    sim.addSwitch(new Switch({ duration: 10, terms: [{ kind: 'bond', atoms: [0, 1], from: 1, to: 0 }] }));
+    assert.throws(() => sim.addSwitch(new Switch({ duration: 10, charges: [{ atom: 1, from: 0.415, to: 0 }] })), /^RangeError: addSwitch: atom 1 is held by another active Switch/);
+    top.setBlend(4, 'Hx', 0.5);
+    assert.throws(() => sim.addSwitch(new Switch({ duration: 10, blends: [{ atom: 4, species: 'Hx', from: 0, to: 1 }] })), /^RangeError: addSwitch: atom 4 has a blend another owner set/);
+    const tx = top.begin();
+    assert.throws(() => sim.addSwitch(new Switch({ duration: 10, blends: [{ atom: 5, species: 'Hx', from: 0, to: 1 }] })), /^RangeError: addSwitch: a topology transaction is open/);
+    assert.throws(() => tx.book(1), /^RangeError: topology\.book: needs a transaction begun with \{ work: true \}/);
+    tx.rollback();
+    const epoch = sim.ledger.epoch, l0 = sim.ledger.topology, work = top.begin({ work: true });
+    assert.throws(() => work.setCharge(5, 0), /^RangeError: topology\.setCharge: a transaction begun with \{ work: true \} takes only/);
+    work.setWeight('bond', [3, 4], 0.5);
+    work.book(2);
+    assert.deepEqual(work.commit(), { dU: 2 });
+    assert.deepEqual([sim.ledger.epoch, sim.ledger.topology - l0], [epoch, 2]);
 });

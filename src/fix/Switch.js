@@ -1,0 +1,226 @@
+import { rejectUnknown } from '../utils/validate.js';
+import { RestraintForce } from './RestraintForce.js';
+
+const SHAPES = { linear: s => s, smooth: s => s * s * (3 - 2 * s) };
+const RESTRAINT_KEYS = ['point', 'k', 'r0', 'w'];
+
+const finite = (where, name, v) => {
+    if (!Number.isFinite(v)) throw new RangeError(`${where}: ${name} must be a finite number, got ${v}`);
+    return v;
+};
+const fraction = (where, name, v) => {
+    if (typeof v !== 'number' || !(v >= 0 && v <= 1)) throw new RangeError(`${where}: ${name} must be a number from 0 to 1, got ${v}`);
+    return v;
+};
+const atom = (where, name, v) => {
+    if (!Number.isInteger(v) || v < 0) throw new RangeError(`${where}: ${name} must be an atom index, got ${v}`);
+    return v;
+};
+const list = (where, v) => {
+    if (!Array.isArray(v)) throw new TypeError(`${where}: must be an array`);
+    return v;
+};
+const entry = (where, e, keys) => {
+    if (!e || typeof e !== 'object') throw new TypeError(`${where}: must be { ${keys.join(', ')} }`);
+    rejectUnknown(where, e, keys);
+    return e;
+};
+
+// A schedule that ramps bonded term weights, charges, pair blends and restraint parameters over duration (time in the
+// units style), as LAMMPS fix adapt; sim.addSwitch(sw) starts it. At each step's end w = shape(t / duration) sets every
+// quantity to from + w (to - from) in one topology transaction, and the energy change at fixed positions goes to the
+// ledger's topology term, so conserved stays flat. Without charges the change is measured from the terms, blends and
+// restraints alone and booked ({ work: true }); a charge moves Coulomb, k-space and constant-potential energies, so a
+// step that sets charges, and the completion when it changes a species, is measured by an energy transaction. At the
+// end the blends are cleared, an atom blended to 1 takes its blend species (keeping its charge), the Switch removes
+// itself and onDone(sim) runs.
+export class Switch {
+    constructor(options = {}) {
+        rejectUnknown('Switch', options, ['duration', 'shape', 'terms', 'charges', 'blends', 'restraints', 'onDone']);
+        const { duration, shape = 'smooth', terms = [], charges = [], blends = [], restraints = [], onDone = null } = options;
+        if (!Number.isFinite(duration) || duration <= 0) throw new RangeError(`Switch: duration must be a positive number, got ${duration}`);
+        if (!Object.hasOwn(SHAPES, shape)) throw new RangeError(`Switch: shape must be 'linear' or 'smooth', got ${JSON.stringify(shape)}`);
+        if (onDone !== null && typeof onDone !== 'function') throw new TypeError('Switch: onDone must be a function');
+        this.duration = duration;
+        this.shape = shape;
+        this.onDone = onDone;
+        this.terms = list('Switch terms', terms).map((e, n) => {
+            const where = `Switch terms[${n}]`;
+            entry(where, e, ['kind', 'atoms', 'from', 'to']);
+            if (!Array.isArray(e.atoms)) throw new TypeError(`${where}: atoms must be an array of atom indices`);
+            return { kind: e.kind, atoms: e.atoms.map((a, k) => atom(where, `atoms[${k}]`, a)), from: fraction(where, 'from', e.from), to: fraction(where, 'to', e.to) };
+        });
+        this.charges = list('Switch charges', charges).map((e, n) => {
+            const where = `Switch charges[${n}]`;
+            entry(where, e, ['atom', 'from', 'to']);
+            return { atom: atom(where, 'atom', e.atom), from: finite(where, 'from', e.from), to: finite(where, 'to', e.to) };
+        });
+        this.blends = list('Switch blends', blends).map((e, n) => {
+            const where = `Switch blends[${n}]`;
+            entry(where, e, ['atom', 'species', 'from', 'to']);
+            if (typeof e.species !== 'string') throw new TypeError(`${where}: species must be a species name`);
+            return { atom: atom(where, 'atom', e.atom), species: e.species, from: fraction(where, 'from', e.from), to: fraction(where, 'to', e.to) };
+        });
+        this.restraints = list('Switch restraints', restraints).map((e, n) => Switch._restraint(`Switch restraints[${n}]`, e));
+        this._unique();
+        this.progress = 0;
+        this.done = false;
+        this.work = 0;
+        this._sim = null;
+        this._elapsed = 0;
+        this._duration = 0;
+        this._atoms = new Set();
+        this._termForces = null;
+        this._restraintForces = [];
+        this._hook = sim => this._step(sim);
+    }
+
+    static _restraint(where, e) {
+        entry(where, e, ['force', 'index', 'from', 'to']);
+        if (!(e.force instanceof RestraintForce)) throw new TypeError(`${where}: force must be a RestraintForce`);
+        if (!Number.isInteger(e.index) || e.index < 0) throw new RangeError(`${where}: index must be an entry index, got ${e.index}`);
+        const values = (side, v) => {
+            entry(`${where} ${side}`, v, RESTRAINT_KEYS);
+            const out = {};
+            for (const key of ['k', 'r0', 'w']) if (v[key] !== undefined) out[key] = finite(`${where} ${side}`, key, v[key]);
+            if (v.point !== undefined) {
+                if (!v.point || typeof v.point !== 'object') throw new TypeError(`${where} ${side}: point must be { x, y }`);
+                out.point = { x: finite(`${where} ${side}`, 'point.x', v.point.x), y: finite(`${where} ${side}`, 'point.y', v.point.y) };
+            }
+            return out;
+        };
+        const from = values('from', e.from), to = values('to', e.to), keys = Object.keys(from).sort();
+        if (keys.join() !== Object.keys(to).sort().join()) throw new RangeError(`${where}: from and to must set the same values, got ${keys.join(', ') || 'none'} and ${Object.keys(to).sort().join(', ') || 'none'}`);
+        return { force: e.force, index: e.index, from, to };
+    }
+
+    // Two entries setting one quantity would fight over it.
+    _unique() {
+        const seen = new Set(), once = (key, what) => {
+            if (seen.has(key)) throw new RangeError(`Switch: ${what} is set by two entries`);
+            seen.add(key);
+        };
+        this.terms.forEach(e => once(`${e.kind} ${[...e.atoms].sort((a, b) => a - b)}`, `${e.kind} ${e.atoms.join('-')}`));
+        this.charges.forEach(e => once(`q ${e.atom}`, `the charge of atom ${e.atom}`));
+        this.blends.forEach(e => once(`blend ${e.atom}`, `the blend of atom ${e.atom}`));
+        const forces = [];
+        this.restraints.forEach(e => {
+            if (!forces.includes(e.force)) forces.push(e.force);
+            once(`restraint ${forces.indexOf(e.force)} ${e.index}`, `restraint entry ${e.index}`);
+        });
+    }
+
+    // Whether the Switch, while it runs, holds atom i (an atom of one of its entries); a reaction leaves such atoms alone.
+    holds(i) { return this._atoms.has(i); }
+
+    // The atoms it holds, in index order.
+    get atoms() { return [...this._atoms].sort((a, b) => a - b); }
+
+    // sim.addSwitch: validates against the simulation, then sets the start values (w = 0) with their work booked.
+    _start(sim) {
+        if (this._sim || this.done) throw new RangeError('addSwitch: the Switch has been added to a simulation already');
+        const top = sim.topology, held = new Set();
+        for (const e of this.terms) e.atoms.forEach(a => held.add(a));
+        for (const e of [...this.charges, ...this.blends]) held.add(e.atom);
+        for (const e of this.restraints) {
+            if (!sim.forces.includes(e.force)) throw new RangeError('addSwitch: a restraint entry\'s RestraintForce is not added to the simulation');
+            const r = e.force.entries[e.index];
+            if (!r) throw new RangeError(`addSwitch: the RestraintForce has no entry ${e.index}; it has ${e.force.entries.length}`);
+            held.add(r.i);
+            if (r.j >= 0) held.add(r.j);
+        }
+        for (const i of [...held].sort((a, b) => a - b)) if (sim.switches.some(s => s.holds(i))) throw new RangeError(`addSwitch: atom ${i} is held by another active Switch`);
+        for (const e of this.blends) if (top._blends.has(e.atom)) throw new RangeError(`addSwitch: atom ${e.atom} has a blend another owner set; clear it first`);
+        this._termForces = this._readers(sim);
+        this._restraintForces = [...new Set(this.restraints.map(e => e.force))];
+        this._duration = sim.units.toInternal('time', this.duration);
+        this._sim = sim;
+        this._atoms = held;
+        try { this._apply(sim, 0); } catch (e) { this._sim = null; this._atoms = new Set(); throw e; }
+    }
+
+    // The forces that read each term kind's table, which give one term's energy (termEnergy) for a step without charges.
+    _readers(sim) {
+        const out = new Map(), top = sim.topology;
+        for (const e of this.terms) {
+            if (!Object.hasOwn(top.tables, e.kind) || out.has(e.kind)) continue;
+            const table = top.tables[e.kind], forces = sim.forces.filter(f => f._table === table);
+            out.set(e.kind, forces);
+            const f = this.charges.length ? null : forces.find(force => typeof force.termEnergy !== 'function');
+            if (f) throw new RangeError(`addSwitch: the ${e.kind} force ${f.constructor.name} gives no single term's energy (termEnergy), so the Switch cannot measure its work`);
+        }
+        return out;
+    }
+
+    _step(sim) {
+        if (sim.topology.inTransaction) throw new RangeError('Switch: a topology transaction is open at the end of a step; commit or roll it back before stepping');
+        const elapsed = this._elapsed + sim.dt;
+        // Within rounding of the duration, so that a duration a whole number of steps long takes that many.
+        this._apply(sim, elapsed >= this._duration * (1 - 1e-12) ? 1 : elapsed / this._duration);
+        this._elapsed = elapsed;
+        if (this.done) {
+            sim._endSwitch(this);
+            this.onDone?.(sim);
+        }
+    }
+
+    // Sets every quantity to its value at progress s, and at s = 1 completes, in one transaction.
+    _apply(sim, s) {
+        const top = sim.topology, store = sim.store, w = SHAPES[this.shape](s), end = s >= 1;
+        const mix = (a, b) => (end ? b : a + w * (b - a)), at = e => mix(e.from, e.to);
+        const measured = this.charges.length > 0 || (end && this.blends.some(e => e.to === 1));
+        const tx = top.begin(measured ? { energy: true } : { work: true });
+        try {
+            let dU = measured ? 0 : -this._local(sim);
+            for (const e of this.terms) {
+                const value = at(e), forces = measured ? null : this._termForces.get(e.kind);
+                const t = forces ? top.tables[e.kind].find(e.atoms) : -1, old = t >= 0 ? top.tables[e.kind].weight[t] : 0;
+                tx.setWeight(e.kind, e.atoms, value);
+                if (t >= 0) for (const f of forces) if (f.enabled !== false) dU += (value - old) * f.termEnergy(store, sim, t);
+            }
+            for (const e of this.charges) tx.setCharge(e.atom, at(e));
+            for (const e of this.blends) tx.setBlend(e.atom, e.species, at(e));
+            for (const e of this.restraints) {
+                const { from, to } = e, values = {};
+                for (const key of Object.keys(from)) {
+                    values[key] = key === 'point' ? { x: mix(from.point.x, to.point.x), y: mix(from.point.y, to.point.y) } : mix(from[key], to[key]);
+                }
+                e.force.set(e.index, values);
+            }
+            if (end) for (const e of this.blends) {
+                tx.clearBlend(e.atom);
+                if (e.to === 1) tx.setSpecies(e.atom, e.species, { keepCharge: true });
+            }
+            if (!measured) tx.book(sim.units.toUser('energy', dU + this._local(sim)));
+            this.work += tx.commit().dU;
+        } catch (e) {
+            if (top.inTransaction) tx.rollback();
+            throw e;
+        }
+        this.progress = s;
+        if (end) this.done = true;
+    }
+
+    // The energy (kcal/mol) of what depends on the blend weights and the restraint parameters alone: the pair forces'
+    // blend corrections and the restraints' energies.
+    _local(sim) {
+        const store = sim.store;
+        let u = 0;
+        if (this.blends.length) for (const f of sim.forces) if (f.enabled !== false && typeof f.blendCorrection === 'function') u += f.blendCorrection(store, sim);
+        for (const f of this._restraintForces) if (f.enabled !== false) u += f.potentialEnergy(store, sim);
+        return u;
+    }
+
+    assertRemovable(index) {
+        if (this._atoms.has(index)) throw new RangeError(`Switch: cannot remove atom ${index}, which a running Switch holds`);
+    }
+
+    // After the store moved atom `last` into slot `index`.
+    onRemove(index, last) {
+        if (!this._atoms.has(last)) return;
+        this._atoms.delete(last);
+        this._atoms.add(index);
+        for (const e of this.terms) e.atoms = e.atoms.map(a => (a === last ? index : a));
+        for (const e of [...this.charges, ...this.blends]) if (e.atom === last) e.atom = index;
+    }
+}

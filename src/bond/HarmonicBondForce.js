@@ -9,10 +9,10 @@ export class HarmonicBondForce extends BondedForce {
         super({ kind: 'bond', keys: ['K', 'r0'], list: bonds, atoms: ['i', 'j'] }, topology);
     }
 
-    _each(store, sim, visit) {
+    _each(store, sim, visit, from = 0, to = this._table.count) {
         const { x, y } = store, bc = sim.boundary, c = this._coeffs(), skip = this._skip;
-        const { atoms, type, weight, count } = this._table;
-        for (let b = 0; b < count; b++) {
+        const { atoms, type, weight } = this._table;
+        for (let b = from; b < to; b++) {
             const t = type[b], w = weight[b];
             if ((skip && skip[t]) || w === 0) continue;
             const i = atoms[2 * b], j = atoms[2 * b + 1];
@@ -31,9 +31,9 @@ export class HarmonicBondForce extends BondedForce {
         });
     }
 
-    potentialEnergy(store, sim) {
+    potentialEnergy(store, sim, from, to) {
         let e = 0;
-        this._each(store, sim, (i, j, dx, dy, r, K, r0) => { e += K * (r - r0) * (r - r0); });
+        this._each(store, sim, (i, j, dx, dy, r, K, r0) => { e += K * (r - r0) * (r - r0); }, from, to);
         return e;
     }
 }

@@ -13,11 +13,11 @@ export class TrigonalForce extends BondedForce {
     }
 
     // The energy, adding the forces to fx and fy when given: -2K (I - u u^T) S / r on each ligand, S the sum of the u.
-    _sum(store, sim, fx, fy) {
+    _sum(store, sim, fx, fy, from = 0, to = this._table.count) {
         const { x, y } = store, bc = sim.boundary, c = this._coeffs(), skip = this._skip, u = this._u;
-        const { atoms, type, weight, count } = this._table;
+        const { atoms, type, weight } = this._table;
         let e = 0;
-        for (let a = 0; a < count; a++) {
+        for (let a = from; a < to; a++) {
             const t = type[a], w = weight[a];
             if ((skip && skip[t]) || w === 0) continue;
             const i = atoms[4 * a];
@@ -43,5 +43,5 @@ export class TrigonalForce extends BondedForce {
 
     apply(store, sim) { this._sum(store, sim, store.fx, store.fy); }
 
-    potentialEnergy(store, sim) { return this._sum(store, sim, null, null); }
+    potentialEnergy(store, sim, from, to) { return this._sum(store, sim, null, null, from, to); }
 }

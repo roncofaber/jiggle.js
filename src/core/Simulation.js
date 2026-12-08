@@ -9,6 +9,7 @@ import { Constraint, jointly } from '../constrain/Constraint.js';
 import { EnergyLedger }      from './EnergyLedger.js';
 import { Topology }          from './Topology.js';
 import { NeighborQuery }     from './NeighborQuery.js';
+import { Switch }            from '../fix/Switch.js';
 import { AtomSet }           from '../integrate/AtomSet.js';
 import { BAOABIntegrator }   from '../integrate/BAOABIntegrator.js';
 import { LangevinThermostat } from '../thermostat/LangevinThermostat.js';
@@ -40,6 +41,7 @@ export class Simulation {
         this.thermostats     = [];
         this.groups          = new Map();
         this.hooks           = { postForce: [], endOfStep: [] };
+        this.switches        = [];
         this.ledger          = new EnergyLedger();
         this.integrator      = integrator;
         this.timeFs          = 0;
@@ -176,8 +178,9 @@ export class Simulation {
         this._refuseInTransaction('removeParticle');
         const last = this.store.count - 1, id = this.store.id[index];
         // Forces first: a bonded force refuses by throwing, before any constraint has renumbered its indices.
-        for (const part of [...this.forces, ...this.constraints, ...this._userSets]) part.assertRemovable?.(index, this);
+        for (const part of [...this.forces, ...this.constraints, ...this._userSets, ...this.switches]) part.assertRemovable?.(index, this);
         this.topology._removeAtomTerms(index);
+        for (const sw of this.switches) sw.onRemove(index, last);
         for (const c of this.constraints) c.onRemove?.(index, last, this.store);
         for (const f of this.forces) f.onRemove?.(index, last, this.store);
         for (const set of this._userSets) set.onRemove(index, last, this.store);
@@ -217,6 +220,23 @@ export class Simulation {
         if (this.thermostats.includes(thermostat)) this.ledger.retire(thermostat);
         this.thermostats = this.thermostats.filter(t => t !== thermostat);
         return this;
+    }
+
+    // Starts a Switch: it sets its start values now and runs from the end-of-step hooks until it completes, when it
+    // removes itself. Refused inside an open transaction, whose rollback could not undo the start.
+    addSwitch(sw) {
+        this._refuseInTransaction('addSwitch');
+        if (!(sw instanceof Switch)) throw new TypeError('addSwitch: expects a Switch');
+        sw._start(this);
+        this.switches.push(sw);
+        this.hooks.endOfStep.push(sw._hook);
+        return this;
+    }
+
+    // New arrays rather than splicing, so that the hooks of the step that ends the Switch all run.
+    _endSwitch(sw) {
+        this.switches = this.switches.filter(s => s !== sw);
+        this.hooks.endOfStep = this.hooks.endOfStep.filter(h => h !== sw._hook);
     }
 
     addGroup(name, indices) {

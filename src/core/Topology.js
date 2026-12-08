@@ -298,12 +298,15 @@ export class Topology {
 
     // ── Commands and transactions ─────────────────────────────────────
 
-    // With { energy: true }, tx.dU() and the commit give the change of the potential energy in the units style.
     get inTransaction() { return this._tx !== null; }
 
+    // With { energy: true }, tx.dU() and the commit give the change of the potential energy in the units style. With
+    // { work: true }, the caller measures the energy change of its edits and books it (tx.book), which the commit adds to
+    // the ledger without evaluating the potential.
     begin(options = {}) {
         if (this._tx) throw new RangeError('topology.begin: a transaction is already open; commit or roll it back first');
-        rejectUnknown('topology.begin', options, ['energy']);
+        rejectUnknown('topology.begin', options, ['energy', 'work']);
+        if (options.energy && options.work) throw new RangeError('topology.begin: energy and work exclude each other; the transaction measures the energy or the caller books it');
         this._txCount++;
         return (this._tx = new Transaction(this, options));
     }
@@ -442,10 +445,15 @@ export class Topology {
 // A batch of topology commands, committed together or rolled back exactly. Each command validates fully, then applies
 // itself and records its inverse; rollback replays the inverses in reverse order. The electrode charges are the
 // solvers' output rather than a command's, so they are kept at begin and put back by rollback.
+// The commands a transaction begun with { work: true } takes: those that change neither the masses, charges, positions
+// nor the degrees of freedom, whose energy only a full evaluation measures.
+const WORK_COMMANDS = new Set(['setWeight', 'setBlend', 'clearBlend', 'commit', 'rollback', 'onRollback', 'book', 'dU']);
+
 class Transaction {
-    constructor(topology, { energy = false }) {
+    constructor(topology, { energy = false, work = false }) {
         const sim = topology.sim;
         this._top  = topology;
+        this._booked = work ? 0 : null;
         this._undo = [];
         this._soft = 0;
         this._hooks = [];
@@ -491,6 +499,9 @@ class Transaction {
 
     _where(command) {
         if (!this._open) throw new RangeError(`topology.${command}: the transaction is closed`);
+        if (this._booked !== null && !WORK_COMMANDS.has(command)) {
+            throw new RangeError(`topology.${command}: a transaction begun with { work: true } takes only setWeight, setBlend, clearBlend and force edits (RestraintForce.set); begin({ energy: true }) measures the others`);
+        }
         return `topology.${command}`;
     }
 
@@ -814,6 +825,12 @@ class Transaction {
     commit(...args) {
         const where = this._where('commit');
         this._noArguments(where, args);
+        if (this._booked !== null) {
+            this._close();
+            const sim = this._top.sim;
+            sim.ledger.topology += this._booked;
+            return { dU: sim.units.toUser('energy', this._booked) };
+        }
         if (this._before) {
             try { this._project(); } catch (e) {
                 this.rollback();
@@ -846,6 +863,15 @@ class Transaction {
             throw new RangeError(`${where}: the constraints cannot be applied to the edited topology; roll the transaction back: ${e.message}`);
         }
         return this._after().dU;
+    }
+
+    // On a transaction begun with { work: true }: adds dU (units style), the energy change at fixed positions the caller
+    // measured for its edits, to what the commit puts in the ledger's topology term.
+    book(dU) {
+        const where = this._where('book');
+        if (this._booked === null) throw new RangeError(`${where}: needs a transaction begun with { work: true }`);
+        if (!Number.isFinite(dU)) throw new RangeError(`${where}: dU must be a finite number, got ${dU}`);
+        this._booked += this._top.sim.units.toInternal('energy', dU);
     }
 
     _after() {

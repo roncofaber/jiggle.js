@@ -7,7 +7,8 @@ const ARITY = { bond: 2, angle: 3, trigonal: 4 };
 // On a topology ({ topology, kind, skipTypes }) the force reads the topology's table and coefficient rows on every
 // call, converting a coefficient with fromTopology[key] where the topology stores it in other units, and leaves out
 // the terms whose type is in skipTypes; a style multiplies each term's energy and force by table.weight[t] and says
-// so with weighted = true (topology.setWeight). From an explicit list it holds a private table with one type per term,
+// so with weighted = true (topology.setWeight), and its potentialEnergy(store, sim, from, to) then sums only the terms
+// with index from to to - 1, which termEnergy reads. From an explicit list it holds a private table with one type per term,
 // whose atom indices cannot follow a swap-remove, so removing a particle is refused.
 export class BondedForce extends Force {
     constructor({ kind, keys, list, atoms, fromTopology = {} }, { topology = null, kind: given = kind, skipTypes = null } = {}) {
@@ -51,6 +52,14 @@ export class BondedForce extends Force {
         this._coefficients = c;
         this._skip = this.skipTypes.size ? skip : null;
         this._typesSeen = rows.length;
+    }
+
+    // The energy of term t at weight 1 (kcal/mol, 0 for a skipped type): the derivative of the energy in the term's
+    // weight, so a weight change dw at fixed positions changes the energy by dw times it.
+    termEnergy(store, sim, t) {
+        const weight = this._table.weight, w = weight[t];
+        weight[t] = 1;
+        try { return this.potentialEnergy(store, sim, t, t + 1); } finally { weight[t] = w; }
     }
 
     assertRemovable() {

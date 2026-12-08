@@ -119,6 +119,8 @@ export class Simulation {
     /** The default AtomSet first, then every set added. */
     sets: IntegrableSet[];
     hooks: { postForce: ((sim: Simulation) => void)[]; endOfStep: ((sim: Simulation) => void)[] };
+    /** The running Switches. */
+    readonly switches: readonly Switch[];
     ledger: EnergyLedger;
     /** Bonds, angles, species, special levels and rigid membership; edited by commands and transactions. */
     readonly topology: Topology;
@@ -159,6 +161,8 @@ export class Simulation {
     /** Its heat stays in the ledger. */
     removeThermostat(thermostat: Thermostat): this;
     addGroup(name: string, indices: ArrayLike<number>): this;
+    /** Starts a Switch: sets its start values now (their work accounted) and runs it from the end-of-step hooks until it completes. Refuses atoms another running Switch holds, a blend atom that already has a blend, and an open topology transaction. */
+    addSwitch(sw: Switch): this;
     addSet(set: IntegrableSet): this;
     addRigidBodies(set: RigidBodySet): this;
     removeSet(set: IntegrableSet): this;
@@ -1206,6 +1210,41 @@ export class RestraintForce extends Force {
     set(index: number, changes: { point?: { x: number; y: number }; k?: number; r0?: number; w?: number }): void;
 }
 
+/** A value a Switch ramps from `from` to `to`. */
+export interface SwitchRamp<T> { from: T; to: T }
+export interface SwitchOptions {
+    /** In the units style's time (fs for real). */
+    duration: number;
+    /** 'linear': w = s; 'smooth' (default): w = 3s^2 - 2s^3, s the progress from 0 to 1. */
+    shape?: 'linear' | 'smooth';
+    /** Bonded term weights, 0 to 1 (topology.setWeight). */
+    terms?: ({ kind: 'bond' | 'angle' | 'trigonal'; atoms: number[] } & SwitchRamp<number>)[];
+    /** Charges in the units style (topology.setCharge); each step with charges is an energy transaction. */
+    charges?: ({ atom: number } & SwitchRamp<number>)[];
+    /** Pair blends of an atom to a species, 0 to 1 (topology.setBlend); at completion cleared, and the atom takes the species (keeping its charge) where `to` is 1. */
+    blends?: ({ atom: number; species: string } & SwitchRamp<number>)[];
+    /** An entry of a RestraintForce added to the simulation (RestraintForce.set); from and to give the same keys. */
+    restraints?: ({ force: RestraintForce; index: number } & SwitchRamp<{ point?: { x: number; y: number }; k?: number; r0?: number; w?: number }>)[];
+    /** Runs once the Switch has completed and left sim.switches. */
+    onDone?: ((sim: Simulation) => void) | null;
+}
+
+/** A schedule that ramps term weights, charges, pair blends and restraints over time (LAMMPS fix adapt), with its work at fixed positions in sim.ledger.topology so that conserved stays flat. Without charges a step is measured locally (blend corrections, termEnergy, restraint energies) and booked; it evaluates no full potential. */
+export class Switch {
+    constructor(options: SwitchOptions);
+    readonly duration: number;
+    readonly shape: 'linear' | 'smooth';
+    /** From 0 at addSwitch to 1 at completion. */
+    readonly progress: number;
+    readonly done: boolean;
+    /** The energy put in at fixed positions so far, start values included, in the units style. */
+    readonly work: number;
+    /** The atoms of its entries, held while it runs, in index order. */
+    readonly atoms: number[];
+    holds(i: number): boolean;
+    onDone: ((sim: Simulation) => void) | null;
+}
+
 export interface PackedPairForceOptions {
     /** An EwaldKernel adds the exclusion correction for pairs within a molecule; a box periodic in x needs at least 5 cells across. */
     kernel: DSFKernel | EwaldKernel;
@@ -1326,6 +1365,14 @@ export interface TopologyTransaction {
     onRollback(fn: () => void): void;
 }
 
+/** A transaction begun with { work: true }: the caller measures the energy change of its edits and books it. Commands that change masses, charges, positions or degrees of freedom throw. */
+export interface TopologyWorkTransaction extends TopologyTransaction {
+    /** Adds dU (units style), the energy change at fixed positions of the edits made, to what the commit puts in the ledger. */
+    book(dU: number): void;
+    /** Adds the booked sum to sim.ledger.topology without evaluating the potential or starting a new epoch, and returns it. */
+    commit(): TopologyEnergy;
+}
+
 /** A transaction begun with { energy: true }. */
 export interface TopologyEnergyTransaction extends TopologyTransaction {
     /** The change of the potential energy since begin, in the units style, with the transaction left open: the electrode charges are solved for the edited topology and the constraints the edit added are applied, both of which rollback undoes. */
@@ -1378,14 +1425,16 @@ export class Topology {
     /** In a createSystem system the pair style makes its forces again for the whole species table, so the new species is checked and mixed as at build; one the style cannot take (lj/cut without sigma, a charge without Coulomb) throws. */
     defineSpecies(name: string, values: { mass: number; q?: number; [coefficient: string]: number | undefined }): void;
     species(name: string): Readonly<{ mass: number; q: number; [coefficient: string]: number }> | undefined;
-    /** With { energy: true }, tx.dU() and tx.commit() give the change of the potential energy in the units style, and the commit adds the change of the conserved energy to sim.ledger.topology. */
     /** Whether a transaction is open. */
     readonly inTransaction: boolean;
+    /** With { energy: true }, tx.dU() and tx.commit() give the change of the potential energy in the units style, and the commit adds the change of the conserved energy to sim.ledger.topology. With { work: true }, the caller books the energy change (tx.book) and the commit adds it, with no potential evaluated. Without either, a commit that changed anything starts a new ledger epoch. */
     begin(options: { energy: true }): TopologyEnergyTransaction;
-    begin(options?: { energy?: false }): TopologyTransaction;
-    begin(options?: { energy?: boolean }): TopologyTransaction | TopologyEnergyTransaction;
+    begin(options: { work: true }): TopologyWorkTransaction;
+    begin(options?: { energy?: false; work?: false }): TopologyTransaction;
+    begin(options?: { energy?: boolean; work?: boolean }): TopologyTransaction | TopologyEnergyTransaction | TopologyWorkTransaction;
     /** Runs fn(tx) and commits, returning what commit returns; rolls back and rethrows if fn throws. */
     edit(fn: (tx: TopologyEnergyTransaction) => void, options: { energy: true }): TopologyEnergy;
+    edit(fn: (tx: TopologyWorkTransaction) => void, options: { work: true }): TopologyEnergy;
     edit(fn: (tx: TopologyTransaction) => void, options?: { energy?: false }): void;
     edit(fn: (tx: TopologyTransaction) => void, options?: { energy?: boolean }): TopologyEnergy | void;
     addBond(type: string, i: number, j: number): void;
@@ -1505,6 +1554,8 @@ export class BondedForce extends Force {
     readonly skipTypes: Set<string>;
     /** True on the built-in styles, which multiply each term's energy and force by table.weight[t]; topology.setWeight refuses a kind whose force does not say so. */
     weighted?: boolean;
+    /** The energy of term t of the force's table at weight 1 (kcal/mol, 0 for a skipped type): the derivative of the energy in the term's weight. */
+    termEnergy(store: ParticleStore, sim: Simulation, t: number): number;
     assertRemovable(): void;
 }
 /** E = K (r - r0)^2. */
