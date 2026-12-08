@@ -123,7 +123,7 @@ export class Simulation {
     readonly switches: readonly Switch[];
     /** The added Reactions. */
     readonly reactions: readonly Reaction[];
-    /** The velocity limits, those of running stabilizations included; the integrator caps after each kick and before each drift. */
+    /** The velocity limits, those of running stabilizations included; the integrator caps after each kick's constraint projection and before each drift. */
     readonly velocityLimits: readonly VelocityLimit[];
     ledger: EnergyLedger;
     /** Bonds, angles, species, special levels and rigid membership; edited by commands and transactions. */
@@ -1256,7 +1256,7 @@ export class Switch {
     onDone: ((sim: Simulation) => void) | null;
 }
 
-/** Caps the speed of a group's atoms at maxDisplacement / dt, so none moves more than maxDisplacement (Å) per step (LAMMPS fix nve/limit xmax), tallying the kinetic energy it removes as heat in the ledger. Rigid members, fixed and kinematic atoms of the group are left alone. */
+/** Caps the speed of a group's atoms at maxDisplacement / dt, so none moves more than maxDisplacement (Å) per step (LAMMPS fix nve/limit xmax), tallying the kinetic energy it removes as heat in the ledger. An atom held by holonomic constraints is slowed with every atom they join it to, by one factor, so their velocities stay on the constraints; its displacement can exceed the bound by the position projection's correction, of order maxDisplacement^2 over the bond length. A holonomic constraint without pairs throws. Rigid members, fixed and kinematic atoms of the group are left alone. */
 export class VelocityLimit {
     /** group: a Group, a name of sim.groups or atom indices, copied at sim.addVelocityLimit. */
     constructor(options: { group: Group | string | ArrayLike<number>; maxDisplacement: number });
@@ -1279,17 +1279,17 @@ export interface ReactionOptions {
     apply: (tx: TopologyEnergyTransaction, candidate: any, sim: Simulation) => void;
     /** 'one' (default): one candidate at random; 'all': each in order, skipping those that touch an atom an earlier candidate of the round edited. */
     choose?: 'one' | 'all';
-    /** Acceptance probability (default 1), multiplied by the Metropolis factor when there is one. */
+    /** Acceptance probability (default 1), drawn before apply; a candidate that passes it is then tested by Metropolis when there is one. */
     probability?: number;
     /** Accepts with min(1, exp(-(dU - offset) / kT)) on the transaction's dU; temperature and offset in the units style (offset default 0). */
     metropolis?: { temperature: number; offset?: number } | null;
-    /** The atoms an accepted edit touched get a VelocityLimit (maxDisplacement in length) and the thermostat thermostat(group, sim) returns, if given, for steps steps; other reactions skip them meanwhile. */
+    /** The atoms an accepted edit touched get a VelocityLimit (maxDisplacement in length) and the thermostat thermostat(group, sim) returns, if given, for steps steps; other reactions skip them meanwhile. A thermostat needs an integrator with a thermostat step: addReaction refuses it under VelocityVerletIntegrator. */
     stabilize?: { steps: number; maxDisplacement: number; thermostat?: ((group: Group, sim: Simulation) => Thermostat) | null } | null;
     /** The reaction's own generator or a seed (default a fresh unseeded createRng()); the simulation's is never drawn. */
     rng?: Rng | number;
 }
 
-/** Instant topology edits accepted by probability or Metropolis (LAMMPS fix bond/react without templates), run every `every` steps from the end-of-step hooks. A candidate whose edit touches an atom a running Switch or stabilization holds is rolled back and not counted. Accepted energy transactions book their change in sim.ledger.topology; without Metropolis an accepted edit starts a new epoch. */
+/** Instant topology edits accepted by probability or Metropolis (LAMMPS fix bond/react without templates), run every `every` steps from the end-of-step hooks. Under Metropolis each candidate is its own energy transaction; without it the accepted edits of a round share one energy transaction, committed once, and a round without an acceptance evaluates nothing. Either way the change goes to sim.ledger.topology, so conserved stays continuous. A candidate whose edit touches an atom a running Switch or stabilization holds, or under 'all' an atom an earlier accepted candidate of the round edited, is undone and not counted. */
 export class Reaction {
     constructor(options: ReactionOptions);
     /** Attempts so far, accepted and rejected, and the last attempt's dU (units style; null without Metropolis or before any). */
@@ -1300,9 +1300,9 @@ export class Reaction {
     holds(i: number): boolean;
 }
 
-/** Breaks bonds of the type longer than rmax (units style), each with the probability (LAMMPS fix bond/break): an atom loses at most one bond per round, its longest. */
+/** Breaks bonds of the type longer than rmax (units style), as LAMMPS fix bond/break: each atom picks its longest such bond, a bond both its atoms picked breaks with the probability, and the angle and trigonal terms over it are removed with it. The energy goes to sim.ledger.topology. */
 export function bondBreak(options: { type: string; rmax: number; probability?: number; every?: number; rng?: Rng | number }): Reaction;
-/** Bonds pairs of species [a, b] from rmin to rmax apart (units style) with the bond type, each with the probability (LAMMPS fix bond/create): an atom gains at most one bond per round, to its nearest candidate, and none past maxBonds bonds of the type. */
+/** Bonds pairs of species [a, b] from rmin to rmax apart (units style) with the bond type, as LAMMPS fix bond/create: each atom with fewer than maxBonds bonds of the type picks its nearest unbonded partner, and a pair that picked each other bonds with the probability. The energy goes to sim.ledger.topology. */
 export function bondCreate(options: { species: [string, string]; rmin?: number; rmax: number; type: string; probability?: number; maxBonds?: number; every?: number; rng?: Rng | number }): Reaction;
 
 export interface PackedPairForceOptions {

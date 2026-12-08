@@ -533,7 +533,7 @@ export function createWaterSlab(options) {
         // forces.
         energy() {
             const k = kinetic().total, u = potentialEnergy(), ledger = sim.ledger;
-            const heat = ledger.heat(sim.thermostats), work = ledger.work, reservoir = ledger.reservoir(sim.thermostats);
+            const heat = ledger.heat([...sim.thermostats, ...sim.velocityLimits]), work = ledger.work, reservoir = ledger.reservoir(sim.thermostats);
             return { kinetic: k, potential: u, heat, work, conserved: k + u - heat - work + reservoir - ledger.topology, epoch: ledger.epoch };
         },
         get timeFs() { return sim.timeFs; },

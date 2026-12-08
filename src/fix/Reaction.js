@@ -1,6 +1,7 @@
 import { Group } from '../core/Group.js';
 import { Thermostat } from '../thermostat/Thermostat.js';
 import { VelocityLimit } from './VelocityLimit.js';
+import { VelocityVerletIntegrator } from '../integrate/VelocityVerletIntegrator.js';
 import { createRng } from '../utils/random.js';
 import { rejectUnknown } from '../utils/validate.js';
 import { KB } from '../utils/units.js';
@@ -19,12 +20,14 @@ const fn = (where, v) => {
 // Instant topology edits accepted by probability or Metropolis, as LAMMPS fix bond/react without templates; added
 // with sim.addReaction, it runs from the end-of-step hooks every `every` steps (none while sim.relax runs). A round
 // takes candidates(sim, sim.query), keeps those accept(candidate, sim) passes, and tries one at random ('one') or each
-// in order ('all'): apply(tx, candidate, sim) edits in a transaction, begun with { energy: true } under Metropolis,
-// which is accepted with probability p times min(1, exp(-(dU - offset) / kT)) (units style) and committed, or rolled
-// back. A candidate whose edit touches an atom a running Switch or stabilization holds, or under 'all' an atom an
-// earlier candidate of the round edited, is rolled back and not counted. The atoms an accepted edit touched get a
-// VelocityLimit of maxDisplacement (length) and stabilize.thermostat(group, sim), if given, for stabilize.steps steps.
-// The reaction's own rng (or seed) draws the choices and acceptances, never the simulation's.
+// in order ('all'). A candidate passes the probability p first; then apply(tx, candidate, sim) edits in an energy
+// transaction. Under Metropolis each candidate has its own, accepted with min(1, exp(-(dU - offset) / kT)) (units
+// style) and committed, or rolled back; without it the accepted edits of a round share one, committed once, so a
+// round without an acceptance evaluates nothing. Either way the energy goes to ledger.topology. A candidate whose edit
+// touches an atom a running Switch or stabilization holds, or under 'all' an atom an earlier accepted candidate of the
+// round edited, is undone and not counted. The atoms an accepted edit touched get a VelocityLimit of maxDisplacement
+// (length) and stabilize.thermostat(group, sim), if given, for stabilize.steps steps. The reaction's own rng (or seed)
+// draws the choices and acceptances, never the simulation's.
 export class Reaction {
     constructor(options = {}) {
         rejectUnknown('Reaction', options, ['every', 'candidates', 'accept', 'apply', 'choose', 'probability', 'metropolis', 'stabilize', 'rng']);
@@ -50,6 +53,7 @@ export class Reaction {
         this._steps = 0;
         this._kT = 0;
         this._xmax = 0;
+        this._shared = null;
         this._hook = sim => this._step(sim);
     }
 
@@ -85,6 +89,7 @@ export class Reaction {
 
     _attach(sim) {
         if (this._sim) throw new RangeError('addReaction: the Reaction has been added to a simulation already');
+        this._thermostatting(sim, 'addReaction');
         const u = sim.units;
         if (this.metropolis) this._kT = u.toUser('energy', KB * u.toInternal('temperature', this.metropolis.temperature));
         if (this.stabilize) this._xmax = u.toInternal('length', this.stabilize.maxDisplacement);
@@ -110,33 +115,60 @@ export class Reaction {
         if (found === null || typeof found !== 'object' || typeof found[Symbol.iterator] !== 'function') throw new TypeError('Reaction: candidates must return an array of candidates');
         const list = [];
         for (const c of found) if (!this.accept || this.accept(c, sim)) list.push(c);
-        if (this.choose === 'all') {
-            const reacted = new Set();
-            for (const c of list) this._attempt(sim, c, reacted);
-            return;
+        const reacted = this.choose === 'all' ? new Set() : null, outcomes = [];
+        this._shared = null;
+        try {
+            if (reacted) for (const c of list) this._attempt(sim, c, reacted, outcomes);
+            else while (list.length) {
+                const k = Math.floor(this.rng.random() * list.length), c = list[k];
+                list[k] = list[list.length - 1];
+                list.pop();
+                if (this._attempt(sim, c, null, outcomes)) break;
+            }
+            const tx = this._shared;
+            if (tx && outcomes.some(o => o.accepted)) tx.commit();
+            else if (tx) tx.rollback();
+        } catch (e) {
+            if (this._shared?._open) this._shared.rollback();
+            throw e;
+        } finally {
+            this._shared = null;
         }
-        while (list.length) {
-            const k = Math.floor(this.rng.random() * list.length), c = list[k];
-            list[k] = list[list.length - 1];
-            list.pop();
-            if (this._attempt(sim, c, null)) return;
-        }
+        for (const o of outcomes) this._record(sim, o);
     }
 
-    // Whether the candidate was attempted (accepted or rejected) rather than skipped for the atoms it touched.
-    _attempt(sim, candidate, reacted) {
-        const m = this.metropolis, tx = sim.topology.begin({ energy: m !== null });
-        let dU = null, accepted, touched;
+    // Whether the candidate was attempted (accepted or rejected) rather than skipped for the atoms it touched. The
+    // probability is drawn before apply. Without Metropolis the accepted edits of a round share one energy transaction,
+    // which the round commits; a skipped candidate's edits are undone to a savepoint.
+    _attempt(sim, candidate, reacted, outcomes) {
+        if (this.probability < 1 && !(this.rng.random() < this.probability)) {
+            outcomes.push({ candidate, dU: null, accepted: false, touched: null });
+            return true;
+        }
+        const m = this.metropolis;
+        if (!m) {
+            const tx = this._shared ??= sim.topology.begin({ energy: true }), mark = tx._mark();
+            this._apply(tx, candidate, sim);
+            const touched = tx._touchedSince(mark);
+            if (Reaction._blocked(sim, touched, reacted)) {
+                tx._undoTo(mark);
+                return false;
+            }
+            if (reacted) for (const i of touched) reacted.add(i);
+            outcomes.push({ candidate, dU: null, accepted: true, touched });
+            return true;
+        }
+        const tx = sim.topology.begin({ energy: true });
+        let dU, accepted, touched;
         try {
-            this.apply(tx, candidate, sim);
-            if (!tx._open) throw new RangeError('Reaction: apply must leave the transaction open; the reaction commits or rolls it back');
+            this._apply(tx, candidate, sim);
             touched = tx.touched();
-            if (touched.some(i => reacted?.has(i) || Reaction._held(sim, i))) {
+            if (Reaction._blocked(sim, touched, reacted)) {
                 tx.rollback();
                 return false;
             }
-            if (m) dU = tx.dU();
-            const p = this.probability * (m ? Math.min(1, Math.exp(-(dU - m.offset) / this._kT)) : 1);
+            dU = tx.dU();
+            const p = Math.min(1, Math.exp(-(dU - m.offset) / this._kT));
             accepted = p >= 1 || this.rng.random() < p;
             if (accepted) tx.commit();
             else tx.rollback();
@@ -144,16 +176,29 @@ export class Reaction {
             if (tx._open) tx.rollback();
             throw e;
         }
+        if (accepted && reacted) for (const i of touched) reacted.add(i);
+        outcomes.push({ candidate, dU, accepted, touched });
+        return true;
+    }
+
+    _apply(tx, candidate, sim) {
+        this.apply(tx, candidate, sim);
+        if (!tx._open) throw new RangeError('Reaction: apply must leave the transaction open; the reaction commits or rolls it back');
+    }
+
+    _record(sim, { candidate, dU, accepted, touched }) {
         const stats = this.stats;
         stats.attempts++;
         stats.dU = dU;
         if (accepted) {
             stats.accepted++;
-            if (reacted) for (const i of touched) reacted.add(i);
             if (this.stabilize && touched.length) this._hold(sim, touched);
         } else stats.rejected++;
         for (const listener of this._listeners[accepted ? 'react' : 'reject']) listener({ candidate, dU });
-        return true;
+    }
+
+    static _blocked(sim, touched, reacted) {
+        return touched.some(i => reacted?.has(i) || Reaction._held(sim, i));
     }
 
     static _held(sim, i) {
@@ -162,8 +207,16 @@ export class Reaction {
         return false;
     }
 
+    // VelocityVerletIntegrator has no thermostat step, so a stabilization thermostat would never act.
+    _thermostatting(sim, where) {
+        if (this.stabilize?.thermostat && sim.integrator instanceof VelocityVerletIntegrator) {
+            throw new RangeError(`${where}: the stabilization thermostat needs an integrator with a thermostat step; the simulation's ${sim.integrator.constructor.name} has none (use BAOAB)`);
+        }
+    }
+
     _hold(sim, atoms) {
         const { steps, thermostat: make } = this.stabilize;
+        this._thermostatting(sim, 'Reaction');
         const limit = new VelocityLimit({ group: new Group('reaction', atoms), maxDisplacement: this._xmax });
         sim.addVelocityLimit(limit);
         let thermostat = null;

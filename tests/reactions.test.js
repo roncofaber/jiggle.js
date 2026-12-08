@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Simulation, PeriodicBoundary, ReflectiveBoundary, SlabBoundary, RestraintForce, Switch, Reaction, VelocityLimit, LangevinThermostat, bondBreak, bondCreate, createRng, createSystem } from '../src/index.js';
+import { Simulation, LJForce, RattleConstraint, VelocityVerletIntegrator, PeriodicBoundary, ReflectiveBoundary, SlabBoundary, RestraintForce, Switch, Reaction, VelocityLimit, LangevinThermostat, bondBreak, bondCreate, createRng, createSystem } from '../src/index.js';
 import { FORCE_CONV } from '../src/utils/units.js';
 
 function box(boundary, seed) {
@@ -375,7 +375,7 @@ test('choose all applies each atom once per round', () => {
 });
 
 test('an accepted reaction stabilizes the atoms it edited, and reactions skip atoms a Switch or a stabilization holds', () => {
-    const sim = chain({ bonds: [['AA', 6, 7]] }), made = [];
+    const sim = chain({ bonds: [['AA', 6, 7]], integrator: 'baoab' }), made = [];
     sim.store.vx.fill(0.2, 0, 8);
     sim.addSwitch(new Switch({ duration: 100, terms: [{ kind: 'bond', atoms: [6, 7], from: 1, to: 0.5 }] }));
     const r = new Reaction({
@@ -384,6 +384,7 @@ test('an accepted reaction stabilizes the atoms it edited, and reactions skip at
         apply: (tx, [i, j]) => { tx.addBond('AA', i, j); if (i === 0) tx.setVelocity(4, 0.2, 0); },
         stabilize: { steps: 3, maxDisplacement: 0.01, thermostat: group => made[made.length] = new LangevinThermostat({ temperature: 0, gamma: 0.1, group, rng: createRng(4) }) },
     });
+    assert.throws(() => chain().addReaction(r), /^RangeError: addReaction: the stabilization thermostat needs an integrator with a thermostat step; the simulation's VelocityVerletIntegrator has none/);
     sim.addReaction(r);
     sim.step();
     assert.equal(r.stats.attempts, 2, '5-6 touches the Switch\'s atom 6, 2-3 the atom 2 that 1-2 edited');
@@ -399,20 +400,44 @@ test('an accepted reaction stabilizes the atoms it edited, and reactions skip at
     }
     assert.deepEqual([r.stats.attempts, sim.velocityLimits.map(l => [...l.group.indices]), sim.thermostats.length], [3, [[2, 3]], 1], 'released after 3 steps, 2-3 reacts');
     const heat = [...made, ...limits].reduce((h, p) => h + p.heat, 0);
+    assert.ok(made[0].heat < 0 && made[1].heat < 0, 'the stabilization thermostats ran');
     assert.ok(heat < 0 && Math.abs(sim.energy().heat - heat) <= 1e-12 * -heat, 'the released parts keep their heat in the ledger');
 });
 
+const round = sim => {
+    const e = sim.energy();
+    for (const h of sim.hooks.endOfStep) h(sim);
+    const after = sim.energy();
+    assert.ok(Math.abs(after.conserved - e.conserved) < 1e-9 && after.epoch === e.epoch, `conserved ${after.conserved - e.conserved}, epoch ${e.epoch} to ${after.epoch}`);
+};
+
 test('bondBreak breaks a bond stretched past rmax, and bondCreate bonds a pair inside rmax up to maxBonds', () => {
-    const sim = chain({ bonds: [['AA', 0, 1], ['AA', 2, 3]] }), { x, y } = sim.store;
-    x[1] = x[0] + 2.5;
+    const atoms = [[10, 10], [13, 10], [15.8, 10], [30, 10], [32.5, 10], [30, 11.5], [28.7, 9.25]].map(([x, y]) => ({ species: 'A', x, y }));
+    const ff = { A: { mass: 12, epsilon: 0.01, sigma: 1 }, bonds: { AA: { K: 10, r0: 1.5 } }, angles: { AAA: { K: 10, theta0: 180 } }, trigonals: { T: { K: 5 } } };
+    const sim = chain({
+        atoms, forceField: ff, angle: { style: 'harmonic' }, trigonal: { style: 'cosine' },
+        bonds: [['AA', 0, 1], ['AA', 1, 2], ['AA', 3, 4], ['AA', 3, 5], ['AA', 3, 6]], angles: [['AAA', 0, 1, 2]], trigonals: [['T', 3, 4, 5, 6]],
+    });
     sim.addReaction(bondBreak({ type: 'AA', rmax: 2 }));
-    sim.step();
-    assert.deepEqual([sim.topology.has('bond', 0, 1), sim.topology.has('bond', 2, 3)], [false, true]);
+    round(sim);
+    const top = sim.topology;
+    assert.deepEqual([[0, 1], [1, 2], [3, 4], [3, 5]].map(([i, j]) => top.has('bond', i, j)), [false, true, false, true], 'atom 1 picks its longer bond, 0-1, so 1-2 is not mutual');
+    assert.deepEqual([top.tables.angle.count, top.tables.trigonal.count], [0, 0], 'the terms over a broken bond go with it');
+
+    const half = chain({ atoms: atoms.slice(0, 3), bonds: [['AA', 0, 1], ['AA', 1, 2]] }), N = 1000;
+    const r = bondBreak({ type: 'AA', rmax: 2, probability: 0.5, rng: 9 });
+    r.on('react', () => half.topology.addBond('AA', 0, 1));
+    half.addReaction(r);
+    for (let n = 0; n < N; n++) {
+        for (const h of half.hooks.endOfStep) h(half);
+        assert.ok(half.topology.has('bond', 1, 2), 'never the shorter bond');
+    }
+    assert.ok(Math.abs(r.stats.accepted / N - 0.5) < 3 * Math.sqrt(0.25 / N) && r.stats.attempts === N, `broke ${r.stats.accepted} of ${r.stats.attempts}`);
 
     const grow = chain({ atoms: [[20, 10, 'A'], [21.2, 10, 'B'], [20, 11.4, 'B'], [18.4, 10, 'B'], [20, 8, 'B'], [30, 10, 'B']].map(([px, py, species]) => ({ species, x: px, y: py })) });
     const create = bondCreate({ species: ['A', 'B'], rmin: 0, rmax: 1.9, type: 'AA', maxBonds: 2 });
     grow.addReaction(create);
-    for (let k = 0; k < 5; k++) grow.step();
+    for (let k = 0; k < 4; k++) round(grow);
     assert.deepEqual(grow.topology.partners(0).sort((a, b) => a - b), [1, 2]);
     assert.deepEqual(create.stats, { attempts: 2, accepted: 2, rejected: 0, dU: null });
 });
@@ -438,4 +463,35 @@ test('the velocity limit caps displacement and tallies the heat', () => {
     assert.ok(Math.abs(e.conserved - c0) < 1e-14 * Math.abs(c0), `conserved ${e.conserved - c0}`);
     sim.removeVelocityLimit(limit);
     assert.equal(sim.energy().heat, e.heat);
+});
+
+test('a velocity limit on constrained atoms keeps conserved flat and the displacement bound', () => {
+    const dimers = xmax => {
+        const sim = new Simulation({ width: 30, height: 30, dt: 1, rng: createRng(1), integrator: new VelocityVerletIntegrator() }), pairs = [];
+        for (let k = 0; k < 9; k++) {
+            const cx = 10 * (k % 3) + 5, cy = 10 * Math.floor(k / 3) + 5, a = 0.7 * k;
+            sim.addParticle({ x: cx - 1.7 * Math.cos(a), y: cy - 1.7 * Math.sin(a), mass: 16, species: 'A' });
+            sim.addParticle({ x: cx + 1.7 * Math.cos(a), y: cy + 1.7 * Math.sin(a), mass: 16, species: 'A' });
+            pairs.push([2 * k, 2 * k + 1, 3.4]);
+        }
+        sim.addForce(new LJForce({ species: { A: { epsilon: 0.2, sigma: 3 } } }));
+        sim.addConstraint(new RattleConstraint({ pairs }));
+        sim.initVelocities(300);
+        if (xmax) sim.addVelocityLimit(new VelocityLimit({ group: Array.from({ length: 9 }, (_, k) => 2 * k), maxDisplacement: xmax }));
+        return sim;
+    };
+    const run = xmax => {
+        const sim = dimers(xmax), c0 = sim.energy().conserved;
+        let moved = 0;
+        for (let k = 0; k < 200; k++) {
+            const x = [...sim.store.x.subarray(0, 18)], y = [...sim.store.y.subarray(0, 18)];
+            sim.step();
+            for (let i = 0; i < 18; i += 2) moved = Math.max(moved, Math.hypot(...sim.boundary.minImage(sim.store.x[i] - x[i], sim.store.y[i] - y[i], sim)));
+        }
+        const e = sim.energy();
+        return { drift: Math.abs(e.conserved - c0), heat: e.heat, moved };
+    };
+    const free = run(0), limited = run(0.002);
+    assert.ok(limited.heat < -1 && limited.drift < 10 * free.drift + 1e-5, `drift ${limited.drift} against ${free.drift} unlimited, heat ${limited.heat}`);
+    assert.ok(limited.moved <= 0.002 * 1.001, `moved ${limited.moved}`);
 });

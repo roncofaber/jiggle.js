@@ -277,6 +277,12 @@ Each step's changes are one topology transaction, and their energy change at fix
 
 `sw.progress` (0 to 1), `sw.done`, `sw.work` (the potential work at fixed positions so far, units style; the ledger also takes the kinetic energy a mass change moves at completion, which `work` leaves out) and `sw.holds(i)` and `sw.atoms` (the atoms of its entries, held while it runs) report on it. `addSwitch` refuses an atom another running Switch holds, a blend on an atom that already has one (whoever set it), two entries for one quantity, and an open topology transaction: the start is a transaction of its own, which a rollback of the open one could not undo. A step with a transaction open throws. A held atom cannot be removed; another atom's removal renumbers the entries.
 
+#### Reaction and VelocityLimit
+
+A reaction's stabilization adds its thermostat alongside the simulation's own, which keeps acting on the stabilized atoms (LAMMPS `fix bond/react` takes them out of the thermostatted group instead), and while a thermostat on a group runs, `sim.momentumDof()` is 0, so a global thermostat targets two more degrees of freedom for the stabilization's duration.
+
+`VelocityLimit` caps free atoms only: it leaves rigid-body members, fixed and kinematic atoms alone, so a stabilization of atoms in rigid bodies limits nothing.
+
 #### ConstantPotential
 
 `ConstantPotential` is the constant-potential electrode solve; see [Constant-potential electrodes](scenes.md#constant-potential-electrodes-dsf-and-screened-coulomb).

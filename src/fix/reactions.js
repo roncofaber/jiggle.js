@@ -11,9 +11,37 @@ const length = (where, name, v) => {
     return v;
 };
 
-// Breaks bonds of a type longer than rmax (length, units style), each with the probability, every `every` steps, as
-// LAMMPS fix bond/break: an atom loses at most one bond per round, its longest. Commits without energy accounting, so
-// each round that breaks a bond starts a new ledger epoch.
+// Each atom picks its best partner by better(r, best) (ties to the lower index), and only mutual picks remain, so every
+// atom is in at most one candidate, as LAMMPS bond/break and bond/create choose.
+const mutual = (pairs, better) => {
+    const best = new Map(), pick = (i, j, r) => {
+        const b = best.get(i);
+        if (!b || better(r, b.r) || (r === b.r && j < b.j)) best.set(i, { j, r });
+    };
+    for (const [i, j, r] of pairs) { pick(i, j, r); pick(j, i, r); }
+    const out = [];
+    for (const [i, { j, r }] of best) if (i < j && best.get(j).j === i) out.push({ atoms: [i, j], r });
+    return out;
+};
+
+// The angle and trigonal terms that contain the bond i-j: an angle with it as an arm, a trigonal with i or j as the
+// centre and the other a ligand.
+const termsOver = (top, i, j) => {
+    const out = new Map();
+    for (const { atoms } of top.terms('angle', i)) {
+        const [a, v, c] = atoms;
+        if ((v === i && (a === j || c === j)) || (v === j && (a === i || c === i))) out.set(`angle ${v} ${Math.min(a, c)} ${Math.max(a, c)}`, ['angle', atoms]);
+    }
+    for (const { atoms } of top.terms('trigonal', i)) {
+        const [centre, ...ligands] = atoms;
+        if ((centre === i && ligands.includes(j)) || (centre === j && ligands.includes(i))) out.set(`trigonal ${centre} ${[...ligands].sort((x, y) => x - y)}`, ['trigonal', atoms]);
+    }
+    return out.values();
+};
+
+// Breaks bonds of a type longer than rmax (length, units style), every `every` steps, as LAMMPS fix bond/break: each
+// atom picks its longest such bond, a bond whose two atoms both picked it breaks with the probability, and the angle
+// and trigonal terms over it go with it. The energy goes to ledger.topology.
 export function bondBreak(options = {}) {
     rejectUnknown('bondBreak', options, ['type', 'rmax', 'probability', 'every', 'rng']);
     const { type, rmax, probability = 1, every = 1, rng } = options;
@@ -22,22 +50,25 @@ export function bondBreak(options = {}) {
     return new Reaction({
         every, probability, choose: 'all', ...(rng !== undefined && { rng }),
         candidates: (sim, query) => {
-            const table = sim.topology.tables.bond, t0 = bondType('bondBreak', sim, type), out = [];
+            const table = sim.topology.tables.bond, t0 = bondType('bondBreak', sim, type), long = [];
             for (let t = 0; t < table.count; t++) {
                 if (table.type[t] !== t0) continue;
                 const i = table.atoms[2 * t], j = table.atoms[2 * t + 1], r = query.distance(i, j);
-                if (r > rmax) out.push({ atoms: [i, j], r });
+                if (r > rmax) long.push([i, j, r]);
             }
-            return out.sort((a, b) => b.r - a.r);
+            return mutual(long, (r, best) => r > best);
         },
-        apply: (tx, { atoms: [i, j] }) => tx.removeBond(i, j),
+        apply: (tx, { atoms: [i, j] }, sim) => {
+            for (const [kind, atoms] of termsOver(sim.topology, i, j)) tx.removeTerm(kind, atoms);
+            tx.removeBond(i, j);
+        },
     });
 }
 
-// Bonds pairs of species a and b (in either order for a === b) from rmin to rmax apart (length, units style) with a
-// bond of the type, each with the probability, every `every` steps, as LAMMPS fix bond/create: an atom gains at most
-// one bond per round, to its nearest candidate, and none past maxBonds bonds of the type. Commits without energy
-// accounting, so each round that makes a bond starts a new ledger epoch.
+// Bonds pairs of species a and b from rmin to rmax apart (length, units style) with a bond of the type, every `every`
+// steps, as LAMMPS fix bond/create: each atom with fewer than maxBonds bonds of the type picks its nearest such
+// partner it is not bonded to, and a pair that picked each other bonds with the probability. The energy goes to
+// ledger.topology.
 export function bondCreate(options = {}) {
     rejectUnknown('bondCreate', options, ['species', 'rmin', 'rmax', 'type', 'probability', 'maxBonds', 'every', 'rng']);
     const { species, rmin = 0, rmax, type, probability = 1, maxBonds = Infinity, every = 1, rng } = options;
@@ -51,7 +82,7 @@ export function bondCreate(options = {}) {
     return new Reaction({
         every, probability, choose: 'all', ...(rng !== undefined && { rng }),
         candidates: (sim, query) => {
-            const top = sim.topology, table = top.tables.bond, t0 = bondType('bondCreate', sim, type), out = [];
+            const top = sim.topology, table = top.tables.bond, t0 = bondType('bondCreate', sim, type), near = [];
             const room = i => {
                 let n = 0;
                 for (const t of table.termsOf(i)) if (table.type[t] === t0) n++;
@@ -60,9 +91,9 @@ export function bondCreate(options = {}) {
             const p = query.pairs(a, b, rmin, rmax);
             for (let k = 0; k < p.length; k += 2) {
                 const i = p[k], j = p[k + 1];
-                if (!top.has('bond', i, j) && room(i) && room(j)) out.push({ atoms: [i, j], r: query.distance(i, j) });
+                if (!top.has('bond', i, j) && room(i) && room(j)) near.push([i, j, query.distance(i, j)]);
             }
-            return out.sort((x, y) => x.r - y.r);
+            return mutual(near, (r, best) => r < best);
         },
         apply: (tx, { atoms: [i, j] }) => tx.addBond(type, i, j),
     });

@@ -459,7 +459,7 @@ class Transaction {
         this._hooks = [];
         this._open = true;
         this._atomsChanged = false;
-        this._touched = new Set();
+        this._touched = [];
         // Solvers of charges the other forces read (ConstantPotential): forces with resolve(store, sim) and gold.
         this._solvers = sim.forces.filter(f => typeof f.resolve === 'function' && f.enabled !== false);
         this._electrodes = this._solvers.map(s => ({ charge: this._gold(s, new Float64Array(s.gold.length)), field: s.field?.field }));
@@ -623,7 +623,7 @@ class Transaction {
         const top = this._top, old = top._blends.get(i);
         top._setBlend(i, blend);
         this._undo.push(() => top._setBlend(i, old));
-        this._touched.add(i);
+        this._touched.push(i);
         this._softChanged();
     }
 
@@ -664,7 +664,7 @@ class Transaction {
         if (!keepCharge) store.charge[i] = sp.q;
         this._atomsChanged = true;
         this._undo.push(() => { store.species[i] = old.species; store.mass[i] = old.mass; store.charge[i] = old.charge; store.radius[i] = old.radius; });
-        this._touched.add(i);
+        this._touched.push(i);
         this._changed(true);
     }
 
@@ -678,7 +678,7 @@ class Transaction {
         store.charge[i] = sim.units.toInternal('charge', q);
         this._atomsChanged = true;
         this._undo.push(() => { store.charge[i] = old; });
-        this._touched.add(i);
+        this._touched.push(i);
         this._changed(true);
     }
 
@@ -697,7 +697,7 @@ class Transaction {
         const boundary = sim.boundary;
         if (boundary && !boundary.contains(store.x[i], store.y[i], sim)) boundary.applyPosition(store, i, sim);
         this._undo.push(restore);
-        this._touched.add(i);
+        this._touched.push(i);
         top._posKey = top._speciesKey = ++top._clock;
         sim._forcesStale = true;
     }
@@ -713,13 +713,37 @@ class Transaction {
         store.vx[i] = units.toInternal('velocity', vx);
         store.vy[i] = units.toInternal('velocity', vy);
         this._undo.push(restore);
-        this._touched.add(i);
+        this._touched.push(i);
     }
 
     // The atoms the commands so far edited, in index order (constraint projections are not commands).
-    touched() { return [...this._touched].sort((a, b) => a - b); }
+    touched() { return [...new Set(this._touched)].sort((a, b) => a - b); }
 
-    _touch(atoms) { for (const a of atoms) this._touched.add(a); }
+    _touch(atoms) { for (const a of atoms) this._touched.push(a); }
+
+    // A savepoint: _undoTo(mark) undoes the commands made since and leaves the transaction open, for a caller that
+    // applies several edits in one transaction and drops some of them (Reaction).
+    _mark() {
+        return { undo: this._undo.length, hooks: this._hooks.length, soft: this._soft, touched: this._touched.length, atomsChanged: this._atomsChanged };
+    }
+
+    _touchedSince(mark) { return [...new Set(this._touched.slice(mark.touched))].sort((a, b) => a - b); }
+
+    _undoTo(mark) {
+        for (let k = this._undo.length - 1; k >= mark.undo; k--) this._undo[k]();
+        for (let k = this._hooks.length - 1; k >= mark.hooks; k--) this._hooks[k]();
+        this._undo.length = mark.undo;
+        this._hooks.length = mark.hooks;
+        this._soft = mark.soft;
+        this._touched.length = mark.touched;
+        this._atomsChanged = mark.atomsChanged;
+        // The undone store fields come back under the keys of the edited state, so fresh keys make the caches rebuild.
+        const top = this._top, sim = top.sim;
+        top._speciesChanged();
+        top._posKey = ++top._clock;
+        sim.topologyVersion++;
+        sim._forcesStale = true;
+    }
 
     _notMember(where, i) {
         const store = this._top.sim.store, b = store.body[i];

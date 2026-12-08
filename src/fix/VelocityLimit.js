@@ -3,10 +3,12 @@ import { FORCE_CONV } from '../utils/units.js';
 import { rejectUnknown } from '../utils/validate.js';
 
 // Caps the speed of the group's atoms at maxDisplacement / dt, so that none moves more than maxDisplacement (Å) in a
-// step, as LAMMPS fix nve/limit xmax. The integrator caps after each kick and before each drift, so a thermostat acting
-// between the drifts is capped too. The kinetic energy it removes is tallied as heat (kcal/mol), as a thermostat's.
-// The group is a Group, a name of sim.groups or atom indices, copied at sim.addVelocityLimit; rigid members, fixed and
-// kinematic atoms in it are left alone.
+// step, as LAMMPS fix nve/limit xmax. The integrator caps after each kick's constraint projection and before each
+// drift, so a thermostat acting between the drifts is capped too. An atom held by holonomic constraints is slowed with
+// every atom they join it to, by one factor, which keeps their velocities on the constraints; its displacement then
+// exceeds the bound only by the position projection's correction, of order maxDisplacement^2 over the bond length.
+// The kinetic energy removed is tallied as heat (kcal/mol), as a thermostat's. The group is a Group, a name of
+// sim.groups or atom indices, copied at sim.addVelocityLimit; rigid members, fixed and kinematic atoms are left alone.
 export class VelocityLimit {
     constructor(options = {}) {
         rejectUnknown('VelocityLimit', options, ['group', 'maxDisplacement']);
@@ -19,6 +21,7 @@ export class VelocityLimit {
         this.heat = 0;
         this.group = null;
         this._given = group;
+        this._cache = null;
     }
 
     _attach(sim) {
@@ -32,19 +35,55 @@ export class VelocityLimit {
 
     cap(sim) {
         const { vx, vy, mass, body, fixed, kinematic } = sim.store, idx = this.group.indices;
-        const vmax = this.maxDisplacement / sim.dt, v2max = vmax * vmax;
-        let dk = 0;
+        const vmax = this.maxDisplacement / sim.dt, v2max = vmax * vmax, clusters = this._clusters(sim);
+        let dk = 0, scale = null;
         for (let n = 0; n < idx.length; n++) {
             const i = idx[n];
             if (body[i] >= 0 || fixed[i] || kinematic[i]) continue;
             const s2 = vx[i] * vx[i] + vy[i] * vy[i];
             if (!(s2 > v2max)) continue;
-            const f = vmax / Math.sqrt(s2);
+            const f = vmax / Math.sqrt(s2), root = clusters ? clusters.root[i] : -1;
+            if (root >= 0) {
+                scale ??= new Map();
+                scale.set(root, Math.min(scale.get(root) ?? 1, f));
+                continue;
+            }
             vx[i] *= f;
             vy[i] *= f;
-            dk += 0.5 * mass[i] * (v2max - s2);
+            dk += 0.5 * mass[i] * (f * f - 1) * s2;
+        }
+        if (scale) for (const [root, f] of scale) for (const j of clusters.members.get(root)) {
+            if (body[j] >= 0 || kinematic[j]) continue;
+            const s2 = vx[j] * vx[j] + vy[j] * vy[j];
+            vx[j] *= f;
+            vy[j] *= f;
+            dk += 0.5 * mass[j] * (f * f - 1) * s2;
         }
         if (dk) this.heat += dk / FORCE_CONV;
+    }
+
+    // The atoms the holonomic constraints join (root[i], -1 for an unconstrained atom, and members by root), rebuilt
+    // when the constraints, their pairs or the topology change.
+    _clusters(sim) {
+        const holonomic = sim._holonomic();
+        if (!holonomic.length) return null;
+        const pairs = holonomic.map(c => {
+            if (!Array.isArray(c.pairs)) throw new RangeError(`VelocityLimit: the holonomic ${c.constructor.name} lists no atom pairs (pairs), so the atoms it joins cannot be slowed together`);
+            return c.pairs;
+        });
+        const n = sim.store.count, key = sim.topologyVersion, c = this._cache;
+        if (c && c.key === key && c.n === n && c.pairs.length === pairs.length && c.pairs.every((p, k) => p === pairs[k] && p.length === c.lengths[k])) return c;
+        const parent = Int32Array.from({ length: n }, (_, k) => k), joined = new Uint8Array(n);
+        const find = i => { while (parent[i] !== i) i = parent[i] = parent[parent[i]]; return i; };
+        for (const list of pairs) for (const [i, j] of list) { parent[find(i)] = find(j); joined[i] = joined[j] = 1; }
+        const root = new Int32Array(n).fill(-1), members = new Map();
+        for (let i = 0; i < n; i++) {
+            if (!joined[i]) continue;
+            const r = root[i] = find(i);
+            if (!members.has(r)) members.set(r, []);
+            members.get(r).push(i);
+        }
+        return (this._cache = { key, n, pairs, lengths: pairs.map(p => p.length), root, members });
     }
 
     onRemove(index, last) { this.group.onRemove(index, last); }
