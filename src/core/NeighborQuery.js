@@ -1,9 +1,15 @@
 // Neighbour queries for choosing reaction candidates. Lengths are in the units style's length, angles in degrees.
 // within() and pairs() return views of buffers reused by the next call of either: copy what you keep.
+// Cells are never finer than the box over this many per side, which bounds the head array at 1024^2 entries (4 MB)
+// however small the radius asked.
+const MAX_CELLS_PER_SIDE = 1024;
+
 export class NeighborQuery {
     constructor(sim) {
         this._sim = sim;
-        this._stamp = null;
+        this._key = new Float64Array(6);
+        this._built = false;
+        this._len = 0;
         this._cell = 0;
         this._nx = 1;
         this._ny = 1;
@@ -29,42 +35,43 @@ export class NeighborQuery {
     }
 
     _ensure(cell) {
-        const sim = this._sim, store = sim.store, n = store.count;
-        const stamp = `${sim.timeFs}|${sim._forceEvaluations}|${n}|${sim.topology.positionKey}|${sim.topologyVersion}`;
-        if (stamp === this._stamp && cell <= this._cell) return;
-        const bc = sim.boundary, W = sim.width, H = sim.height;
-        const c = Math.max(cell, this._stamp === stamp ? this._cell : 0, 1e-9);
-        const fold = (v, L, per) => per ? v - L * Math.floor(v / L) : v;
-        const nx = bc?.periodicX ? Math.max(1, Math.min(Math.floor(W / c), 1 << 12)) : Math.max(1, Math.min(Math.floor(W / c), 1 << 12));
-        const ny = bc?.periodicY ? Math.max(1, Math.min(Math.floor(H / c), 1 << 12)) : Math.max(1, Math.min(Math.floor(H / c), 1 << 12));
-        this._nx = (bc?.periodicX && nx < 3) ? 1 : nx;
-        this._ny = (bc?.periodicY && ny < 3) ? 1 : ny;
-        const NX = this._nx, NY = this._ny;
+        const sim = this._sim, store = sim.store, n = store.count, key = this._key;
+        const t = sim.timeFs, e = sim._forceEvaluations, m = sim.staleMarks, p = sim.topology.positionKey, v = sim.topologyVersion;
+        const same = key[0] === t && key[1] === e && key[2] === n && key[3] === m && key[4] === p && key[5] === v && this._built;
+        if (same && cell <= this._cell) return;
+        const bc = sim.boundary, W = sim.width, H = sim.height, px = !!bc?.periodicX, py = !!bc?.periodicY;
+        const c = Math.max(cell, same ? this._cell : 0, Math.min(W, H) / MAX_CELLS_PER_SIDE);
+        const nx = Math.max(1, Math.floor(W / c)), ny = Math.max(1, Math.floor(H / c));
+        const NX = this._nx = px && nx < 3 ? 1 : nx, NY = this._ny = py && ny < 3 ? 1 : ny;
         const cw = W / NX, ch = H / NY;
         if (this._head.length < NX * NY) this._head = new Int32Array(NX * NY);
         this._head.fill(-1, 0, NX * NY);
         if (this._next.length < n) { this._next = new Int32Array(n * 2); this._cx = new Int32Array(n * 2); this._cy = new Int32Array(n * 2); }
+        if (this._out.length < n) this._out = new Int32Array(n * 2);
         const { x, y } = store;
         for (let k = 0; k < n; k++) {
-            const cx = Math.max(0, Math.min(NX - 1, Math.floor(fold(x[k], W, bc?.periodicX) / cw) | 0));
-            const cy = Math.max(0, Math.min(NY - 1, Math.floor(fold(y[k], H, bc?.periodicY) / ch) | 0));
+            const xk = px ? x[k] - W * Math.floor(x[k] / W) : x[k], yk = py ? y[k] - H * Math.floor(y[k] / H) : y[k];
+            const cx = Math.max(0, Math.min(NX - 1, Math.floor(xk / cw))), cy = Math.max(0, Math.min(NY - 1, Math.floor(yk / ch)));
             this._cx[k] = cx; this._cy[k] = cy;
             this._next[k] = this._head[cy * NX + cx];
             this._head[cy * NX + cx] = k;
         }
-        this._stamp = stamp;
+        key[0] = t; key[1] = e; key[2] = n; key[3] = m; key[4] = p; key[5] = v;
+        this._built = true;
         this._cell = c;
         this.builds++;
     }
 
-    _push(len, a, b) {
-        if (len + 2 > this._out.length) { const o = new Int32Array(this._out.length * 2); o.set(this._out); this._out = o; }
-        this._out[len] = a; this._out[len + 1] = b;
+    _grow(need) {
+        if (need <= this._out.length) return;
+        const o = new Int32Array(Math.max(need, this._out.length * 2));
+        o.set(this._out);
+        this._out = o;
     }
 
-    // Visits atoms j in the 3x3 cell block around atom i; cb(j) returns nothing.
-    _around(i, cb) {
-        const NX = this._nx, NY = this._ny, bc = this._sim.boundary;
+    // Appends to _out from this._len: j for each hit (pairMode false), or i, j (pairMode true). spB null matches any species.
+    _scan(i, lo2, hi2, spB, skipBelow, pairMode) {
+        const NX = this._nx, NY = this._ny, bc = this._sim.boundary, sp = this._sim.store.species;
         const cx0 = this._cx[i], cy0 = this._cy[i];
         const xl = NX === 1 ? 0 : -1, xh = NX === 1 ? 0 : 1, yl = NY === 1 ? 0 : -1, yh = NY === 1 ? 0 : 1;
         for (let dy = yl; dy <= yh; dy++) {
@@ -73,43 +80,40 @@ export class NeighborQuery {
             for (let dx = xl; dx <= xh; dx++) {
                 let cx = cx0 + dx;
                 if (cx < 0 || cx >= NX) { if (!bc?.periodicX) continue; cx = (cx + NX) % NX; }
-                for (let j = this._head[cy * NX + cx]; j >= 0; j = this._next[j]) cb(j);
+                for (let j = this._head[cy * NX + cx]; j >= 0; j = this._next[j]) {
+                    if (j === i || j < skipBelow || (spB !== null && sp[j] !== spB)) continue;
+                    const d2 = this._delta(i, j);
+                    if (d2 < lo2 || d2 > hi2) continue;
+                    this._grow(this._len + 2);
+                    if (pairMode) this._out[this._len++] = i;
+                    this._out[this._len++] = j;
+                }
             }
         }
     }
 
-    // Atoms j != i within r of atom i (minimum image). Returns a reused Int32Array view.
+    // Atoms j != i within r of atom i (minimum image). Returns a view of a buffer reused by the next within() or pairs().
     within(i, r) {
         const sim = this._sim, n = sim.store.count;
-        if (!Number.isInteger(i) || i < 0 || i >= n) throw new RangeError(`query.within: atom ${i} is not in 0..${n - 1}`);
+        this._check('within', i);
         if (!(r >= 0)) throw new RangeError(`query.within: r must be a number >= 0, got ${r}`);
-        const R = sim.units.toInternal('length', r), R2 = R * R;
+        const R = sim.units.toInternal('length', r);
         this._ensure(R);
-        let len = 0;
-        this._around(i, j => {
-            if (j !== i && this._delta(i, j) <= R2) this._out[len++] = j;
-        });
-        return this._out.subarray(0, len);
+        this._len = 0;
+        this._scan(i, 0, R * R, null, 0, false);
+        return this._out.subarray(0, this._len);
     }
 
-    // Flat [i0, j0, i1, j1, ...] with species a at i and species b at j, rmin <= distance <= rmax; i < j when a === b.
-    // Returns a reused Int32Array view.
+    // Flat [i0, j0, i1, j1, ...] with species a at i and b at j, rmin <= distance <= rmax; i < j when a === b.
+    // Returns a view of a buffer reused by the next within() or pairs(); for a !== b the pairs are not ordered by i < j.
     pairs(a, b, rmin, rmax) {
-        const sim = this._sim, store = sim.store, n = store.count;
+        const sim = this._sim, n = sim.store.count, sp = sim.store.species;
         if (!(rmin >= 0) || !(rmax >= rmin)) throw new RangeError(`query.pairs: need 0 <= rmin <= rmax, got ${rmin}, ${rmax}`);
         const lo = sim.units.toInternal('length', rmin), hi = sim.units.toInternal('length', rmax);
-        const lo2 = lo * lo, hi2 = hi * hi, sp = store.species, same = a === b;
         this._ensure(hi);
-        let len = 0;
-        for (let i = 0; i < n; i++) {
-            if (sp[i] !== a) continue;
-            this._around(i, j => {
-                if (sp[j] !== b || j === i || (same && j < i)) return;
-                const d2 = this._delta(i, j);
-                if (d2 >= lo2 && d2 <= hi2) { this._push(len, i, j); len += 2; }
-            });
-        }
-        return this._out.subarray(0, len);
+        this._len = 0;
+        for (let i = 0; i < n; i++) if (sp[i] === a) this._scan(i, lo * lo, hi * hi, b, a === b ? i + 1 : 0, true);
+        return this._out.subarray(0, this._len);
     }
 
     distance(i, j) {

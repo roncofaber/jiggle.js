@@ -124,6 +124,8 @@ function loop(now) {
 
 `within` and `pairs` return views of a buffer that the next call of either overwrites: copy what you keep.
 
+Writing `store.x` or `store.y` directly between steps is not seen until the next step or topology edit.
+
 ## Forces
 
 The sources follow LAMMPS's categories: `src/pair`, `src/bond`, `src/angle`, `src/kspace`, `src/fix`, `src/compute` and `src/boundary`, with the non-physical demo forces in `src/effects`. Everything is exported from the package root, which is the only entry an install exposes; the folders matter when working in a checkout (see [Source layout](../CONTRIBUTING.md#source-layout)).

@@ -60,6 +60,8 @@ export class Simulation {
         for (let i = 0; i < count; i++) this.store.add(this._mkDesc());
     }
 
+    get staleMarks() { return this._staleMarks; }
+
     get query() { return this._query ??= new NeighborQuery(this); }
 
     _mkDesc(species = 'default') {

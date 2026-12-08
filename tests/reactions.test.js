@@ -46,10 +46,29 @@ test('the neighbour query matches a brute-force search under periodic and open b
     });
 });
 
-test('the neighbour query follows atoms moved by a position edit', () => {
+test('within returns every neighbour of a fresh query, past the first buffer size', () => {
+    const sim = box(new PeriodicBoundary(), 10);
+    let want = 0;
+    for (let j = 1; j < 200; j++) if (Math.hypot(...minimum(sim, 0, j)) <= 16) want++;
+    assert.ok(want > 64);
+    assert.equal(sim.query.within(0, 16).length, want);
+});
+
+test('the neighbour query sees an atom removed and another added at the same count', () => {
+    const sim = new Simulation({ width: 40, height: 30 });
+    for (const [x, y] of [[10, 10], [30, 20], [11, 10]]) sim.store.add({ x, y });
+    assert.deepEqual([...sim.query.within(1, 2)], []);
+    sim.removeParticle(2);
+    sim.addParticle({ x: 31, y: 20.5 });
+    assert.deepEqual([...sim.query.within(1, 2)], [2]);
+});
+
+test('the neighbour query follows a transaction edit and its rollback', () => {
     const sim = box(new PeriodicBoundary(), 3), q = sim.query;
-    const before = [...q.within(0, 2)];
-    sim.topology.setPosition(0, sim.store.x[1] + 0.5, sim.store.y[1]);
+    const tx = sim.topology.begin();
+    assert.ok(!q.within(0, 2).includes(1));
+    tx.setPosition(0, sim.store.x[1] + 0.5, sim.store.y[1]);
     assert.ok(q.within(0, 2).includes(1));
-    assert.ok(!before.includes(1));
+    tx.rollback();
+    assert.ok(!q.within(0, 2).includes(1));
 });
