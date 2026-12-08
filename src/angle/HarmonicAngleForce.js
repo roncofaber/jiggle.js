@@ -27,13 +27,13 @@ export class HarmonicAngleForce extends BondedForce {
         }
     }
 
-    apply(store, sim) {
+    applyTerms(store, sim, from, to) {
         const { fx, fy } = store;
         this._each(store, sim, (i, j, k, f1x, f1y, f3x, f3y) => {
             fx[i] += f1x; fy[i] += f1y;
             fx[j] -= f1x + f3x; fy[j] -= f1y + f3y;
             fx[k] += f3x; fy[k] += f3y;
-        });
+        }, from, to);
     }
 
     potentialEnergy(store, sim, from, to) {

@@ -41,7 +41,7 @@ export class TrigonalForce extends BondedForce {
         return e;
     }
 
-    apply(store, sim) { this._sum(store, sim, store.fx, store.fy); }
+    applyTerms(store, sim, from, to) { this._sum(store, sim, store.fx, store.fy, from, to); }
 
     potentialEnergy(store, sim, from, to) { return this._sum(store, sim, null, null, from, to); }
 }

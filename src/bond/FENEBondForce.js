@@ -35,12 +35,12 @@ export class FENEBondForce extends BondedForce {
         }
     }
 
-    apply(store, sim) {
+    applyTerms(store, sim, from, to) {
         const { fx, fy } = store;
         this._each(store, sim, (i, j, dx, dy, f) => {
             fx[i] += f * dx; fy[i] += f * dy;
             fx[j] -= f * dx; fy[j] -= f * dy;
-        });
+        }, from, to);
     }
 
     potentialEnergy(store, sim, from, to) {

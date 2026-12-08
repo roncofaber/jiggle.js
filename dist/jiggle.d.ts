@@ -1229,7 +1229,7 @@ export interface SwitchOptions {
     onDone?: ((sim: Simulation) => void) | null;
 }
 
-/** A schedule that ramps term weights, charges, pair blends and restraints over time (LAMMPS fix adapt), with its work at fixed positions in sim.ledger.topology so that conserved stays flat. Without charges a step is measured locally (blend corrections, termEnergy, restraint energies) and booked; it evaluates no full potential. */
+/** A schedule that ramps term weights, charges, pair blends and restraints over time (LAMMPS fix adapt), with its work at fixed positions in sim.ledger.topology so that conserved stays flat. Without charges a step is measured locally (blend corrections, termEnergy, restraint energies) and booked, and the forces are patched locally (blend correction, termForces and restraint forces, after minus before); it evaluates no full potential or forces. */
 export class Switch {
     constructor(options: SwitchOptions);
     readonly duration: number;
@@ -1237,7 +1237,7 @@ export class Switch {
     /** From 0 at addSwitch to 1 at completion. */
     readonly progress: number;
     readonly done: boolean;
-    /** The energy put in at fixed positions so far, start values included, in the units style. */
+    /** The potential work at fixed positions so far, start values included, in the units style; the ledger also takes the kinetic energy a mass change moves at completion, which this leaves out. */
     readonly work: number;
     /** The atoms of its entries, held while it runs, in index order. */
     readonly atoms: number[];
@@ -1552,10 +1552,14 @@ export class BondedForce extends Force {
     readonly topology: Topology | null;
     /** Bond types left out because SHAKE holds them (on a topology only). */
     readonly skipTypes: Set<string>;
-    /** True on the built-in styles, which multiply each term's energy and force by table.weight[t]; topology.setWeight refuses a kind whose force does not say so. */
+    /** True on the built-in styles, which multiply each term's energy and force by table.weight[t] and take only the terms from to to - 1 in applyTerms and potentialEnergy(store, sim, from, to); a style that sets it must do both. topology.setWeight refuses a kind whose force does not say so. */
     weighted?: boolean;
     /** The energy of term t of the force's table at weight 1 (kcal/mol, 0 for a skipped type): the derivative of the energy in the term's weight. */
     termEnergy(store: ParticleStore, sim: Simulation, t: number): number;
+    /** Adds scale times the forces of term t at weight 1 to store.fx and fy: with the weight change as scale, the force change of that setWeight at fixed positions. */
+    termForces(store: ParticleStore, sim: Simulation, t: number, scale: number): void;
+    /** The forces of the terms from to to - 1 (all by default); apply calls it for every term. */
+    applyTerms(store: ParticleStore, sim: Simulation, from?: number, to?: number): void;
     assertRemovable(): void;
 }
 /** E = K (r - r0)^2. */

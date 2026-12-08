@@ -7,8 +7,9 @@ const ARITY = { bond: 2, angle: 3, trigonal: 4 };
 // On a topology ({ topology, kind, skipTypes }) the force reads the topology's table and coefficient rows on every
 // call, converting a coefficient with fromTopology[key] where the topology stores it in other units, and leaves out
 // the terms whose type is in skipTypes; a style multiplies each term's energy and force by table.weight[t] and says
-// so with weighted = true (topology.setWeight), and its potentialEnergy(store, sim, from, to) then sums only the terms
-// with index from to to - 1, which termEnergy reads. From an explicit list it holds a private table with one type per term,
+// so with weighted = true (topology.setWeight). A style implements applyTerms(store, sim, from, to), which apply calls
+// for every term, and potentialEnergy(store, sim, from, to); with a range both take only the terms with index from to
+// to - 1, which termEnergy and termForces read, and a weighted style must honour it. From an explicit list it holds a private table with one type per term,
 // whose atom indices cannot follow a swap-remove, so removing a particle is refused.
 export class BondedForce extends Force {
     constructor({ kind, keys, list, atoms, fromTopology = {} }, { topology = null, kind: given = kind, skipTypes = null } = {}) {
@@ -52,6 +53,16 @@ export class BondedForce extends Force {
         this._coefficients = c;
         this._skip = this.skipTypes.size ? skip : null;
         this._typesSeen = rows.length;
+    }
+
+    apply(store, sim) { this.applyTerms(store, sim); }
+
+    // Adds scale times the forces of term t at weight 1 to store.fx and fy: with the weight change as scale, the force
+    // change of a setWeight at fixed positions.
+    termForces(store, sim, t, scale) {
+        const weight = this._table.weight, w = weight[t];
+        weight[t] = scale;
+        try { this.applyTerms(store, sim, t, t + 1); } finally { weight[t] = w; }
     }
 
     // The energy of term t at weight 1 (kcal/mol, 0 for a skipped type): the derivative of the energy in the term's

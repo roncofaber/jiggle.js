@@ -21,14 +21,14 @@ export class HarmonicBondForce extends BondedForce {
         }
     }
 
-    apply(store, sim) {
+    applyTerms(store, sim, from, to) {
         const { fx, fy } = store;
         this._each(store, sim, (i, j, dx, dy, r, K, r0) => {
             if (r === 0) return;
             const f = -2 * K * (r - r0) / r;
             fx[i] += f * dx; fy[i] += f * dy;
             fx[j] -= f * dx; fy[j] -= f * dy;
-        });
+        }, from, to);
     }
 
     potentialEnergy(store, sim, from, to) {

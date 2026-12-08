@@ -30,7 +30,7 @@ const entry = (where, e, keys) => {
 // units style), as LAMMPS fix adapt; sim.addSwitch(sw) starts it. At each step's end w = shape(t / duration) sets every
 // quantity to from + w (to - from) in one topology transaction, and the energy change at fixed positions goes to the
 // ledger's topology term, so conserved stays flat. Without charges the change is measured from the terms, blends and
-// restraints alone and booked ({ work: true }); a charge moves Coulomb, k-space and constant-potential energies, so a
+// restraints alone and booked ({ work: true }), and the forces are patched the same way; a charge moves Coulomb, k-space and constant-potential energies, so a
 // step that sets charges, and the completion when it changes a species, is measured by an energy transaction. At the
 // end the blends are cleared, an atom blended to 1 takes its blend species (keeping its charge), the Switch removes
 // itself and onDone(sim) runs.
@@ -72,6 +72,8 @@ export class Switch {
         this._atoms = new Set();
         this._termForces = null;
         this._restraintForces = [];
+        this._fx = null;
+        this._fy = null;
         this._hook = sim => this._step(sim);
     }
 
@@ -139,24 +141,25 @@ export class Switch {
         try { this._apply(sim, 0); } catch (e) { this._sim = null; this._atoms = new Set(); throw e; }
     }
 
-    // The forces that read each term kind's table, which give one term's energy (termEnergy) for a step without charges.
+    // The forces that read each term kind's table, which give one term's energy and forces (termEnergy, applyTerms) for a
+    // step without charges.
     _readers(sim) {
         const out = new Map(), top = sim.topology;
         for (const e of this.terms) {
             if (!Object.hasOwn(top.tables, e.kind) || out.has(e.kind)) continue;
             const table = top.tables[e.kind], forces = sim.forces.filter(f => f._table === table);
             out.set(e.kind, forces);
-            const f = this.charges.length ? null : forces.find(force => typeof force.termEnergy !== 'function');
-            if (f) throw new RangeError(`addSwitch: the ${e.kind} force ${f.constructor.name} gives no single term's energy (termEnergy), so the Switch cannot measure its work`);
+            const f = this.charges.length ? null : forces.find(force => typeof force.termEnergy !== 'function' || typeof force.applyTerms !== 'function');
+            if (f) throw new RangeError(`addSwitch: the ${e.kind} force ${f.constructor.name} gives no single term's energy and forces (termEnergy, applyTerms), so the Switch cannot measure its work`);
         }
         return out;
     }
 
     _step(sim) {
-        if (sim.topology.inTransaction) throw new RangeError('Switch: a topology transaction is open at the end of a step; commit or roll it back before stepping');
+        if (sim.topology.inTransaction) throw new RangeError('Switch: a topology transaction is open during a step; commit or roll it back before stepping');
         const elapsed = this._elapsed + sim.dt;
         // Within rounding of the duration, so that a duration a whole number of steps long takes that many.
-        this._apply(sim, elapsed >= this._duration * (1 - 1e-12) ? 1 : elapsed / this._duration);
+        this._apply(sim, elapsed >= this._duration * (1 - 1e-12) ? 1 : elapsed / this._duration, true);
         this._elapsed = elapsed;
         if (this.done) {
             sim._endSwitch(this);
@@ -164,11 +167,14 @@ export class Switch {
         }
     }
 
-    // Sets every quantity to its value at progress s, and at s = 1 completes, in one transaction.
-    _apply(sim, s) {
+    // Sets every quantity to its value at progress s, and at s = 1 completes, in one transaction. With patch, in a step
+    // without charges or species changes whose forces are current, the forces are brought to the new values locally
+    // instead of evaluated again: the forces of what the Switch sets, after minus before, which is exact.
+    _apply(sim, s, patch = false) {
         const top = sim.topology, store = sim.store, w = SHAPES[this.shape](s), end = s >= 1;
         const mix = (a, b) => (end ? b : a + w * (b - a)), at = e => mix(e.from, e.to);
         const measured = this.charges.length > 0 || (end && this.blends.some(e => e.to === 1));
+        const patched = patch && !measured && !sim._forcesStale ? this._before(sim) : null;
         const tx = top.begin(measured ? { energy: true } : { work: true });
         try {
             let dU = measured ? 0 : -this._local(sim);
@@ -176,7 +182,10 @@ export class Switch {
                 const value = at(e), forces = measured ? null : this._termForces.get(e.kind);
                 const t = forces ? top.tables[e.kind].find(e.atoms) : -1, old = t >= 0 ? top.tables[e.kind].weight[t] : 0;
                 tx.setWeight(e.kind, e.atoms, value);
-                if (t >= 0) for (const f of forces) if (f.enabled !== false) dU += (value - old) * f.termEnergy(store, sim, t);
+                if (t >= 0) for (const f of forces) if (f.enabled !== false) {
+                    dU += (value - old) * f.termEnergy(store, sim, t);
+                    if (patched && value !== old) patched.terms.push(f, t, value - old);
+                }
             }
             for (const e of this.charges) tx.setCharge(e.atom, at(e));
             for (const e of this.blends) tx.setBlend(e.atom, e.species, at(e));
@@ -199,6 +208,37 @@ export class Switch {
         }
         this.progress = s;
         if (end) this.done = true;
+        if (patched) this._patch(sim, patched);
+    }
+
+    // The forces of the blends and restraints before the edit, into scratch arrays, and the term weight changes to come.
+    _before(sim) {
+        const store = sim.store, n = store.count;
+        if (!this._fx || this._fx.length < n) { this._fx = new Float64Array(n); this._fy = new Float64Array(n); }
+        const fx = this._fx.fill(0, 0, n), fy = this._fy.fill(0, 0, n);
+        this._localForces(sim, { x: store.x, y: store.y, fx, fy });
+        return { terms: [] };
+    }
+
+    _patch(sim, { terms }) {
+        const store = sim.store, { fx, fy, count } = store, bx = this._fx, by = this._fy;
+        try {
+            for (let i = 0; i < count; i++) { fx[i] -= bx[i]; fy[i] -= by[i]; }
+            this._localForces(sim, store);
+            for (let k = 0; k < terms.length; k += 3) terms[k].termForces(store, sim, terms[k + 1], terms[k + 2]);
+            for (const set of sim.sets) set.gatherForces(sim);
+            sim._forcesStale = false;
+        } catch (e) {
+            sim._forcesStale = true;
+            throw e;
+        }
+    }
+
+    // Adds the forces of what depends on the blend weights and the restraint parameters alone to out.fx and out.fy.
+    _localForces(sim, out) {
+        const store = sim.store;
+        if (this.blends.length) for (const f of sim.forces) if (f.enabled !== false && typeof f.blendCorrection === 'function') f.blendCorrection(store, sim, out.fx, out.fy);
+        for (const f of this._restraintForces) if (f.enabled !== false) f.apply(out, sim);
     }
 
     // The energy (kcal/mol) of what depends on the blend weights and the restraint parameters alone: the pair forces'

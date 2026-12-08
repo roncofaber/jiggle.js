@@ -150,7 +150,7 @@ test('a restraint edit inside a transaction is rolled back and committed with it
     assert.ok(!sim.topology.inTransaction);
 });
 
-const waterDimer = ({ style = 'lj/cut/coul/dsf', timestep = 0.25, temperature = 300 } = {}) => {
+const waterDimer = ({ style = 'lj/cut/coul/dsf', timestep = 0.25, temperature = 300, rigid = false } = {}) => {
     const h = (ox, oy, deg) => ({ species: 'Hw', x: ox + 0.9572 * Math.cos(deg * Math.PI / 180), y: oy + 0.9572 * Math.sin(deg * Math.PI / 180) });
     return createSystem({
         box: { width: 30, height: 30 }, integrator: 'verlet', timestep, seed: 3,
@@ -165,18 +165,24 @@ const waterDimer = ({ style = 'lj/cut/coul/dsf', timestep = 0.25, temperature = 
         bond: { style: 'harmonic' }, angle: { style: 'harmonic' },
         bonds: [['OH', 0, 1], ['OH', 0, 2], ['OH', 3, 4], ['OH', 3, 5]], angles: [['HOH', 1, 0, 2], ['HOH', 4, 3, 5]],
         ...(temperature && { velocity: { temperature } }),
+        ...(rigid && { rigid: {
+            templates: { water: [{ species: 'Ow', dx: 0, dy: 0 }, { species: 'Hw', dx: 0.7570, dy: 0.5859 }, { species: 'Hw', dx: -0.7570, dy: 0.5859 }] },
+            molecules: [{ template: 'water', x: 18, y: 16 }],
+        } }),
     });
 };
 
 test('conserved stays flat across a switch in NVE', () => {
     const drift = withSwitch => {
-        const sim = waterDimer(), c0 = sim.energy().conserved;
-        if (withSwitch) sim.addSwitch(new Switch({ duration: 100, terms: [{ kind: 'bond', atoms: [0, 1], from: 1, to: 0 }], blends: [{ atom: 1, species: 'Hx', from: 0, to: 1 }] }));
+        const sim = waterDimer(), c0 = sim.energy().conserved, evaluations = [];
         let worst = 0;
         for (let n = 0; n < 600; n++) {
+            if (withSwitch && n === 1) sim.addSwitch(new Switch({ duration: 100, terms: [{ kind: 'bond', atoms: [0, 1], from: 1, to: 0 }], blends: [{ atom: 1, species: 'Hx', from: 0, to: 1 }] }));
+            evaluations.push(sim._forceEvaluations);
             sim.step();
             worst = Math.max(worst, Math.abs(sim.energy().conserved - c0));
         }
+        if (withSwitch) assert.deepEqual([evaluations[2] - evaluations[1], evaluations[300] - evaluations[2]], [2, 298], 'the start values are evaluated at the next step, then one evaluation per step');
         if (withSwitch) assert.deepEqual([sim.switches.length, sim.store.species[1], sim.topology.blends().length, sim.topology.tables.bond.weight[0]], [0, 'Hx', 0, 0]);
         return worst;
     };
@@ -216,6 +222,25 @@ test('a finished switch leaves the same state as instant edits', () => {
     assert.deepEqual(state(sim), state(twin));
     const u = sim.energy().potential, v = twin.energy().potential;
     assert.ok(Math.abs(u - v) <= 1e-12 * Math.abs(v), `${u} vs ${v}`);
+});
+
+test('a switch step patches the forces to those of a full evaluation, rigid bodies included', () => {
+    for (const style of ['lj/cut/coul/dsf', 'lj/sf/coul/dsf']) {
+        const sim = waterDimer({ style, rigid: true });
+        sim.addForce(new RestraintForce({ entries: [{ atoms: [1, 3], k: 2, r0: 2 }, { atom: 7, point: { x: 18, y: 14 }, k: 1 }] }));
+        sim.addSwitch(new Switch({
+            duration: 50, terms: [{ kind: 'bond', atoms: [0, 1], from: 1, to: 0 }],
+            blends: [{ atom: 1, species: 'Hx', from: 0, to: 1 }, { atom: 7, species: 'Hx', from: 0, to: 1 }],
+            restraints: [{ force: sim.forces.at(-1), index: 0, from: { k: 2 }, to: { k: 8 } }],
+        }));
+        for (let n = 0; n < 5; n++) sim.step();
+        const set = sim.sets.find(s => s.torque), n = sim.store.count, b = set.count;
+        const forces = () => [...sim.store.fx.subarray(0, n), ...sim.store.fy.subarray(0, n), ...set.fx.subarray(0, b), ...set.fy.subarray(0, b), ...set.torque.subarray(0, b)];
+        const patched = forces();
+        sim.computeForces();
+        const fresh = forces(), scale = Math.max(...fresh.map(Math.abs));
+        patched.forEach((v, k) => assert.ok(Math.abs(v - fresh[k]) <= 1e-9 * scale, `${style} [${k}]: patched ${v}, evaluated ${fresh[k]}`));
+    }
 });
 
 test('the work a switch books equals the potential change at fixed positions', () => {
