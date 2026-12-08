@@ -111,6 +111,19 @@ function loop(now) {
 | `maxStepsPerFrame` | `5` | Catch-up cap after a stall or hidden tab |
 | `maxFrameSeconds` | `0.25` | Clamp for a single frame's elapsed time |
 
+## Neighbour query
+
+`sim.query` is built on first use and finds candidates for reactions, with the boundary's minimum image. Lengths are in the units style's length, angles in degrees. The cell grid is rebuilt when the simulation has stepped, atoms were added or removed, or a topology edit moved an atom.
+
+| Method | Returns |
+|--------|---------|
+| `within(i, r)` | `Int32Array` of atoms `j != i` within `r` of atom `i` |
+| `pairs(a, b, rmin, rmax)` | flat `Int32Array` `[i0, j0, i1, j1, ...]` with species `a` at `i` and `b` at `j`, distance in `[rmin, rmax]`; `i < j` when `a === b` |
+| `distance(i, j)` | minimum-image distance |
+| `angle(i, j, k)` | angle at vertex `j`, in degrees |
+
+`within` and `pairs` return views of a buffer that the next call of either overwrites: copy what you keep.
+
 ## Forces
 
 The sources follow LAMMPS's categories: `src/pair`, `src/bond`, `src/angle`, `src/kspace`, `src/fix`, `src/compute` and `src/boundary`, with the non-physical demo forces in `src/effects`. Everything is exported from the package root, which is the only entry an install exposes; the folders matter when working in a checkout (see [Source layout](../CONTRIBUTING.md#source-layout)).

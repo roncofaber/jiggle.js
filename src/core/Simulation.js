@@ -8,6 +8,7 @@ import { Group }             from './Group.js';
 import { Constraint, jointly } from '../constrain/Constraint.js';
 import { EnergyLedger }      from './EnergyLedger.js';
 import { Topology }          from './Topology.js';
+import { NeighborQuery }     from './NeighborQuery.js';
 import { AtomSet }           from '../integrate/AtomSet.js';
 import { BAOABIntegrator }   from '../integrate/BAOABIntegrator.js';
 import { LangevinThermostat } from '../thermostat/LangevinThermostat.js';
@@ -58,6 +59,8 @@ export class Simulation {
         this.topology        = new Topology(this);
         for (let i = 0; i < count; i++) this.store.add(this._mkDesc());
     }
+
+    get query() { return this._query ??= new NeighborQuery(this); }
 
     _mkDesc(species = 'default') {
         return {

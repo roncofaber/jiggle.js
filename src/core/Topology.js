@@ -44,6 +44,8 @@ export class Topology {
         this._setWeights('topology.weights', { lj: [0, 0, 0], coul: [0, 0, 0] });
     }
 
+    get positionKey() { return this._posKey; }
+
     // The special weights { lj, coul } of levels 1 to 3, checked and frozen when set; a change advances specialVersion,
     // so that the forces that cache them (PackedPairForce) read them again.
     get weights() { return this._weights; }
