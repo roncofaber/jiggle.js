@@ -1,6 +1,6 @@
 # Reactions and switching
 
-[README](../README.md) · [Scenes](scenes.md) · [Building a system](building-a-system.md) · Reactions · [Lattice Monte Carlo](lattice.md) · [Reference](reference.md) · [Units](units.md)
+[README](../README.md) · [Installation](install.md) · [Scenes](scenes.md) · [Building a system](building-a-system.md) · Reactions · [Lattice Monte Carlo](lattice.md) · [Reference](reference.md) · [Units](units.md)
 
 Parts that change a running simulation's chemistry, each a general tool after its LAMMPS namesake, which you combine into the model you study: reactions that edit the topology and accept on the energy they cost (`fix bond/react`, `bond/break`, `bond/create`), the stabilization that follows one (`fix nve/limit`), schedules that switch terms over time (`fix adapt`), restraints (`fix spring`, `fix restrain`), and a planar trigonal term. Every energy they put in or take out goes to `sim.ledger.topology` or the heat, so `conserved` stays meaningful; see [the ledger](reference.md#energy-ledger). The [worked example](#worked-example-proton-hopping) combines them into proton hopping in water.
 

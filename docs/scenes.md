@@ -1,6 +1,6 @@
 # Scenes
 
-[README](../README.md) · Scenes · [Building a system](building-a-system.md) · [Reactions](reactions.md) · [Lattice Monte Carlo](lattice.md) · [Reference](reference.md) · [Units](units.md)
+[README](../README.md) · [Installation](install.md) · Scenes · [Building a system](building-a-system.md) · [Reactions](reactions.md) · [Lattice Monte Carlo](lattice.md) · [Reference](reference.md) · [Units](units.md)
 
 A scene is a ready-made simulation with its own renderer and controls. `mount` runs one on a canvas; the scenes can also be built and stepped without it.
 
@@ -14,7 +14,7 @@ A scene is a ready-made simulation with its own renderer and controls. `mount` r
 `mount` runs a scene on a canvas, with the frame loop, pausing, resizing and the mouse handled for you, and returns a handle:
 
 ```js
-import { mount } from './jiggle.esm.js';
+import { mount } from 'jiggle.js';
 const handle = mount(document.querySelector('canvas'), { scene: 'waterSlab', options: { potential: 9.2 } });
 handle.on('stats', s => console.log(s.simSpeed, 'ps/s'));
 ```
@@ -150,7 +150,7 @@ A page extends the scene from its own module, which `mount` loads by URL (in the
 
 ```js
 // hero-scene.js
-import { createWaterSlabScene } from './jiggle.esm.js';
+import { createWaterSlabScene } from 'jiggle.js';
 
 function extendLook(look, slab, layout) {
     if (!layout.offsetPx) return look;

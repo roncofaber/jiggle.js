@@ -1,6 +1,6 @@
 # Reference
 
-[README](../README.md) · [Scenes](scenes.md) · [Building a system](building-a-system.md) · [Reactions](reactions.md) · [Lattice Monte Carlo](lattice.md) · Reference · [Units](units.md)
+[README](../README.md) · [Installation](install.md) · [Scenes](scenes.md) · [Building a system](building-a-system.md) · [Reactions](reactions.md) · [Lattice Monte Carlo](lattice.md) · Reference · [Units](units.md)
 
 The classes behind `createSystem` and the scenes, for building a simulation by hand or extending one. Everything is exported from the package root.
 

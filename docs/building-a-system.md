@@ -1,6 +1,6 @@
 # Building a system
 
-[README](../README.md) · [Scenes](scenes.md) · Building a system · [Reactions](reactions.md) · [Lattice Monte Carlo](lattice.md) · [Reference](reference.md) · [Units](units.md)
+[README](../README.md) · [Installation](install.md) · [Scenes](scenes.md) · Building a system · [Reactions](reactions.md) · [Lattice Monte Carlo](lattice.md) · [Reference](reference.md) · [Units](units.md)
 
 `createSystem` reads like a LAMMPS input and returns a `Simulation`. Unknown keys throw and name the accepted ones. `units` sets the style of every dimensioned value: `real` (default), `metal` or `lj` (see [Units and constants](units.md)); the comments below are for `real`.
 
@@ -61,7 +61,7 @@ const lj = createSystem({
 A system from `createSystem` is an ordinary `Simulation`, so it can be drawn with `CanvasRenderer`, which takes a look (which atoms to draw, and how; see [Renderers](reference.md#renderers)), and paced with `SimulationClock`, which runs the same simulated time per real second at any refresh rate as long as `maxStepsPerFrame` covers a frame's worth of steps (its default, 5, is enough only for 300 steps per second at 60 Hz):
 
 ```js
-import { createSystem, CanvasRenderer, SimulationClock } from './jiggle.esm.js';
+import { createSystem, CanvasRenderer, SimulationClock } from 'jiggle.js';
 
 const canvas = document.querySelector('canvas');
 canvas.width = canvas.height = 600;                            // square, like the box

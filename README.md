@@ -2,43 +2,39 @@
 
 [![CI](https://github.com/roncofaber/jiggle.js/actions/workflows/ci.yml/badge.svg)](https://github.com/roncofaber/jiggle.js/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Two-dimensional molecular dynamics for the browser and Node, in LAMMPS units. jiggle builds a simulation from an input that reads like a LAMMPS input file, runs it with a BAOAB Langevin integrator, and draws it on a canvas. It ships ready-made scenes, which `mount` runs in a worker at the same simulated pace on any screen: water and NaCl between constant-potential gold electrodes, with long-range electrostatics, and lattice Monte Carlo (Ising, Potts, lattice gas) beside the MD engine. One ES module, no runtime dependencies.
+Two-dimensional molecular dynamics for the browser and Node.
 
-## Install
+jiggle reads LAMMPS-style input, integrates it with Langevin dynamics and draws it on a canvas. It is a single ES module with no runtime dependencies.
 
-jiggle is not on npm yet. There are two ways to get it:
+## Features
 
-- copy [`dist/jiggle.esm.js`](dist/jiggle.esm.js) into your site and import it; that one file is the whole library and starts its own worker. Keep a note of the version it came from (`package.json`, `CHANGELOG.md`).
-- `npm install github:roncofaber/jiggle.js` (add `#<commit>` to pin one), then `import { createSystem } from 'jiggle.js'` (ESM only; with a bundler, see [Worker](docs/scenes.md#worker)).
+- LAMMPS-style input with `real`, `metal` and `lj` units, pair, bond and angle styles, and your own styles
+- BAOAB and velocity Verlet integrators; Langevin, CSVR, Nosé-Hoover, Berendsen and Andersen thermostats; SHAKE, RATTLE and rigid bodies
+- Damped shifted force, Ewald and PPPM electrostatics, and constant-potential electrodes
+- Editable topology, Monte Carlo reactions and smooth switching between force fields
+- Ising, Potts and lattice gas Monte Carlo on square, triangular and honeycomb lattices
+- WebGL2 rendering with a 2D canvas fallback, and ready-made scenes that run in a worker
+- g(r), mean squared displacement, density profiles and WHAM
 
-`dist/jiggle.esm.min.js` is the same library minified, with a source map beside it; copy both and import it in place of `jiggle.esm.js` (a scene module must then import the same file).
+## Installation
 
-A script tag can load `dist/jiggle.umd.js`, which defines a global `Jiggle` and runs scenes on the main thread.
+jiggle is not on npm yet. Install it from GitHub:
 
-## Quick start
-
-Run a scene on a canvas. `mount` handles the frame loop, the worker, resizing, pausing off screen and the mouse:
-
-```js
-import { mount } from './jiggle.esm.js';
-
-const handle = mount(document.querySelector('canvas'), {
-    scene: 'waterSlab',
-    options: { potential: 9.2 },          // electrode potential difference, kcal/(mol e): 0.4 V
-});
-handle.call('setTemperature', 350);       // K
-handle.on('stats', s => console.log(`${s.simSpeed.toFixed(2)} ps/s`));
+```sh
+npm install github:roncofaber/jiggle.js
 ```
 
-The quick starts import `'./jiggle.esm.js'` when you copied the file and a bare `'jiggle.js'` when you installed the package; a browser without a bundler needs the first form or an import map.
+or copy [`dist/jiggle.esm.js`](dist/jiggle.esm.js) into your site. See [Installation](docs/install.md) for the other builds.
 
-Or build a system and step it yourself, in the browser or in Node:
+## Usage
+
+Run a simulation in Node or the browser:
 
 ```js
 import { createSystem } from 'jiggle.js';
 
 const sim = createSystem({
-    units: 'real',                        // Å, fs, kcal/mol, amu, e, K
+    units: 'real',
     box: { width: 60, height: 60 },
     boundary: 'p p',
     timestep: 2,
@@ -49,43 +45,43 @@ const sim = createSystem({
     fixes: [{ style: 'langevin', temperature: 120, damp: 100 }],
     seed: 1,
 });
+
 for (let i = 0; i < 1000; i++) sim.step();
-console.log(sim.temperature(), sim.energy().total);   // K, kcal/mol
+console.log(sim.temperature(), sim.energy().total);
 ```
 
-Unknown keys throw and name the accepted ones, so a typo never passes silently. To draw a system like this one, see [Drawing a system](docs/building-a-system.md#drawing-a-system).
+Mount a ready-made scene on a canvas:
 
-## Features
+```js
+import { mount } from 'jiggle.js';
 
-- **Input like LAMMPS:** `createSystem` with `real`, `metal` and `lj` units; pair styles `lj/cut`, `lj/cut/coul/dsf`, `lj/sf/coul/dsf`, `lj/sf/coul/long`, `buck`, `yukawa`, `soft`, `wca`, `morse`; harmonic and FENE bonds, harmonic angles and special-bond weights; your own styles through registries.
-- **Dynamics:** BAOAB and velocity Verlet; Langevin, CSVR (global and regional), Nosé-Hoover chain, Berendsen and Andersen thermostats on any group; SHAKE and RATTLE; planar rigid bodies; an energy ledger whose conserved quantity stays flat under a thermostat.
-- **Electrostatics:** damped shifted force, Ewald and PPPM; finite fields; constant-potential electrodes, as LAMMPS `fix electrode`.
-- **Drawing:** one `CanvasRenderer` for any system, driven by a look described as data (marks, selections, encodings), on WebGL2 with a 2D canvas fallback.
-- **Scenes:** the water slab (themable, with stored starts) and the lattice scene, which `mount` runs in a worker, as it does your own scene module; the electrode slab, a simpler single-site sibling, runs headless.
-- **Lattice Monte Carlo:** square, triangular and honeycomb lattices; Ising, Potts and lattice gas; Metropolis, Glauber, Kawasaki, Wolff and Swendsen-Wang sweeps.
-- **Analysis:** rolling profiles, g(r), mean squared displacement, WHAM, umbrella restraints.
-- **Reproducible:** every random number comes from a seeded generator when a seed is given.
+const handle = mount(document.querySelector('canvas'), { scene: 'waterSlab' });
+handle.call('setTemperature', 350);
+```
 
 ## Documentation
 
-| Page | Covers |
-|------|--------|
-| [Scenes](docs/scenes.md) | `mount` (options, speed, worker, handle, events, observing), the water slab, the electrode slab, the lattice scene |
-| [Building a system](docs/building-a-system.md) | `createSystem` and every input key, bonds and angles, drawing, adding styles, per-atom properties |
-| [Reactions and switching](docs/reactions.md) | `Reaction`, `bondBreak` and `bondCreate`, stabilization and `VelocityLimit`, `Switch`, restraints, trigonal terms, a proton-hopping example |
-| [Lattice Monte Carlo](docs/lattice.md) | `createLattice`, models, sweeps, adding lattice styles |
-| [Reference](docs/reference.md) | `Simulation`, `ParticleStore`, forces by LAMMPS category, dynamics, renderers, analysis |
-| [Units and constants](docs/units.md) | Unit styles, constants, and the units the scenes use |
+- [Installation](docs/install.md): builds, package and bundlers
+- [Building a system](docs/building-a-system.md): `createSystem`, its input keys, drawing and custom styles
+- [Scenes](docs/scenes.md): `mount` and the water, electrode and lattice scenes
+- [Reactions and switching](docs/reactions.md): topology edits, reactions and switches
+- [Lattice Monte Carlo](docs/lattice.md): `createLattice`, models and sweeps
+- [Reference](docs/reference.md): the full API by category
+- [Units and constants](docs/units.md)
 
-The full API is typed in [`dist/jiggle.d.ts`](dist/jiggle.d.ts). Older links into this README: Mount a scene, The water slab and The electrode slab are in [Scenes](docs/scenes.md); Building a system, Lattice Monte Carlo and Reference have their own pages; Development is in [Contributing](CONTRIBUTING.md).
+Types for the whole API are in [`dist/jiggle.d.ts`](dist/jiggle.d.ts).
 
 ## Demos
 
-`npm run demo` serves the repository on port 3000 (through `npx serve`, fetched on first use); open `demo/index.html` for the binary mixture, crystal, flocking and ideal gas demos, the `mount` demo and a playground with live energy graphs and force and thermostat controls.
+```sh
+npm run demo
+```
+
+Then open <http://localhost:3000/demo/>.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, the checks a change must pass and the source layout. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md). Changes are listed in the [changelog](CHANGELOG.md).
 
 ## License
 
