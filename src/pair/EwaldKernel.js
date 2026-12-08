@@ -1,4 +1,4 @@
-import { erfc } from './DSFKernel.js';
+import { erfc, tableSizeFor } from './DSFKernel.js';
 import { COULOMB_K } from '../utils/units.js';
 
 const SQRT_PI = Math.sqrt(Math.PI);
@@ -28,8 +28,9 @@ export class EwaldKernel {
         return 0.5 * (lo + hi);
     }
 
-    constructor({ cutoff = 6, accuracy = 1e-5, alpha = EwaldKernel.alphaFor(cutoff, accuracy), coupling = COULOMB_K, tableSize = 16384, rMin = 0.3 } = {}) {
+    constructor({ cutoff = 6, accuracy = 1e-5, alpha = EwaldKernel.alphaFor(cutoff, accuracy), coupling = COULOMB_K, tableSize, rMin = 0.3 } = {}) {
         if (!Number.isFinite(cutoff) || cutoff <= 0) throw new RangeError('cutoff must be finite and positive');
+        tableSize ??= tableSizeFor(cutoff, 'EwaldKernel');
         if (!Number.isFinite(accuracy) || accuracy <= 0 || accuracy >= 1) throw new RangeError('accuracy must be in (0, 1)');
         if (!Number.isFinite(alpha) || alpha <= 0) throw new RangeError('alpha must be finite and positive');
         if (!Number.isFinite(coupling) || coupling <= 0) throw new RangeError('coupling must be finite and positive');

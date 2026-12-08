@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { besselK0, besselK1 } from '../src/utils/bessel.js';
-import { Simulation, ScreenedCoulomb2DForce, CoulombPairForce, DSFKernel, createElectrodeSlab } from '../src/index.js';
+import { Simulation, ScreenedCoulomb2DForce, CoulombPairForce, DSFKernel, EwaldKernel, createElectrodeSlab } from '../src/index.js';
 
 test('besselK0/K1 match reference values', () => {
     const values = [
@@ -34,6 +34,18 @@ test('table interpolation within 1% of direct evaluation', () => {
         const direct = (coupling * besselK1(r / lambda) / lambda - fc) / r;
         assert.ok(Math.abs(force.fOverR(r * r) - direct) / direct < 0.01, `r = ${r}`);
     }
+});
+
+test('a Coulomb table keeps its force at short range within 0.1% of the exact gradient whatever the cutoff, and refuses one too long to hold', () => {
+    for (const make of [rc => new DSFKernel({ cutoff: rc, alpha: 0 }), rc => new EwaldKernel({ cutoff: rc })]) for (const rc of [6, 90, 212]) {
+        const k = make(rc), h = 1e-6;
+        for (const r of [1, 1.8, 3]) {
+            const gradient = -(k.energy(r + h) - k.energy(r - h)) / (2 * h), force = k.fOverR(r * r) * r;
+            assert.ok(Math.abs(gradient - force) <= 1e-3 * Math.abs(force), `${k.constructor.name} rc ${rc}, r ${r}: force ${force}, -dU/dr ${gradient}`);
+        }
+    }
+    assert.equal(new DSFKernel({ cutoff: 20 }).n, 16384);
+    assert.throws(() => new DSFKernel({ cutoff: 240 }), /^RangeError: DSFKernel: a cutoff of 240 needs a table of \d+ entries/);
 });
 
 test('shifted force vanishes at rc', () => {

@@ -1095,7 +1095,7 @@ export interface DSFKernelOptions {
     alpha?: number;
     /** kcal Å/(mol e²) (default 332.0637). */
     coupling?: number;
-    /** Default 16384. */
+    /** Entries over [0, cutoff²] (default 16384, growing with cutoff² past a cutoff of 20; past 226 it must be given). */
     tableSize?: number;
     /** Å, the table's inner end (default 0.3). */
     rMin?: number;
@@ -1122,7 +1122,7 @@ export interface EwaldKernelOptions {
     alpha?: number;
     /** kcal Å/(mol e²) (default 332.0637). */
     coupling?: number;
-    /** Default 16384. */
+    /** Entries over [0, cutoff²] (default 16384, growing with cutoff² past a cutoff of 20; past 226 it must be given). */
     tableSize?: number;
     /** Å (default 0.3). */
     rMin?: number;

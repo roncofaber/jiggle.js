@@ -1,6 +1,8 @@
 // Uniform cell list for O(n) spatial neighbour queries.
 // build() assigns particle indices to grid cells; forEachPair() visits each
 // unique pair exactly once using the half-space neighbour stencil.
+const STENCIL_X = [1, -1, 0, 1], STENCIL_Y = [0, 1, 1, 1];
+
 export class CellGrid {
     constructor() {
         this._cells = null;
@@ -8,6 +10,8 @@ export class CellGrid {
         this._ny    = 0;
         this._cellW = 0;
         this._cellH = 0;
+        this._occupied = [];
+        this._sparse = true;
     }
 
     // store: ParticleStore. A boundary periodic in x or y folds that coordinate into the box, so an atom outside it
@@ -23,19 +27,26 @@ export class CellGrid {
         const total = nx * ny;
         if (!this._cells || this._cells.length !== total) {
             this._cells = new Array(total);
-            for (let i = 0; i < total; i++) this._cells[i] = [];
+            this._occupied = [];
         } else {
-            for (let i = 0; i < total; i++) this._cells[i].length = 0;
+            for (const c of this._occupied) this._cells[c].length = 0;
+            this._occupied.length = 0;
         }
 
         const { x, y, count } = store, foldX = !!boundary?.periodicX, foldY = !!boundary?.periodicY;
+        const cells = this._cells, occupied = this._occupied;
         for (let k = 0; k < count; k++) {
             const xk = foldX ? x[k] - width * Math.floor(x[k] / width) : x[k];
             const yk = foldY ? y[k] - height * Math.floor(y[k] / height) : y[k];
             const ci = Math.max(0, Math.min(nx - 1, (xk / this._cellW) | 0));
             const cj = Math.max(0, Math.min(ny - 1, (yk / this._cellH) | 0));
-            this._cells[cj * nx + ci].push(k);
+            const c = cj * nx + ci, cell = cells[c] ??= [];
+            if (!cell.length) occupied.push(c);
+            cell.push(k);
         }
+        // Pairs are visited in ascending cell order: a sparse grid sorts its occupied cells, a dense one scans them all.
+        this._sparse = occupied.length * 8 < total;
+        if (this._sparse) occupied.sort((a, b) => a - b);
     }
 
     // Calls cb(i, j) for each unique unordered pair of particle indices whose
@@ -52,42 +63,35 @@ export class CellGrid {
         }
 
         // Half-space stencil: each unordered cell pair visited exactly once.
-        for (let cy = 0; cy < ny; cy++) {
-            for (let cx = 0; cx < nx; cx++) {
-                const cellA = cells[cy * nx + cx];
-                if (!cellA.length) continue;
+        const sparse = this._sparse, occupied = this._occupied, m = sparse ? occupied.length : nx * ny;
+        for (let k = 0; k < m; k++) {
+            const c = sparse ? occupied[k] : k, cellA = cells[c];
+            if (!cellA?.length) continue;
+            const cy = (c / nx) | 0, cx = c - cy * nx;
 
-                // (0,0) - same cell, upper triangle only
-                for (let a = 0; a < cellA.length; a++)
-                    for (let b = a + 1; b < cellA.length; b++)
-                        cb(cellA[a], cellA[b]);
+            // (0,0) - same cell, upper triangle only
+            for (let a = 0; a < cellA.length; a++)
+                for (let b = a + 1; b < cellA.length; b++)
+                    cb(cellA[a], cellA[b]);
 
-                // Cross-cell neighbours
-                const neighbours = [
-                    [cx + 1, cy    ],
-                    [cx - 1, cy + 1],
-                    [cx,     cy + 1],
-                    [cx + 1, cy + 1],
-                ];
+            // Cross-cell neighbours (+1,0), (-1,+1), (0,+1), (+1,+1)
+            for (let d = 0; d < 4; d++) {
+                let ncx = cx + STENCIL_X[d];
+                let ncy = cy + STENCIL_Y[d];
 
-                for (let d = 0; d < 4; d++) {
-                    let ncx = neighbours[d][0];
-                    let ncy = neighbours[d][1];
-
-                    if (periodic) {
-                        ncx = ((ncx % nx) + nx) % nx;
-                        ncy = ((ncy % ny) + ny) % ny;
-                    } else if (ncx < 0 || ncx >= nx || ncy < 0 || ncy >= ny) {
-                        continue;
-                    }
-
-                    const cellB = cells[ncy * nx + ncx];
-                    if (!cellB.length) continue;
-
-                    for (let a = 0; a < cellA.length; a++)
-                        for (let b = 0; b < cellB.length; b++)
-                            cb(cellA[a], cellB[b]);
+                if (periodic) {
+                    ncx = ((ncx % nx) + nx) % nx;
+                    ncy = ((ncy % ny) + ny) % ny;
+                } else if (ncx < 0 || ncx >= nx || ncy < 0 || ncy >= ny) {
+                    continue;
                 }
+
+                const cellB = cells[ncy * nx + ncx];
+                if (!cellB?.length) continue;
+
+                for (let a = 0; a < cellA.length; a++)
+                    for (let b = 0; b < cellB.length; b++)
+                        cb(cellA[a], cellB[b]);
             }
         }
     }
