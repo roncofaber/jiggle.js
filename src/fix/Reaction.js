@@ -125,7 +125,7 @@ export class Reaction {
             list.pop();
             if (this._attempt(sim, c, null, outcomes, chosen)) break;
         }
-        if (chosen.length) this._commit(sim, chosen);
+        if (chosen.length) this._commit(sim, chosen, outcomes);
         for (const o of outcomes) this._record(sim, o);
     }
 
@@ -138,7 +138,8 @@ export class Reaction {
         if (Reaction._blocked(sim, touched, reacted)) return false;
         const m = this.metropolis;
         let accepted = this.probability >= 1 || this.rng.random() < this.probability, dU = null;
-        if (accepted && !m) chosen.push({ candidate, touched });
+        const outcome = { candidate, dU, accepted, touched };
+        if (accepted && !m) chosen.push(outcome);
         else if (accepted) {
             const tx = sim.topology.begin({ energy: true });
             try {
@@ -155,7 +156,8 @@ export class Reaction {
             }
         }
         if (accepted && reacted) for (const i of touched) reacted.add(i);
-        outcomes.push({ candidate, dU, accepted, touched });
+        Object.assign(outcome, { dU, accepted });
+        outcomes.push(outcome);
         return true;
     }
 
@@ -169,15 +171,30 @@ export class Reaction {
         }
     }
 
-    _commit(sim, chosen) {
-        const tx = sim.topology.begin({ energy: true });
-        try {
-            for (const { candidate } of chosen) this._apply(tx, candidate, sim);
-            Reaction._same(tx.touched(), [...new Set(chosen.flatMap(c => c.touched))].sort((a, b) => a - b));
-            tx.commit();
-        } catch (e) {
-            if (tx._open) tx.rollback();
-            throw e;
+    // Each candidate runs again after the earlier accepted ones, on a state their edits changed. A candidate whose
+    // second run also edits their atoms breaks the 'all' rule, so the round starts over without it, which is then not
+    // counted; any other difference from its first run throws.
+    _commit(sim, chosen, outcomes) {
+        while (chosen.length) {
+            const tx = sim.topology.begin({ energy: true }), earlier = new Set();
+            let dropped = null;
+            try {
+                for (const c of chosen) {
+                    const start = tx._touched.length;
+                    this._apply(tx, c.candidate, sim);
+                    const got = [...new Set(tx._touched.slice(start))].sort((x, y) => x - y), extra = got.filter(i => !c.touched.includes(i));
+                    if (extra.length && extra.every(i => earlier.has(i)) && c.touched.every(i => got.includes(i))) { dropped = c; break; }
+                    Reaction._same(got, c.touched);
+                    for (const i of got) earlier.add(i);
+                }
+                if (!dropped) return tx.commit();
+                tx.rollback();
+            } catch (e) {
+                if (tx._open) tx.rollback();
+                throw e;
+            }
+            chosen = chosen.filter(c => c !== dropped);
+            outcomes.splice(outcomes.indexOf(dropped), 1);
         }
     }
 

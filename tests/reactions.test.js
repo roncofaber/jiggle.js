@@ -354,7 +354,7 @@ test('a rejected reaction leaves the next steps bit-identical to never trying', 
     c._potentialEnergy = () => { evaluated++; return potential(); };
     for (let k = 0; k < 50; k++) { a.step(); b.step(); c.step(); }
     for (const r of tried) assert.deepEqual([r.stats.attempts, r.stats.rejected], [10, 10]);
-    assert.equal(evaluated, 0, 'a round with no acceptance evaluates no potential');
+    assert.deepEqual([evaluated, c._forceEvaluations], [0, a._forceEvaluations], 'a round with no acceptance evaluates no potential and no extra forces');
     for (const sim of [b, c]) for (const key of ['x', 'y', 'vx', 'vy']) assert.deepEqual([...sim.store[key].subarray(0, n)], [...a.store[key].subarray(0, n)], key);
 });
 
@@ -378,6 +378,15 @@ test('choose all applies each atom once per round', () => {
     sim.step();
     assert.deepEqual(seen.slice(3), [[1, 2, null], [5, 6, null]]);
     assert.deepEqual(r.stats, { attempts: 5, accepted: 5, rejected: 0, dU: null });
+
+    const twice = chain(), late = new Reaction({
+        choose: 'all', candidates: () => [[0, 1], [2, 3]],
+        apply: (tx, [i, j], s) => { tx.addBond('AA', i, j); if (i === 2 && s.topology.has('bond', 0, 1)) tx.setVelocity(1, 0, 0); },
+    });
+    twice.store.vx[1] = 0.3;
+    twice.addReaction(late);
+    for (const h of twice.hooks.endOfStep) h(twice);
+    assert.deepEqual([twice.topology.has('bond', 0, 1), twice.topology.has('bond', 2, 3), twice.store.vx[1], late.stats.attempts], [true, false, 0.3, 1], 'a second run that edits an atom of an earlier accepted candidate drops the candidate');
 });
 
 test('an accepted reaction stabilizes the atoms it edited, and reactions skip atoms a Switch or a stabilization holds', () => {

@@ -1277,8 +1277,8 @@ export interface ReactionOptions {
     candidates: (sim: Simulation, query: NeighborQuery) => Iterable<unknown>;
     /** A filter on the candidates, applied before choosing. */
     accept?: ((candidate: any, sim: Simulation) => boolean) | null;
-    /** Edits with the transaction's commands and leaves it open; the reaction commits or rolls it back. It runs twice for a candidate, first in a plain transaction rolled back to read the atoms it edits, then again for the energy, so it must make the same edits for a given state (a mismatch throws). */
-    apply: (tx: TopologyEnergyTransaction, candidate: any, sim: Simulation) => void;
+    /** Edits with the transaction's commands and leaves it open; the reaction commits or rolls it back. It runs twice for a candidate, first in a plain transaction that is rolled back, to read the atoms it edits (so tx.dU() is not available), then in the energy transaction. It must therefore make the same edits for a given state. Its side effects outside the transaction happen twice, held and rejected candidates included, and it must not draw from sim.rng. Under 'all' without Metropolis, the second run follows the edits of the candidates accepted before it in the round: a second run that also edits their atoms drops the candidate (not counted), and any other difference from the first run throws. */
+    apply: (tx: TopologyTransaction, candidate: any, sim: Simulation) => void;
     /** 'one' (default): one candidate at random, another if its edit touches a held atom; 'all': each in order, skipping those that touch a held atom or an atom an earlier accepted candidate of the round edited. */
     choose?: 'one' | 'all';
     /** Acceptance probability (default 1), drawn once the candidate's atoms are found eligible, and before the Metropolis test when there is one. */
