@@ -699,9 +699,10 @@ class EnergyLedger {
 const MATCHES = ['reversed', 'centre'];
 
 // Bonded terms of one kind (bonds: arity 2, angles: arity 3 with the vertex in the middle, dihedrals: 4, trigonals: 4
-// with the centre first) as flat typed arrays, with per-atom incidence. Holds type indices and per-term weights (1 unless
-// set; the bonded forces multiply each term's energy and force by it); coefficients live with the force field. match is
-// the rule find() names the same term by.
+// with the centre first) as flat typed arrays, with per-atom incidence in term order, so that a layout restored
+// (insertAt after removeAt) restores the order termsOf and partners list too. Holds type indices and per-term weights
+// (1 unless set; the bonded forces multiply each term's energy and force by it); coefficients live with the force
+// field. match is the rule find() names the same term by.
 class TermTable {
     constructor({ kind, arity, match = 'reversed' }) {
         if (!Number.isInteger(arity) || arity < 2) throw new RangeError(`TermTable: arity must be an integer of at least 2, got ${arity}`);
@@ -728,17 +729,21 @@ class TermTable {
         const t = this.count++;
         this.type[t] = type;
         this.weight[t] = weight;
-        for (let k = 0; k < n; k++) { this.atoms[t * n + k] = atoms[k]; this._list(atoms[k]).push(t); }
+        for (let k = 0; k < n; k++) { this.atoms[t * n + k] = atoms[k]; this._link(atoms[k], t); }
         this.version++;
         return t;
     }
 
-    _list(i) { return this._inc[i] ??= []; }
+    _link(i, t) {
+        const l = this._inc[i] ??= [];
+        let at = l.length;
+        while (at > 0 && l[at - 1] > t) at--;
+        l.splice(at, 0, t);
+    }
 
     _unlink(i, t) {
-        const l = this._inc[i], at = l.indexOf(t);
-        l[at] = l[l.length - 1];
-        l.pop();
+        const l = this._inc[i];
+        l.splice(l.indexOf(t), 1);
     }
 
     removeAt(t) {
@@ -748,7 +753,8 @@ class TermTable {
             for (let k = 0; k < n; k++) {
                 const a = this.atoms[last * n + k];
                 this.atoms[t * n + k] = a;
-                this._inc[a][this._inc[a].indexOf(last)] = t;
+                this._unlink(a, last);
+                this._link(a, t);
             }
             this.type[t] = this.type[last];
             this.weight[t] = this.weight[last];
@@ -764,7 +770,7 @@ class TermTable {
         for (let k = 0; k < n; k++) this._unlink(this.atoms[t * n + k], t);
         this.type[t] = type;
         this.weight[t] = weight;
-        for (let k = 0; k < n; k++) { this.atoms[t * n + k] = atoms[k]; this._list(atoms[k]).push(t); }
+        for (let k = 0; k < n; k++) { this.atoms[t * n + k] = atoms[k]; this._link(atoms[k], t); }
         return t;
     }
 
@@ -1420,6 +1426,8 @@ class Topology {
 
     has(kind, a, b, c, d) {
         const atoms = this._find[kind];
+        if (!Object.hasOwn(this.tables, kind)) throw new RangeError(`topology.has: kind must be ${Object.keys(this.tables).map(k => `'${k}'`).join(', ')}, got ${JSON.stringify(kind)}`);
+        if (arguments.length - 1 !== this.tables[kind].arity) throw new RangeError(`topology.has: a ${kind} has ${this.tables[kind].arity} atoms, got ${arguments.length - 1}`);
         if (!atoms) return this.tables[kind].find([a, b, c, d]) >= 0;
         atoms[0] = a; atoms[1] = b;
         if (atoms.length > 2) atoms[2] = c;
@@ -1746,6 +1754,8 @@ class Transaction {
         this._open = true;
         this._atomsChanged = false;
         this._touched = [];
+        this._placed = [];
+        this._id = topology._txCount;
         // Solvers of charges the other forces read (ConstantPotential): forces with resolve(store, sim) and gold.
         this._solvers = sim.forces.filter(f => typeof f.resolve === 'function' && f.enabled !== false);
         this._electrodes = this._solvers.map(s => ({ charge: this._gold(s, new Float64Array(s.gold.length)), field: s.field?.field }));
@@ -1968,8 +1978,11 @@ class Transaction {
         this._changed(true);
     }
 
-    // Moves atom i to (x, y) in the units style, folded by the boundary as a step folds a position (which also keeps
-    // the image counters, and reflects the velocity where the boundary does). Rigid members move with their body.
+    // Moves atom i to (x, y) in the units style, folded by the boundary as a step folds a position (reflecting the
+    // velocity where the boundary does). Along a periodic axis the image counters take the shortest displacement from
+    // the old position, so a hop across the seam keeps the unwrapped trajectory continuous whether the target is given
+    // folded or not. An energy transaction's constraint projection leaves the atom where it was put. Rigid members move
+    // with their body.
     setPosition(i, x, y) {
         const where = this._where('setPosition'), top = this._top, sim = top.sim, store = sim.store;
         this._atoms(where, [i]);
@@ -1977,13 +1990,19 @@ class Transaction {
         if (store.kinematic[i]) throw new RangeError(`${where}: atom ${i} is moved by a KinematicSite; set the site's target instead`);
         if (this._solvers.some(s => s.gold.includes(i))) throw new RangeError(`${where}: atom ${i} is an electrode atom of a ConstantPotential, whose charges are solved for its position`);
         if (!Number.isFinite(x) || !Number.isFinite(y)) throw new RangeError(`${where}: x and y must be finite numbers, got ${x}, ${y}`);
-        const restore = this._keep([i]);
+        const restore = this._keep([i]), x0 = store.x[i], y0 = store.y[i], ix = store.imageX[i], iy = store.imageY[i];
         store.x[i] = sim.units.toInternal('length', x);
         store.y[i] = sim.units.toInternal('length', y);
         const boundary = sim.boundary;
         if (boundary && !boundary.contains(store.x[i], store.y[i], sim)) boundary.applyPosition(store, i, sim);
+        if (boundary?.periodicX || boundary?.periodicY) {
+            const [dx, dy] = boundary.minImage(store.x[i] - x0, store.y[i] - y0, sim);
+            if (boundary.periodicX) store.imageX[i] = ix + Math.round((x0 + dx - store.x[i]) / sim.width);
+            if (boundary.periodicY) store.imageY[i] = iy + Math.round((y0 + dy - store.y[i]) / sim.height);
+        }
         this._undo.push(restore);
         this._touched.push(i);
+        this._placed.push(i);
         top._posKey = top._speciesKey = ++top._clock;
         sim._forcesStale = true;
     }
@@ -2187,7 +2206,7 @@ class Transaction {
     rollback(...args) {
         const where = this._where('rollback');
         this._noArguments(where, args);
-        this._close();
+        this._close(true);
         for (let k = this._undo.length - 1; k >= 0; k--) this._undo[k]();
         for (let k = this._hooks.length - 1; k >= 0; k--) this._hooks[k]();
         const top = this._top, sim = top.sim, invalidated = this._restoreElectrodes();
@@ -2215,24 +2234,55 @@ class Transaction {
         if (args.length) throw new RangeError(`${where}: takes no arguments; ask for the energy change with begin({ energy: true }), then tx.dU() or tx.commit()`);
     }
 
+    // The atoms setPosition put are held in the position pass as fixed atoms are (RattleConstraint gives them no share
+    // of a correction), but where a constraint joins one to another set or fixed atom, which it could then not satisfy,
+    // the set atoms take their mass-weighted share. The velocities are then projected from where they were, every atom
+    // taking its mass-weighted share. An atom the projection moves out of the box is folded along the periodic axes
+    // only, its velocity kept: a wall would reflect it as a step's drift does and flip its velocity, which the next
+    // step's wall does anyway.
     _project() {
         const sim = this._top.sim, holonomic = sim._holonomic();
         if (!holonomic.length) return;
         const store = sim.store, keys = ['x', 'y', 'vx', 'vy', 'imageX', 'imageY'], kept = keys.map(k => store[k].slice(0, store.count));
         const put = () => keys.forEach((k, n) => store[k].set(kept[n]));
-        try { jointly(holonomic, c => c.project(sim)); } catch (e) { put(); throw e; }
+        const pinned = this._pins(holonomic), fixed = store.fixed;
+        try {
+            if (!pinned.length) jointly(holonomic, c => c.project(sim));
+            else {
+                for (const i of pinned) fixed[i] = 1;
+                try { jointly(holonomic, c => c.project(sim)); } finally { for (const i of pinned) fixed[i] = 0; }
+                store.vx.set(kept[2]); store.vy.set(kept[3]);
+                jointly(holonomic, c => c.velocities(sim));
+            }
+        } catch (e) { put(); throw e; }
         if (keys.every((k, n) => kept[n].every((v, i) => store[k][i] === v))) return;
-        const { x, y, count } = store, boundary = sim.boundary;
-        for (let i = 0; i < count; i++) {
-            if ((x[i] !== kept[0][i] || y[i] !== kept[1][i]) && boundary && !boundary.contains(x[i], y[i], sim)) boundary.applyPosition(store, i, sim);
+        const { x, y, vx, vy, count } = store, boundary = sim.boundary, px = !!boundary?.periodicX, py = !!boundary?.periodicY;
+        if (px || py) for (let i = 0; i < count; i++) {
+            if ((x[i] === kept[0][i] && y[i] === kept[1][i]) || boundary.contains(x[i], y[i], sim)) continue;
+            const xi = x[i], yi = y[i], vxi = vx[i], vyi = vy[i];
+            boundary.applyPosition(store, i, sim);
+            vx[i] = vxi; vy[i] = vyi;
+            if (!px) x[i] = xi;
+            if (!py) y[i] = yi;
         }
         sim._forcesStale = true;
         this._undo.push(put);
     }
 
-    _close() {
+    // The free atoms setPosition put, less those a constraint's pairs join to another of them or to a fixed atom.
+    _pins(holonomic) {
+        if (!this._placed.length) return [];
+        const fixed = this._top.sim.store.fixed, placed = new Set(this._placed.filter(i => !fixed[i])), shared = new Set();
+        const held = a => placed.has(a) || fixed[a];
+        for (const c of holonomic) if (Array.isArray(c.pairs)) for (const [i, j] of c.pairs) if (held(i) && held(j)) { shared.add(i); shared.add(j); }
+        return [...placed].filter(i => !shared.has(i));
+    }
+
+    // Forces that keep state aside for the transaction (PairForce's Verlet list) hear how it ended.
+    _close(rolledBack = false) {
         this._open = false;
         this._top._tx = null;
+        for (const f of this._top.sim.forces) f._transactionClosed?.(this._id, rolledBack);
     }
 
     // A solver that ran while the transaction was open (begin({ energy: true }) solves them) gets back the state it had
@@ -2463,6 +2513,7 @@ class RestraintForce extends Force {
     apply(store, sim) {
         const { fx, fy } = store;
         this._each(store, sim, (e, dx, dy, r) => {
+            // At r = 0 the force has no direction: zero for r0 = 0, and for r0 > 0 the unstable top of the energy.
             if (r === 0 || e.w === 0) return;
             const f = -e.w * e.k * (r - e.r0) / r;
             fx[e.i] += f * dx; fy[e.i] += f * dy;
@@ -2520,7 +2571,280 @@ class RestraintForce extends Force {
     }
 }
 
+const ARITY = { bond: 2, angle: 3, trigonal: 4 };
+
+// What the bonded forces share: a term table and a flat array of coefficients (keys, in that order) per term type.
+// On a topology ({ topology, kind, skipTypes }) the force reads the topology's table and coefficient rows on every
+// call, converting a coefficient with fromTopology[key] where the topology stores it in other units, and leaves out
+// the terms whose type is in skipTypes; a style multiplies each term's energy and force by table.weight[t] and says
+// so with weighted = true (topology.setWeight). A style implements applyTerms(store, sim, from, to), which apply calls
+// for every term, and potentialEnergy(store, sim, from, to); with a range both take only the terms with index from to
+// to - 1, which termEnergy and termForces read, and a weighted style must honour it. The built-in styles say they
+// weight their terms only while their own term loops run, so a subclass that replaces one says so for itself. From an
+// explicit list it holds a private table with one type per term, whose atom indices cannot follow a swap-remove, so
+// removing a particle is refused.
+const LOOPS = ['applyTerms', 'potentialEnergy', '_each', '_sum'];
+
+// Whether force runs Style's own term loops, which weight each term and honour a term range.
+const runsLoopsOf = (force, Style) => LOOPS.every(k => force[k] === Style.prototype[k]);
+
+// An assignment to an accessor property becomes a plain value on the instance, as on a class without the accessor.
+const ownValue = (object, key, value) => Object.defineProperty(object, key, { value, writable: true, enumerable: true, configurable: true });
+
+class BondedForce extends Force {
+    constructor({ kind, keys, list, atoms, fromTopology = {} }, { topology = null, kind: given = kind, skipTypes = null } = {}) {
+        super();
+        this._keys = keys;
+        this._fromTopology = fromTopology;
+        this._skip = null;
+        if (topology) {
+            if (list.length) throw new RangeError(`${this.constructor.name}: give a list of terms or a topology, not both`);
+            if (given !== kind) throw new RangeError(`${this.constructor.name}: kind must be '${kind}', got ${JSON.stringify(given)}`);
+            if (skipTypes !== null && !(skipTypes instanceof Set)) throw new RangeError(`${this.constructor.name}: skipTypes must be a Set of ${kind} type names`);
+            this.topology = topology;
+            this.skipTypes = skipTypes ?? new Set();
+            this._table = topology.tables[kind];
+            this._coefficients = new Float64Array(0);
+            this._typesSeen = 0;
+            return;
+        }
+        this.topology = null;
+        this._table = new TermTable({ kind, arity: ARITY[kind] });
+        list.forEach((term, n) => this._table.add(n, atoms.map(a => term[a])));
+        this._coefficients = Float64Array.from(list.flatMap(term => keys.map(k => term[k])));
+    }
+
+    // Types are only ever appended to a topology, so the rows seen so far stay valid.
+    _coeffs() {
+        const top = this.topology;
+        if (top && top.coefficients(this._table.kind).length !== this._typesSeen) this._readTopology();
+        return this._coefficients;
+    }
+
+    _readTopology() {
+        const top = this.topology, kind = this._table.kind, rows = top.coefficients(kind), names = top.typeNames(kind);
+        const styleKeys = top.coefficientNames(kind), columns = this._keys.map(k => styleKeys.indexOf(k));
+        if (columns.includes(-1)) throw new RangeError(`${this.constructor.name}: the topology's ${kind} style has coefficients ${styleKeys.join(', ')}, not ${this._keys.join(', ')}`);
+        const n = this._keys.length, c = new Float64Array(rows.length * n), skip = new Uint8Array(rows.length);
+        rows.forEach((row, t) => {
+            this._keys.forEach((key, k) => { const v = row[columns[k]], to = this._fromTopology[key]; c[t * n + k] = to ? to(v) : v; });
+            skip[t] = this.skipTypes.has(names[t]) ? 1 : 0;
+        });
+        this._coefficients = c;
+        this._skip = this.skipTypes.size ? skip : null;
+        this._typesSeen = rows.length;
+    }
+
+    apply(store, sim) { this.applyTerms(store, sim); }
+
+    // Adds scale times the forces of term t at weight 1 to store.fx and fy: with the weight change as scale, the force
+    // change of a setWeight at fixed positions.
+    termForces(store, sim, t, scale) {
+        const weight = this._table.weight, w = weight[t];
+        weight[t] = scale;
+        try { this.applyTerms(store, sim, t, t + 1); } finally { weight[t] = w; }
+    }
+
+    // The energy of term t at weight 1 (kcal/mol, 0 for a skipped type): the derivative of the energy in the term's
+    // weight, so a weight change dw at fixed positions changes the energy by dw times it.
+    termEnergy(store, sim, t) {
+        const weight = this._table.weight, w = weight[t];
+        weight[t] = 1;
+        try { return this.potentialEnergy(store, sim, t, t + 1); } finally { weight[t] = w; }
+    }
+
+    assertRemovable() {
+        if (this.topology) return;
+        throw new RangeError(`${this.constructor.name}: cannot remove a particle from a simulation with bonded terms, which refer to atoms by index`);
+    }
+}
+
+// Harmonic bonds, E = K (r - r0)^2 as LAMMPS bond_style harmonic (K holds the 1/2). bonds: [{ i, j, K, r0 }], or the
+// bonds of a topology ({ topology, skipTypes }).
+class HarmonicBondForce extends BondedForce {
+    get weighted() { return runsLoopsOf(this, HarmonicBondForce); }
+    set weighted(v) { ownValue(this, 'weighted', v); }
+
+    constructor({ bonds = [], ...topology } = {}) {
+        super({ kind: 'bond', keys: ['K', 'r0'], list: bonds, atoms: ['i', 'j'] }, topology);
+    }
+
+    _each(store, sim, visit, from = 0, to = this._table.count) {
+        const { x, y } = store, bc = sim.boundary, c = this._coeffs(), skip = this._skip;
+        const { atoms, type, weight } = this._table;
+        for (let b = from; b < to; b++) {
+            const t = type[b], w = weight[b];
+            if ((skip && skip[t]) || w === 0) continue;
+            const i = atoms[2 * b], j = atoms[2 * b + 1];
+            const [dx, dy] = bc.minImage(x[i] - x[j], y[i] - y[j], sim);
+            visit(i, j, dx, dy, Math.sqrt(dx * dx + dy * dy), w * c[2 * t], c[2 * t + 1]);
+        }
+    }
+
+    applyTerms(store, sim, from, to) {
+        const { fx, fy } = store;
+        this._each(store, sim, (i, j, dx, dy, r, K, r0) => {
+            if (r === 0) return;
+            const f = -2 * K * (r - r0) / r;
+            fx[i] += f * dx; fy[i] += f * dy;
+            fx[j] -= f * dx; fy[j] -= f * dy;
+        }, from, to);
+    }
+
+    potentialEnergy(store, sim, from, to) {
+        let e = 0;
+        this._each(store, sim, (i, j, dx, dy, r, K, r0) => { e += K * (r - r0) * (r - r0); }, from, to);
+        return e;
+    }
+}
+
+// FENE bonds as LAMMPS bond_style fene: E = -K R0^2 / 2 ln(1 - (r/R0)^2) plus a WCA repulsion
+// 4 epsilon [(sigma/r)^12 - (sigma/r)^6] + epsilon for r < 2^(1/6) sigma. bonds: [{ i, j, K, R0, epsilon, sigma }], or
+// the bonds of a topology ({ topology, skipTypes }). As in LAMMPS, a bond stretched to where 1 - (r/R0)^2 < 0.1 is
+// held at 0.1, and one past -3 throws.
+class FENEBondForce extends BondedForce {
+    get weighted() { return runsLoopsOf(this, FENEBondForce); }
+    set weighted(v) { ownValue(this, 'weighted', v); }
+
+    constructor({ bonds = [], ...topology } = {}) {
+        super({ kind: 'bond', keys: ['K', 'R0', 'epsilon', 'sigma'], list: bonds, atoms: ['i', 'j'] }, topology);
+    }
+
+    _each(store, sim, visit, from = 0, to = this._table.count) {
+        const { x, y } = store, bc = sim.boundary, c = this._coeffs(), skip = this._skip;
+        const { atoms, type, weight } = this._table;
+        for (let b = from; b < to; b++) {
+            const t = type[b], w = weight[b];
+            if ((skip && skip[t]) || w === 0) continue;
+            const i = atoms[2 * b], j = atoms[2 * b + 1], K = c[4 * t], R0 = c[4 * t + 1], epsilon = c[4 * t + 2], sigma = c[4 * t + 3];
+            const [dx, dy] = bc.minImage(x[i] - x[j], y[i] - y[j], sim);
+            const r2 = dx * dx + dy * dy;
+            let arg = 1 - r2 / (R0 * R0);
+            if (arg < 0.1) {
+                if (arg <= -3) throw new RangeError(`FENEBondForce: bond ${i}-${j} stretched to ${Math.sqrt(r2)}, far past R0 = ${R0}`);
+                arg = 0.1;
+            }
+            let fWCA = 0, eWCA = 0;
+            if (r2 < 2 ** (1 / 3) * sigma * sigma) {
+                const sr6 = (sigma * sigma / r2) ** 3;
+                fWCA = 24 * epsilon * (2 * sr6 * sr6 - sr6) / r2;
+                eWCA = 4 * epsilon * (sr6 * sr6 - sr6) + epsilon;
+            }
+            visit(i, j, dx, dy, w * (-K / arg + fWCA), w * (-0.5 * K * R0 * R0 * Math.log(arg) + eWCA));
+        }
+    }
+
+    applyTerms(store, sim, from, to) {
+        const { fx, fy } = store;
+        this._each(store, sim, (i, j, dx, dy, f) => {
+            fx[i] += f * dx; fy[i] += f * dy;
+            fx[j] -= f * dx; fy[j] -= f * dy;
+        }, from, to);
+    }
+
+    potentialEnergy(store, sim, from, to) {
+        let e = 0;
+        this._each(store, sim, (i, j, dx, dy, f, u) => { e += u; }, from, to);
+        return e;
+    }
+}
+
+// Harmonic angles, E = K (theta - theta0)^2 as LAMMPS angle_style harmonic, j the vertex. angles: [{ i, j, k, K,
+// theta0 }] with theta0 in radians, or the angles of a topology ({ topology }), whose theta0 is in degrees.
+class HarmonicAngleForce extends BondedForce {
+    get weighted() { return runsLoopsOf(this, HarmonicAngleForce); }
+    set weighted(v) { ownValue(this, 'weighted', v); }
+
+    constructor({ angles = [], ...topology } = {}) {
+        super({ kind: 'angle', keys: ['K', 'theta0'], list: angles, atoms: ['i', 'j', 'k'], fromTopology: { theta0: deg => deg * Math.PI / 180 } }, topology);
+    }
+
+    _each(store, sim, visit, from = 0, to = this._table.count) {
+        const { x, y } = store, bc = sim.boundary, c = this._coeffs(), skip = this._skip;
+        const { atoms, type, weight } = this._table;
+        for (let a = from; a < to; a++) {
+            const t = type[a], w = weight[a];
+            if ((skip && skip[t]) || w === 0) continue;
+            const i = atoms[3 * a], j = atoms[3 * a + 1], k = atoms[3 * a + 2];
+            const [x1, y1] = bc.minImage(x[i] - x[j], y[i] - y[j], sim);
+            const [x2, y2] = bc.minImage(x[k] - x[j], y[k] - y[j], sim);
+            const r1s = x1 * x1 + y1 * y1, r2s = x2 * x2 + y2 * y2, r1 = Math.sqrt(r1s), r2 = Math.sqrt(r2s);
+            const cos = Math.max(-1, Math.min(1, (x1 * x2 + y1 * y2) / (r1 * r2)));
+            const s = 1 / Math.max(Math.sqrt(1 - cos * cos), 0.001);
+            const dtheta = Math.acos(cos) - c[2 * t + 1], tk = w * c[2 * t] * dtheta;
+            const g = -2 * tk * s, a11 = g * cos / r1s, a12 = -g / (r1 * r2), a22 = g * cos / r2s;
+            visit(i, j, k, a11 * x1 + a12 * x2, a11 * y1 + a12 * y2, a22 * x2 + a12 * x1, a22 * y2 + a12 * y1, tk * dtheta);
+        }
+    }
+
+    applyTerms(store, sim, from, to) {
+        const { fx, fy } = store;
+        this._each(store, sim, (i, j, k, f1x, f1y, f3x, f3y) => {
+            fx[i] += f1x; fy[i] += f1y;
+            fx[j] -= f1x + f3x; fy[j] -= f1y + f3y;
+            fx[k] += f3x; fy[k] += f3y;
+        }, from, to);
+    }
+
+    potentialEnergy(store, sim, from, to) {
+        let e = 0;
+        this._each(store, sim, (i, j, k, f1x, f1y, f3x, f3y, u) => { e += u; }, from, to);
+        return e;
+    }
+}
+
+// Planar trigonal terms, E = K |u1 + u2 + u3|^2 with u the unit vectors from the centre i to its ligands, which is
+// 2K sum over ligand pairs of (cos theta + 1/2). Its only minimum is at 120 degree gaps, where it is (K/2) sum (gap -
+// 2 pi/3)^2 to second order, so K is in energy per rad^2; unlike three harmonic angles, it leaves no minimum with the
+// ligands on one side. trigonals: [{ i, j, k, l, K }], or the trigonals of a topology ({ topology }).
+class TrigonalForce extends BondedForce {
+    get weighted() { return runsLoopsOf(this, TrigonalForce); }
+    set weighted(v) { ownValue(this, 'weighted', v); }
+
+    constructor({ trigonals = [], ...topology } = {}) {
+        super({ kind: 'trigonal', keys: ['K'], list: trigonals, atoms: ['i', 'j', 'k', 'l'] }, topology);
+        this._u = new Float64Array(9);
+    }
+
+    // The energy, adding the forces to fx and fy when given: -2K (I - u u^T) S / r on each ligand, S the sum of the u.
+    _sum(store, sim, fx, fy, from = 0, to = this._table.count) {
+        const { x, y } = store, bc = sim.boundary, c = this._coeffs(), skip = this._skip, u = this._u;
+        const { atoms, type, weight } = this._table;
+        let e = 0;
+        for (let a = from; a < to; a++) {
+            const t = type[a], w = weight[a];
+            if ((skip && skip[t]) || w === 0) continue;
+            const i = atoms[4 * a];
+            let sx = 0, sy = 0;
+            for (let m = 0; m < 3; m++) {
+                const l = atoms[4 * a + 1 + m], [dx, dy] = bc.minImage(x[l] - x[i], y[l] - y[i], sim), r = Math.sqrt(dx * dx + dy * dy);
+                const inv = r > 0 ? 1 / r : 0;
+                u[3 * m] = dx * inv; u[3 * m + 1] = dy * inv; u[3 * m + 2] = inv;
+                sx += dx * inv; sy += dy * inv;
+            }
+            const K = w * c[t];
+            e += K * (sx * sx + sy * sy);
+            if (!fx) continue;
+            for (let m = 0; m < 3; m++) {
+                const ux = u[3 * m], uy = u[3 * m + 1], g = -2 * K * u[3 * m + 2], dot = ux * sx + uy * sy;
+                const gx = g * (sx - dot * ux), gy = g * (sy - dot * uy), l = atoms[4 * a + 1 + m];
+                fx[l] += gx; fy[l] += gy;
+                fx[i] -= gx; fy[i] -= gy;
+            }
+        }
+        return e;
+    }
+
+    applyTerms(store, sim, from, to) { this._sum(store, sim, store.fx, store.fy, from, to); }
+
+    potentialEnergy(store, sim, from, to) { return this._sum(store, sim, null, null, from, to); }
+}
+
 const SHAPES = { linear: s => s, smooth: s => s * s * (3 - 2 * s) };
+// The styles whose single-term energy and forces (termEnergy, termForces) are known to keep to the term asked for; the
+// work in any other bonded force is measured from its whole energy, and its forces evaluated again.
+const TERM_STYLES = [HarmonicBondForce, FENEBondForce, HarmonicAngleForce, TrigonalForce];
+const byTerm = f => TERM_STYLES.some(S => runsLoopsOf(f, S));
 const RESTRAINT_KEYS = ['point', 'k', 'r0', 'w'];
 
 const finite = (where, name, v) => {
@@ -2551,9 +2875,9 @@ const entry = (where, e, keys) => {
 // ledger's topology term, so conserved stays flat. Without charges the change is measured from the terms, blends and
 // restraints alone and booked ({ work: true }), and the forces are patched the same way; a charge moves Coulomb,
 // k-space and constant-potential energies, so a step that sets charges, and the completion when it changes a species,
-// is measured by an energy transaction. At the end the blends are cleared, an atom blended to 1 takes its blend
-// species (keeping its charge), the Switch removes itself and onDone(sim) runs. Restraint values are in internal units,
-// as RestraintForce.set takes them.
+// is measured by an energy transaction. At the end an atom blended to 1 takes its blend species (keeping its charge),
+// a blend to 0 is cleared and one in between stays, the Switch removes itself and onDone(sim) runs. Restraint values
+// are in internal units, as RestraintForce.set takes them.
 class Switch {
     constructor(options = {}) {
         rejectUnknown('Switch', options, ['duration', 'shape', 'terms', 'charges', 'blends', 'restraints', 'onDone']);
@@ -2592,6 +2916,7 @@ class Switch {
         this._duration = 0;
         this._atoms = new Set();
         this._termForces = null;
+        this._wholeForces = [];
         this._restraintForces = [];
         this._fx = null;
         this._fy = null;
@@ -2665,6 +2990,7 @@ class Switch {
         for (const i of [...held].sort((a, b) => a - b)) if (sim.switches.some(s => s.holds(i))) throw new RangeError(`addSwitch: atom ${i} is held by another active Switch`);
         for (const e of this.blends) if (top._blends.has(e.atom)) throw new RangeError(`addSwitch: atom ${e.atom} has a blend another owner set; clear it first`);
         this._termForces = this._readers(sim);
+        this._wholeForces = [...new Set([...this._termForces.values()].flat())].filter(f => !byTerm(f));
         this._restraintForces = [...new Set(this.restraints.map(e => e.force))];
         this._duration = sim.units.toInternal('time', this.duration);
         this._sim = sim;
@@ -2672,16 +2998,15 @@ class Switch {
         try { this._apply(sim, 0); } catch (e) { this._sim = null; this._atoms = new Set(); throw e; }
     }
 
-    // The forces that read each term kind's table, which give one term's energy and forces (termEnergy, applyTerms) for a
-    // step without charges.
+    // The forces that read each term kind's table, whose energy gives the work of a step without charges.
     _readers(sim) {
         const out = new Map(), top = sim.topology;
         for (const e of this.terms) {
             if (!Object.hasOwn(top.tables, e.kind) || out.has(e.kind)) continue;
             const table = top.tables[e.kind], forces = sim.forces.filter(f => f._table === table);
             out.set(e.kind, forces);
-            const f = this.charges.length ? null : forces.find(force => typeof force.termEnergy !== 'function' || typeof force.applyTerms !== 'function');
-            if (f) throw new RangeError(`addSwitch: the ${e.kind} force ${f.constructor.name} gives no single term's energy and forces (termEnergy, applyTerms), so the Switch cannot measure its work`);
+            const f = this.charges.length ? null : forces.find(force => !byTerm(force) && typeof force.potentialEnergy !== 'function');
+            if (f) throw new RangeError(`addSwitch: the ${e.kind} force ${f.constructor.name} has no potentialEnergy, so the Switch cannot measure its work`);
         }
         return out;
     }
@@ -2713,15 +3038,17 @@ class Switch {
         const top = sim.topology, store = sim.store, w = SHAPES[this.shape](s), end = s >= 1;
         const mix = (a, b) => (end ? b : a + w * (b - a)), at = e => mix(e.from, e.to);
         const measured = this.charges.length > 0 || (end && this.blends.some(e => e.to === 1));
-        const patched = patch && !measured && !sim._forcesStale && !sim.hooks.postForce.length ? this._before(sim) : null;
+        const whole = measured ? [] : this._wholeForces.filter(f => f.enabled !== false);
+        const patched = patch && !measured && !whole.length && !sim._forcesStale && !sim.hooks.postForce.length ? this._before(sim) : null;
         const tx = top.begin(measured ? { energy: true } : { work: true });
         try {
             let dU = measured ? 0 : -this._local(sim);
+            for (const f of whole) dU -= f.potentialEnergy(store, sim);
             for (const e of this.terms) {
                 const value = at(e), forces = measured ? null : this._termForces.get(e.kind);
                 const t = forces ? top.tables[e.kind].find(e.atoms) : -1, old = t >= 0 ? top.tables[e.kind].weight[t] : 0;
                 tx.setWeight(e.kind, e.atoms, value);
-                if (t >= 0) for (const f of forces) if (f.enabled !== false) {
+                if (t >= 0) for (const f of forces) if (f.enabled !== false && !whole.includes(f)) {
                     dU += (value - old) * f.termEnergy(store, sim, t);
                     if (patched && value !== old) patched.terms.push(f, t, value - old);
                 }
@@ -2736,9 +3063,10 @@ class Switch {
                 e.force.set(e.index, values);
             }
             if (end) for (const e of this.blends) {
-                tx.clearBlend(e.atom);
+                if (e.to === 0 || e.to === 1) tx.clearBlend(e.atom);
                 if (e.to === 1) tx.setSpecies(e.atom, e.species, { keepCharge: true });
             }
+            for (const f of whole) dU += f.potentialEnergy(store, sim);
             if (!measured) tx.book(sim.units.toUser('energy', dU + this._local(sim)));
             this.work += tx.commit().dU;
         } catch (e) {
@@ -3158,35 +3486,62 @@ class Reaction {
         if (found === null || typeof found !== 'object' || typeof found[Symbol.iterator] !== 'function') throw new TypeError('Reaction: candidates must return an array of candidates');
         const list = [];
         for (const c of found) if (!this.accept || this.accept(c, sim)) list.push(c);
-        const reacted = this.choose === 'all' ? new Set() : null, outcomes = [], chosen = [];
+        const outcomes = [];
         if (this.stabilize) this._thermostatting(sim, 'Reaction');
-        if (reacted) for (const c of list) this._attempt(sim, c, reacted, outcomes, chosen);
-        else while (list.length) {
-            const k = Math.floor(this.rng.random() * list.length), c = list[k];
-            list[k] = list[list.length - 1];
-            list.pop();
-            if (this._attempt(sim, c, null, outcomes, chosen)) break;
+        if (this.choose === 'all') this._all(sim, list, outcomes);
+        else {
+            const chosen = [];
+            while (list.length) {
+                const k = Math.floor(this.rng.random() * list.length), c = list[k];
+                list[k] = list[list.length - 1];
+                list.pop();
+                if (this._attempt(sim, c, null, outcomes, chosen) === true) break;
+            }
+            if (chosen.length) this._commit(sim, chosen, outcomes);
         }
-        if (chosen.length) this._commit(sim, chosen, outcomes);
         for (const o of outcomes) this._record(sim, o);
     }
 
-    // Whether the candidate was attempted (accepted or rejected) rather than skipped for the atoms it touches, which a
-    // plain transaction, rolled back, reads before any draw, so a held or rejected candidate evaluates nothing. Under
+    // Each candidate in order, skipping those that touch an atom an earlier accepted one edits. A candidate the commit
+    // drops gives its atoms back, so the candidates they alone kept out are tried again, accept included, on the state
+    // the commit left.
+    _all(sim, list, outcomes) {
+        let pending = list, reacted = new Set();
+        while (pending.length) {
+            const waiting = [], chosen = [];
+            for (const c of pending) {
+                const got = this._attempt(sim, c, reacted, outcomes, chosen);
+                if (Array.isArray(got)) waiting.push({ c, touched: got });
+            }
+            const dropped = chosen.length ? this._commit(sim, chosen, outcomes) : [];
+            if (!dropped.length || !waiting.length) return;
+            const freed = new Set(dropped.flatMap(o => o.touched));
+            reacted = new Set(outcomes.flatMap(o => (o.accepted ? o.touched : [])));
+            pending = waiting.filter(w => w.touched.some(i => freed.has(i)) && !w.touched.some(i => reacted.has(i))).map(w => w.c)
+                .filter(c => !this.accept || this.accept(c, sim));
+        }
+    }
+
+    // true for a candidate attempted (accepted or rejected); 'held' for one skipped for an atom a Switch or a
+    // stabilization holds, or the atoms it touches for one skipped for an atom an earlier accepted candidate of the
+    // round edits, which a plain
+    // transaction, rolled back, reads before any draw, so a skipped or rejected candidate evaluates nothing. Under
     // Metropolis a candidate that passes the probability is applied again in an energy transaction for its dU; without
     // it the accepted candidates are kept in chosen, for the round to apply again in one energy transaction.
     _attempt(sim, candidate, reacted, outcomes, chosen) {
-        const touched = this._touches(sim, candidate);
-        if (Reaction._blocked(sim, touched, reacted)) return false;
+        const { touched, print } = this._touches(sim, candidate);
+        if (touched.some(i => Reaction._held(sim, i))) return 'held';
+        if (reacted && touched.some(i => reacted.has(i))) return touched;
         const m = this.metropolis;
         let accepted = this.probability >= 1 || this.rng.random() < this.probability, dU = null;
-        const outcome = { candidate, dU, accepted, touched };
+        const outcome = { candidate, dU, accepted, touched, print };
         if (accepted && !m) chosen.push(outcome);
         else if (accepted) {
             const tx = sim.topology.begin({ energy: true });
             try {
                 this._apply(tx, candidate, sim);
                 Reaction._same(tx.touched(), touched);
+                Reaction._sameValues(Reaction._print(sim, touched), print, touched);
                 dU = tx.dU();
                 const p = Math.min(1, Math.exp(-(dU - m.offset) / this._kT));
                 accepted = p >= 1 || this.rng.random() < p;
@@ -3207,43 +3562,75 @@ class Reaction {
         const tx = sim.topology.begin();
         try {
             this._apply(tx, candidate, sim);
-            return tx.touched();
+            const touched = tx.touched();
+            return { touched, print: Reaction._print(sim, touched) };
         } finally {
             if (tx._open) tx.rollback();
         }
     }
 
     // Each candidate runs again after the earlier accepted ones, on a state their edits changed. A candidate whose
-    // second run also edits their atoms breaks the 'all' rule, so the round starts over without it, which is then not
-    // counted; any other difference from its first run throws.
+    // second run also edits their atoms, or leaves its own atoms otherwise than its first run did, depends on them and
+    // breaks the 'all' rule, so the round starts over without it, which is then not counted; for the first, which runs
+    // on the state of its first run, any difference throws. Returns the dropped ones.
     _commit(sim, chosen, outcomes) {
+        const dropped = [];
         while (chosen.length) {
             const tx = sim.topology.begin({ energy: true }), earlier = new Set();
-            let dropped = null;
+            let drop = null;
             try {
                 for (const c of chosen) {
                     const start = tx._touched.length;
                     this._apply(tx, c.candidate, sim);
                     const got = [...new Set(tx._touched.slice(start))].sort((x, y) => x - y), extra = got.filter(i => !c.touched.includes(i));
-                    if (extra.length && extra.every(i => earlier.has(i)) && c.touched.every(i => got.includes(i))) { dropped = c; break; }
+                    if (earlier.size && extra.every(i => earlier.has(i)) && c.touched.every(i => got.includes(i))
+                        && (extra.length || !Reaction._equal(Reaction._print(sim, got), c.print))) { drop = c; break; }
                     Reaction._same(got, c.touched);
+                    Reaction._sameValues(Reaction._print(sim, got), c.print, got);
                     for (const i of got) earlier.add(i);
                 }
-                if (!dropped) return tx.commit();
+                if (!drop) { tx.commit(); return dropped; }
                 tx.rollback();
             } catch (e) {
                 if (tx._open) tx.rollback();
                 throw e;
             }
-            chosen = chosen.filter(c => c !== dropped);
-            outcomes.splice(outcomes.indexOf(dropped), 1);
+            chosen = chosen.filter(c => c !== drop);
+            outcomes.splice(outcomes.indexOf(drop), 1);
+            dropped.push(drop);
         }
+        return dropped;
     }
 
     static _same(got, want) {
         if (got.length !== want.length || got.some((a, k) => a !== want[k])) {
             throw new RangeError(`Reaction: apply edited atoms ${got.join(', ')} when applied again, ${want.join(', ')} at first; it must make the same edits for a given state`);
         }
+    }
+
+    static _sameValues(got, want, atoms) {
+        if (!Reaction._equal(got, want)) throw new RangeError(`Reaction: apply left atoms ${atoms.join(', ')} otherwise when applied again than at first; it must make the same edits for a given state`);
+    }
+
+    static _equal(a, b) { return a.length === b.length && a.every((v, k) => Object.is(v, b[k])); }
+
+    // What the edits left on the atoms: their store fields, blends and the terms on them, each named as its table
+    // matches it, so a term given again with its atoms in an order the table takes as the same is the same.
+    static _print(sim, atoms) {
+        const s = sim.store, top = sim.topology, out = [];
+        for (const i of atoms) {
+            const b = top._blends.get(i);
+            out.push(s.x[i], s.y[i], s.vx[i], s.vy[i], s.charge[i], s.mass[i], s.species[i], s.body[i], b ? `${b.species} ${b.w}` : '');
+            for (const table of Object.values(top.tables)) {
+                const n = table.arity, terms = table.termsOf(i).map(t => {
+                    const a = Array.from(table.atoms.subarray(t * n, t * n + n));
+                    const key = table.match === 'centre' ? [a[0], ...a.slice(1).sort((p, q) => p - q)] : (a.join() > [...a].reverse().join() ? a.reverse() : a);
+                    return `${table.type[t]} ${table.weight[t]} ${key.join()}`;
+                });
+                out.push(terms.sort().join(';'));
+            }
+        }
+        return out;
     }
 
     _apply(tx, candidate, sim) {
@@ -3261,10 +3648,6 @@ class Reaction {
             if (this.stabilize && touched.length && this._sim === sim) this._hold(sim, touched);
         } else stats.rejected++;
         for (const listener of this._listeners[accepted ? 'react' : 'reject']) listener({ candidate, dU });
-    }
-
-    static _blocked(sim, touched, reacted) {
-        return touched.some(i => reacted?.has(i) || Reaction._held(sim, i));
     }
 
     static _held(sim, i) {
@@ -3798,6 +4181,10 @@ class Simulation {
     }
 
     removeForce(force) {
+        const blends = (f => typeof f.blendCorrection === 'function' && f.blendsSpecies !== false);
+        if (this.forces.includes(force) && blends(force) && this.topology?._blendCount && !this.forces.some(f => f !== force && blends(f))) {
+            throw new RangeError(`removeForce: the ${force.constructor.name} is the only force that blends species, and atoms still have blends (topology.setBlend); clear them first`);
+        }
         this.forces = this.forces.filter(f => f !== force);
         this._markForcesStale();
         return this;
@@ -4041,6 +4428,8 @@ class SlabBoundary {
     }
 }
 
+const near = (x, L) => (x < -L || x > 2 * L ? x - 2 * L * Math.floor(x / (2 * L)) : x);
+
 class ReflectiveBoundary {
     isPeriodic = false;
     periodicX = false;
@@ -4049,7 +4438,11 @@ class ReflectiveBoundary {
     // Whether (x, y) is a position applyPosition leaves alone.
     contains(x, y, sim) { return x >= 0 && x <= sim.width && y >= 0 && y <= sim.height; }
 
+    // Mirror images repeat every two box lengths, so a point farther out than one box length is brought within one
+    // first; nearer ones, as a step leaves them, reflect as they cross.
     applyPosition(store, i, sim) {
+        store.x[i] = near(store.x[i], sim.width);
+        store.y[i] = near(store.y[i], sim.height);
         while (store.x[i] < 0)           { store.x[i] = -store.x[i];                  store.vx[i] =  Math.abs(store.vx[i]); }
         while (store.x[i] > sim.width)   { store.x[i] = 2 * sim.width  - store.x[i]; store.vx[i] = -Math.abs(store.vx[i]); }
         while (store.y[i] < 0)           { store.y[i] = -store.y[i];                  store.vy[i] =  Math.abs(store.vy[i]); }
@@ -4058,7 +4451,7 @@ class ReflectiveBoundary {
 
     wrapPoint(x, y, vx, vy, sim) {
         if (x >= 0 && x <= sim.width && y >= 0 && y <= sim.height) return null;
-        const p = { x, y, vx, vy, jumpX: 0, jumpY: 0 };
+        const p = { x: near(x, sim.width), y: near(y, sim.height), vx, vy, jumpX: 0, jumpY: 0 };
         while (p.x < 0)          { p.x = -p.x;                  p.vx =  Math.abs(p.vx); }
         while (p.x > sim.width)  { p.x = 2 * sim.width - p.x;  p.vx = -Math.abs(p.vx); }
         while (p.y < 0)          { p.y = -p.y;                  p.vy =  Math.abs(p.vy); }
@@ -4538,7 +4931,35 @@ class PairForce extends Force {
         return false;
     }
 
+    // A Verlet list rebuilt inside a topology transaction leaves the list of the state before it aside, and a rollback
+    // takes it up again, so the steps after it are those of a simulation that never began the transaction. A list kept
+    // is valid whatever its age: the evaluation checks each atom's distance from where the list saw it.
+    _keepAside(top) {
+        const a = this._aside ??= { pi: null, pj: null, ref: null, kept: false };
+        if (!top?._tx || a.kept) return;
+        this._trade(a);
+        a.tx = top._txCount;
+        a.kept = true;
+    }
+
+    _transactionClosed(id, rolledBack) {
+        const a = this._aside;
+        if (!a?.kept || a.tx !== id) return;
+        if (rolledBack) {
+            const stale = this._stale;
+            this._trade(a);
+            this._stale ||= stale;
+        }
+        a.kept = false;
+    }
+
+    _trade(a) {
+        for (const k of ['_pi', '_pj', '_ref']) { const v = this[k]; this[k] = a[k.slice(1)]; a[k.slice(1)] = v; }
+        for (const k of ['_pairs', '_stale', '_lastN', '_lastW', '_lastH', '_lastSkin', '_lastRadius']) { const v = this[k]; this[k] = a[k] ?? (k === '_stale' ? true : v); a[k] = v; }
+    }
+
     _buildPairs(store, sim, periodic) {
+        this._keepAside(sim.topology);
         const { x, y, count } = store;
         const bc   = sim.boundary;
         const rl   = this._radius + this.skin;
@@ -5304,262 +5725,6 @@ class AndersenThermostat extends Thermostat {
             }
         }
     }
-}
-
-const ARITY = { bond: 2, angle: 3, trigonal: 4 };
-
-// What the bonded forces share: a term table and a flat array of coefficients (keys, in that order) per term type.
-// On a topology ({ topology, kind, skipTypes }) the force reads the topology's table and coefficient rows on every
-// call, converting a coefficient with fromTopology[key] where the topology stores it in other units, and leaves out
-// the terms whose type is in skipTypes; a style multiplies each term's energy and force by table.weight[t] and says
-// so with weighted = true (topology.setWeight). A style implements applyTerms(store, sim, from, to), which apply calls
-// for every term, and potentialEnergy(store, sim, from, to); with a range both take only the terms with index from to
-// to - 1, which termEnergy and termForces read, and a weighted style must honour it. From an explicit list it holds a
-// private table with one type per term, whose atom indices cannot follow a swap-remove, so removing a particle is
-// refused.
-class BondedForce extends Force {
-    constructor({ kind, keys, list, atoms, fromTopology = {} }, { topology = null, kind: given = kind, skipTypes = null } = {}) {
-        super();
-        this._keys = keys;
-        this._fromTopology = fromTopology;
-        this._skip = null;
-        if (topology) {
-            if (list.length) throw new RangeError(`${this.constructor.name}: give a list of terms or a topology, not both`);
-            if (given !== kind) throw new RangeError(`${this.constructor.name}: kind must be '${kind}', got ${JSON.stringify(given)}`);
-            if (skipTypes !== null && !(skipTypes instanceof Set)) throw new RangeError(`${this.constructor.name}: skipTypes must be a Set of ${kind} type names`);
-            this.topology = topology;
-            this.skipTypes = skipTypes ?? new Set();
-            this._table = topology.tables[kind];
-            this._coefficients = new Float64Array(0);
-            this._typesSeen = 0;
-            return;
-        }
-        this.topology = null;
-        this._table = new TermTable({ kind, arity: ARITY[kind] });
-        list.forEach((term, n) => this._table.add(n, atoms.map(a => term[a])));
-        this._coefficients = Float64Array.from(list.flatMap(term => keys.map(k => term[k])));
-    }
-
-    // Types are only ever appended to a topology, so the rows seen so far stay valid.
-    _coeffs() {
-        const top = this.topology;
-        if (top && top.coefficients(this._table.kind).length !== this._typesSeen) this._readTopology();
-        return this._coefficients;
-    }
-
-    _readTopology() {
-        const top = this.topology, kind = this._table.kind, rows = top.coefficients(kind), names = top.typeNames(kind);
-        const styleKeys = top.coefficientNames(kind), columns = this._keys.map(k => styleKeys.indexOf(k));
-        if (columns.includes(-1)) throw new RangeError(`${this.constructor.name}: the topology's ${kind} style has coefficients ${styleKeys.join(', ')}, not ${this._keys.join(', ')}`);
-        const n = this._keys.length, c = new Float64Array(rows.length * n), skip = new Uint8Array(rows.length);
-        rows.forEach((row, t) => {
-            this._keys.forEach((key, k) => { const v = row[columns[k]], to = this._fromTopology[key]; c[t * n + k] = to ? to(v) : v; });
-            skip[t] = this.skipTypes.has(names[t]) ? 1 : 0;
-        });
-        this._coefficients = c;
-        this._skip = this.skipTypes.size ? skip : null;
-        this._typesSeen = rows.length;
-    }
-
-    apply(store, sim) { this.applyTerms(store, sim); }
-
-    // Adds scale times the forces of term t at weight 1 to store.fx and fy: with the weight change as scale, the force
-    // change of a setWeight at fixed positions.
-    termForces(store, sim, t, scale) {
-        const weight = this._table.weight, w = weight[t];
-        weight[t] = scale;
-        try { this.applyTerms(store, sim, t, t + 1); } finally { weight[t] = w; }
-    }
-
-    // The energy of term t at weight 1 (kcal/mol, 0 for a skipped type): the derivative of the energy in the term's
-    // weight, so a weight change dw at fixed positions changes the energy by dw times it.
-    termEnergy(store, sim, t) {
-        const weight = this._table.weight, w = weight[t];
-        weight[t] = 1;
-        try { return this.potentialEnergy(store, sim, t, t + 1); } finally { weight[t] = w; }
-    }
-
-    assertRemovable() {
-        if (this.topology) return;
-        throw new RangeError(`${this.constructor.name}: cannot remove a particle from a simulation with bonded terms, which refer to atoms by index`);
-    }
-}
-
-// Harmonic bonds, E = K (r - r0)^2 as LAMMPS bond_style harmonic (K holds the 1/2). bonds: [{ i, j, K, r0 }], or the
-// bonds of a topology ({ topology, skipTypes }).
-class HarmonicBondForce extends BondedForce {
-    weighted = true;
-
-    constructor({ bonds = [], ...topology } = {}) {
-        super({ kind: 'bond', keys: ['K', 'r0'], list: bonds, atoms: ['i', 'j'] }, topology);
-    }
-
-    _each(store, sim, visit, from = 0, to = this._table.count) {
-        const { x, y } = store, bc = sim.boundary, c = this._coeffs(), skip = this._skip;
-        const { atoms, type, weight } = this._table;
-        for (let b = from; b < to; b++) {
-            const t = type[b], w = weight[b];
-            if ((skip && skip[t]) || w === 0) continue;
-            const i = atoms[2 * b], j = atoms[2 * b + 1];
-            const [dx, dy] = bc.minImage(x[i] - x[j], y[i] - y[j], sim);
-            visit(i, j, dx, dy, Math.sqrt(dx * dx + dy * dy), w * c[2 * t], c[2 * t + 1]);
-        }
-    }
-
-    applyTerms(store, sim, from, to) {
-        const { fx, fy } = store;
-        this._each(store, sim, (i, j, dx, dy, r, K, r0) => {
-            if (r === 0) return;
-            const f = -2 * K * (r - r0) / r;
-            fx[i] += f * dx; fy[i] += f * dy;
-            fx[j] -= f * dx; fy[j] -= f * dy;
-        }, from, to);
-    }
-
-    potentialEnergy(store, sim, from, to) {
-        let e = 0;
-        this._each(store, sim, (i, j, dx, dy, r, K, r0) => { e += K * (r - r0) * (r - r0); }, from, to);
-        return e;
-    }
-}
-
-// FENE bonds as LAMMPS bond_style fene: E = -K R0^2 / 2 ln(1 - (r/R0)^2) plus a WCA repulsion
-// 4 epsilon [(sigma/r)^12 - (sigma/r)^6] + epsilon for r < 2^(1/6) sigma. bonds: [{ i, j, K, R0, epsilon, sigma }], or
-// the bonds of a topology ({ topology, skipTypes }). As in LAMMPS, a bond stretched to where 1 - (r/R0)^2 < 0.1 is
-// held at 0.1, and one past -3 throws.
-class FENEBondForce extends BondedForce {
-    weighted = true;
-
-    constructor({ bonds = [], ...topology } = {}) {
-        super({ kind: 'bond', keys: ['K', 'R0', 'epsilon', 'sigma'], list: bonds, atoms: ['i', 'j'] }, topology);
-    }
-
-    _each(store, sim, visit, from = 0, to = this._table.count) {
-        const { x, y } = store, bc = sim.boundary, c = this._coeffs(), skip = this._skip;
-        const { atoms, type, weight } = this._table;
-        for (let b = from; b < to; b++) {
-            const t = type[b], w = weight[b];
-            if ((skip && skip[t]) || w === 0) continue;
-            const i = atoms[2 * b], j = atoms[2 * b + 1], K = c[4 * t], R0 = c[4 * t + 1], epsilon = c[4 * t + 2], sigma = c[4 * t + 3];
-            const [dx, dy] = bc.minImage(x[i] - x[j], y[i] - y[j], sim);
-            const r2 = dx * dx + dy * dy;
-            let arg = 1 - r2 / (R0 * R0);
-            if (arg < 0.1) {
-                if (arg <= -3) throw new RangeError(`FENEBondForce: bond ${i}-${j} stretched to ${Math.sqrt(r2)}, far past R0 = ${R0}`);
-                arg = 0.1;
-            }
-            let fWCA = 0, eWCA = 0;
-            if (r2 < 2 ** (1 / 3) * sigma * sigma) {
-                const sr6 = (sigma * sigma / r2) ** 3;
-                fWCA = 24 * epsilon * (2 * sr6 * sr6 - sr6) / r2;
-                eWCA = 4 * epsilon * (sr6 * sr6 - sr6) + epsilon;
-            }
-            visit(i, j, dx, dy, w * (-K / arg + fWCA), w * (-0.5 * K * R0 * R0 * Math.log(arg) + eWCA));
-        }
-    }
-
-    applyTerms(store, sim, from, to) {
-        const { fx, fy } = store;
-        this._each(store, sim, (i, j, dx, dy, f) => {
-            fx[i] += f * dx; fy[i] += f * dy;
-            fx[j] -= f * dx; fy[j] -= f * dy;
-        }, from, to);
-    }
-
-    potentialEnergy(store, sim, from, to) {
-        let e = 0;
-        this._each(store, sim, (i, j, dx, dy, f, u) => { e += u; }, from, to);
-        return e;
-    }
-}
-
-// Harmonic angles, E = K (theta - theta0)^2 as LAMMPS angle_style harmonic, j the vertex. angles: [{ i, j, k, K,
-// theta0 }] with theta0 in radians, or the angles of a topology ({ topology }), whose theta0 is in degrees.
-class HarmonicAngleForce extends BondedForce {
-    weighted = true;
-
-    constructor({ angles = [], ...topology } = {}) {
-        super({ kind: 'angle', keys: ['K', 'theta0'], list: angles, atoms: ['i', 'j', 'k'], fromTopology: { theta0: deg => deg * Math.PI / 180 } }, topology);
-    }
-
-    _each(store, sim, visit, from = 0, to = this._table.count) {
-        const { x, y } = store, bc = sim.boundary, c = this._coeffs(), skip = this._skip;
-        const { atoms, type, weight } = this._table;
-        for (let a = from; a < to; a++) {
-            const t = type[a], w = weight[a];
-            if ((skip && skip[t]) || w === 0) continue;
-            const i = atoms[3 * a], j = atoms[3 * a + 1], k = atoms[3 * a + 2];
-            const [x1, y1] = bc.minImage(x[i] - x[j], y[i] - y[j], sim);
-            const [x2, y2] = bc.minImage(x[k] - x[j], y[k] - y[j], sim);
-            const r1s = x1 * x1 + y1 * y1, r2s = x2 * x2 + y2 * y2, r1 = Math.sqrt(r1s), r2 = Math.sqrt(r2s);
-            const cos = Math.max(-1, Math.min(1, (x1 * x2 + y1 * y2) / (r1 * r2)));
-            const s = 1 / Math.max(Math.sqrt(1 - cos * cos), 0.001);
-            const dtheta = Math.acos(cos) - c[2 * t + 1], tk = w * c[2 * t] * dtheta;
-            const g = -2 * tk * s, a11 = g * cos / r1s, a12 = -g / (r1 * r2), a22 = g * cos / r2s;
-            visit(i, j, k, a11 * x1 + a12 * x2, a11 * y1 + a12 * y2, a22 * x2 + a12 * x1, a22 * y2 + a12 * y1, tk * dtheta);
-        }
-    }
-
-    applyTerms(store, sim, from, to) {
-        const { fx, fy } = store;
-        this._each(store, sim, (i, j, k, f1x, f1y, f3x, f3y) => {
-            fx[i] += f1x; fy[i] += f1y;
-            fx[j] -= f1x + f3x; fy[j] -= f1y + f3y;
-            fx[k] += f3x; fy[k] += f3y;
-        }, from, to);
-    }
-
-    potentialEnergy(store, sim, from, to) {
-        let e = 0;
-        this._each(store, sim, (i, j, k, f1x, f1y, f3x, f3y, u) => { e += u; }, from, to);
-        return e;
-    }
-}
-
-// Planar trigonal terms, E = K |u1 + u2 + u3|^2 with u the unit vectors from the centre i to its ligands, which is
-// 2K sum over ligand pairs of (cos theta + 1/2). Its only minimum is at 120 degree gaps, where it is (K/2) sum (gap -
-// 2 pi/3)^2 to second order, so K is in energy per rad^2; unlike three harmonic angles, it leaves no minimum with the
-// ligands on one side. trigonals: [{ i, j, k, l, K }], or the trigonals of a topology ({ topology }).
-class TrigonalForce extends BondedForce {
-    weighted = true;
-
-    constructor({ trigonals = [], ...topology } = {}) {
-        super({ kind: 'trigonal', keys: ['K'], list: trigonals, atoms: ['i', 'j', 'k', 'l'] }, topology);
-        this._u = new Float64Array(9);
-    }
-
-    // The energy, adding the forces to fx and fy when given: -2K (I - u u^T) S / r on each ligand, S the sum of the u.
-    _sum(store, sim, fx, fy, from = 0, to = this._table.count) {
-        const { x, y } = store, bc = sim.boundary, c = this._coeffs(), skip = this._skip, u = this._u;
-        const { atoms, type, weight } = this._table;
-        let e = 0;
-        for (let a = from; a < to; a++) {
-            const t = type[a], w = weight[a];
-            if ((skip && skip[t]) || w === 0) continue;
-            const i = atoms[4 * a];
-            let sx = 0, sy = 0;
-            for (let m = 0; m < 3; m++) {
-                const l = atoms[4 * a + 1 + m], [dx, dy] = bc.minImage(x[l] - x[i], y[l] - y[i], sim), r = Math.sqrt(dx * dx + dy * dy);
-                const inv = r > 0 ? 1 / r : 0;
-                u[3 * m] = dx * inv; u[3 * m + 1] = dy * inv; u[3 * m + 2] = inv;
-                sx += dx * inv; sy += dy * inv;
-            }
-            const K = w * c[t];
-            e += K * (sx * sx + sy * sy);
-            if (!fx) continue;
-            for (let m = 0; m < 3; m++) {
-                const ux = u[3 * m], uy = u[3 * m + 1], g = -2 * K * u[3 * m + 2], dot = ux * sx + uy * sy;
-                const gx = g * (sx - dot * ux), gy = g * (sy - dot * uy), l = atoms[4 * a + 1 + m];
-                fx[l] += gx; fy[l] += gy;
-                fx[i] -= gx; fy[i] -= gy;
-            }
-        }
-        return e;
-    }
-
-    applyTerms(store, sim, from, to) { this._sum(store, sim, store.fx, store.fy, from, to); }
-
-    potentialEnergy(store, sim, from, to) { return this._sum(store, sim, null, null, from, to); }
 }
 
 function checkWeights(where, { lj, coul }) {

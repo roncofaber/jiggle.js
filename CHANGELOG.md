@@ -2,6 +2,29 @@
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-07
+
+### Changed
+- `setPosition` gives the image counters of the shortest displacement from the old position, so a hop across a periodic seam keeps unwrapped trajectories continuous with a folded target.
+- An energy transaction's constraint projection holds the atoms `setPosition` put where they were put, and folds what it moves along periodic axes only, keeping velocities.
+- A Switch blend that ends between 0 and 1 stays at its end value instead of being cleared.
+- A Switch measures a bonded style other than the built-in ones from its whole energy, instead of trusting its single-term energies.
+- The built-in bonded styles report `weighted` only while their own term loops run, so a subclass that replaces them must set it itself.
+- Under `choose: 'all'`, a candidate the commit drops gives its atoms back, and the candidates its atoms alone kept out are tried again in the same round.
+- A reaction's second run of `apply` must also leave the same values on the atoms it edits; under `'all'` a candidate whose values depend on an earlier one is dropped.
+- `topology.has` throws on an unknown kind or a wrong number of atoms.
+- `sim.removeForce` refuses the only force that blends species while atoms have blends.
+
+### Fixed
+- A rollback gives a generic `PairForce` Verlet list back the list of the state before `begin()`, so the steps after it are bit for bit those of a simulation that never began the transaction.
+- A rollback restores the order in which `partners` and `terms` list an atom's terms; before, an undone removal reordered them, so an `apply` that read them could differ between its two runs.
+- `ReflectiveBoundary` folds a point more than a box length outside back into the box; before, it could leave it outside.
+- `TopologyWorkTransaction` types only the commands a work transaction takes.
+
+### Upgrade notes
+- Set `weighted = true` on a subclass of a built-in bonded style that replaces `applyTerms` or `potentialEnergy` and still weights its terms.
+- Clear a blend a Switch leaves between 0 and 1 with `topology.clearBlend` where the old snap back to the plain species was wanted.
+
 ## [0.29.0] - 2026-12-07
 
 ### Added
