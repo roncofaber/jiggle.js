@@ -6,8 +6,9 @@ const ARITY = { bond: 2, angle: 3, trigonal: 4 };
 // What the bonded forces share: a term table and a flat array of coefficients (keys, in that order) per term type.
 // On a topology ({ topology, kind, skipTypes }) the force reads the topology's table and coefficient rows on every
 // call, converting a coefficient with fromTopology[key] where the topology stores it in other units, and leaves out
-// the terms whose type is in skipTypes. From an explicit list it holds a private table with one type per term, whose
-// atom indices cannot follow a swap-remove, so removing a particle is refused.
+// the terms whose type is in skipTypes; a style multiplies each term's energy and force by table.weight[t] and says
+// so with weighted = true (topology.setWeight). From an explicit list it holds a private table with one type per term,
+// whose atom indices cannot follow a swap-remove, so removing a particle is refused.
 export class BondedForce extends Force {
     constructor({ kind, keys, list, atoms, fromTopology = {} }, { topology = null, kind: given = kind, skipTypes = null } = {}) {
         super();

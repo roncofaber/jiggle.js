@@ -1171,6 +1171,8 @@ export class CoulombPairForce {
     setSpecial(special: SpecialPairs | Topology | null, weights?: { coul: number[]; lj?: number[] }): this;
     /** Does nothing: charges are read per atom. */
     adoptTypes(from: CoulombPairForce): void;
+    /** Returns 0: pair blends leave the charges alone. */
+    blendCorrection(store: ParticleStore, sim: Simulation, fx?: Float64Array | null, fy?: Float64Array | null): number;
     apply(store: ParticleStore, sim: Simulation): void;
     potentialEnergy(store: ParticleStore, sim: Simulation): number;
 }
@@ -1231,11 +1233,13 @@ export class PackedPairForce {
     invalidate(): void;
     /** As PairForce.adoptTypes: the LJ tables of a force made for a larger species table. The clamp stays this force's (the build's default unless clamp was given), so pass clamp to match a fresh build exactly. */
     adoptTypes(from: PackedPairForce): void;
+    /** The pair blends' correction (topology.setBlend), which apply and potentialEnergy add after the main kernel: with fx and fy it adds the forces, else returns the energy (kcal/mol). setBlend needs it on every force a createSystem pair style made. */
+    blendCorrection(store: ParticleStore, sim: Simulation, fx?: Float64Array | null, fy?: Float64Array | null): number;
     apply(store: ParticleStore, sim: Simulation): void;
     potentialEnergy(store: ParticleStore, sim: Simulation): { coulomb: number; lj: number };
 }
 
-/** Bonded terms of one kind as flat typed arrays with per-atom incidence; holds type indices only. */
+/** Bonded terms of one kind as flat typed arrays with per-atom incidence; holds type indices and per-term weights. */
 export class TermTable {
     /** arity: 2 for bonds, 3 for angles (the vertex in the middle), 4 for trigonals (the centre first), or more (dihedrals). match: the rule find uses, default 'reversed'. */
     constructor(options: { kind: string; arity: number; match?: 'reversed' | 'centre' });
@@ -1244,15 +1248,17 @@ export class TermTable {
     readonly match: 'reversed' | 'centre';
     count: number;
     version: number;
+    /** The weight of term t (dimensionless, 0 to 1; 1 unless topology.setWeight changed it), by which its bonded force multiplies its energy and force; valid below count. */
+    weight: Float64Array;
     /** The atoms of term t at atoms[t * arity] .. atoms[t * arity + arity - 1] (the vertex in the middle for an angle); valid below count. */
     atoms: Int32Array;
     type: Int32Array;
     /** Returns the new term's index. */
-    add(type: number, atoms: ArrayLike<number>): number;
+    add(type: number, atoms: ArrayLike<number>, weight?: number): number;
     /** Swap-removes: the last term takes index t. */
     removeAt(t: number): void;
     /** Puts a term at index t and moves the term there to the end: the exact inverse of removeAt(t). Returns t. */
-    insertAt(t: number, type: number, atoms: ArrayLike<number>): number;
+    insertAt(t: number, type: number, atoms: ArrayLike<number>, weight?: number): number;
     /** The index of the term on these atoms, or -1: with match 'reversed' in order or reversed (a bond either way, an angle with its ends swapped), with 'centre' the same first atom and the others in any order. */
     find(atoms: ArrayLike<number>): number;
     termsOf(i: number): number[];
@@ -1308,6 +1314,12 @@ export interface TopologyTransaction {
     commit(): void;
     /** Undoes every command in reverse and restores the store fields they changed. */
     rollback(): void;
+    /** The weight w (0 to 1) of the term on these atoms (in the kind's order, as removeTerm), by which its bonded force multiplies its energy and force. Not a topology change: no version advances and no list rebuilds. Refused on a shaken bond type and on a style whose force does not weight its terms. */
+    setWeight(kind: 'bond' | 'angle' | 'trigonal', atoms: number[], w: number): void;
+    /** Atom i interacts in the pair forces as (1 - w) times its species plus w times this species, and with a blended partner bilinearly; Coulomb is not blended (its charge stays). The species must be defined and differ from the atom's; w from 0 to 1. Not a topology change, as setWeight. */
+    setBlend(i: number, species: string, w: number): void;
+    /** Removes atom i's blend; throws if it has none. */
+    clearBlend(i: number): void;
     /** Runs fn when the transaction rolls back, after the edits made before it are undone; for state a force keeps, as RestraintForce.set. Not a topology change: the versions stay as they are. */
     onRollback(fn: () => void): void;
 }
@@ -1380,6 +1392,11 @@ export class Topology {
     removeAngle(i: number, j: number, k: number): void;
     addTerm(kind: 'bond' | 'angle' | 'trigonal', atoms: number[], type: string): void;
     removeTerm(kind: 'bond' | 'angle' | 'trigonal', atoms: number[]): void;
+    setWeight(kind: 'bond' | 'angle' | 'trigonal', atoms: number[], w: number): void;
+    setBlend(i: number, species: string, w: number): void;
+    clearBlend(i: number): void;
+    /** The active pair blends, in atom order. */
+    blends(): { atom: number; species: string; w: number }[];
     setSpecies(i: number, name: string, options?: { keepCharge?: boolean }): void;
     setCharge(i: number, q: number): void;
     setPosition(i: number, x: number, y: number): void;
@@ -1449,6 +1466,8 @@ export class PairForce<E = any> {
     setSpecial(special: SpecialPairs | Topology | null, weights?: { lj: number[] }): this;
     /** Takes the type tables of a force the same pair style made for a larger species table (topology.defineSpecies). */
     adoptTypes(from: this): void;
+    /** The pair blends' correction (topology.setBlend), which apply and potentialEnergy add after the main kernel: with fx and fy it adds the forces, else returns the energy (kcal/mol). setBlend needs it on every force a createSystem pair style made. */
+    blendCorrection(store: ParticleStore, sim: Simulation, fx?: Float64Array | null, fy?: Float64Array | null): number;
     apply(store: ParticleStore, sim: Simulation, context?: object): void;
     potentialEnergy(store: ParticleStore, sim: Simulation): number;
 }
@@ -1482,6 +1501,8 @@ export class BondedForce extends Force {
     readonly topology: Topology | null;
     /** Bond types left out because SHAKE holds them (on a topology only). */
     readonly skipTypes: Set<string>;
+    /** True on the built-in styles, which multiply each term's energy and force by table.weight[t]; topology.setWeight refuses a kind whose force does not say so. */
+    weighted?: boolean;
     assertRemovable(): void;
 }
 /** E = K (r - r0)^2. */

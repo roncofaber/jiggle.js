@@ -5,16 +5,18 @@ import { BondedForce } from '../force/BondedForce.js';
 // the bonds of a topology ({ topology, skipTypes }). As in LAMMPS, a bond stretched to where 1 - (r/R0)^2 < 0.1 is
 // held at 0.1, and one past -3 throws.
 export class FENEBondForce extends BondedForce {
+    weighted = true;
+
     constructor({ bonds = [], ...topology } = {}) {
         super({ kind: 'bond', keys: ['K', 'R0', 'epsilon', 'sigma'], list: bonds, atoms: ['i', 'j'] }, topology);
     }
 
     _each(store, sim, visit) {
         const { x, y } = store, bc = sim.boundary, c = this._coeffs(), skip = this._skip;
-        const { atoms, type, count } = this._table;
+        const { atoms, type, weight, count } = this._table;
         for (let b = 0; b < count; b++) {
-            const t = type[b];
-            if (skip && skip[t]) continue;
+            const t = type[b], w = weight[b];
+            if ((skip && skip[t]) || w === 0) continue;
             const i = atoms[2 * b], j = atoms[2 * b + 1], K = c[4 * t], R0 = c[4 * t + 1], epsilon = c[4 * t + 2], sigma = c[4 * t + 3];
             const [dx, dy] = bc.minImage(x[i] - x[j], y[i] - y[j], sim);
             const r2 = dx * dx + dy * dy;
@@ -29,7 +31,7 @@ export class FENEBondForce extends BondedForce {
                 fWCA = 24 * epsilon * (2 * sr6 * sr6 - sr6) / r2;
                 eWCA = 4 * epsilon * (sr6 * sr6 - sr6) + epsilon;
             }
-            visit(i, j, dx, dy, -K / arg + fWCA, -0.5 * K * R0 * R0 * Math.log(arg) + eWCA);
+            visit(i, j, dx, dy, w * (-K / arg + fWCA), w * (-0.5 * K * R0 * R0 * Math.log(arg) + eWCA));
         }
     }
 

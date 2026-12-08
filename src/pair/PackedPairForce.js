@@ -2,6 +2,7 @@ import { ljMix } from '../utils/mixingRules.js';
 import { Force } from '../force/Force.js';
 import { SpecialPairs } from '../core/SpecialPairs.js';
 import { Topology } from '../core/Topology.js';
+import { BlendPartners } from './BlendPartners.js';
 
 function checkWeights(where, { lj, coul }) {
     for (const [key, w] of [['lj', lj], ['coul', coul]]) {
@@ -80,6 +81,7 @@ export class PackedPairForce extends Force {
         this._charged = new Uint8Array(0);
         this._builtType = new Int32Array(0);
         this._spare = null;
+        this._blendPartners = null;
         if (topology) this.setSpecial(topology);
         this.stale = true;
         this.phase = 0;
@@ -457,6 +459,39 @@ export class PackedPairForce extends Force {
         }
         const { fx, fy } = store, map = this.map;
         for (let a = 0; a < n; a++) { const m = map[a]; fx[m] += lfx[a]; fy[m] += lfy[a]; }
+        if (sim.topology?._blendCount) this.blendCorrection(store, sim, fx, fy);
+    }
+
+    // The LJ part of the pair blends (topology.setBlend), after the main kernel: adds the forces to fx and fy when given
+    // or else returns the energy. The blended atoms' partners come from a scan at the LJ cutoff plus two skins, kept while
+    // the lists stand and no blended atom has moved half a skin: a listed site moves at most a skin meanwhile, and a
+    // blended atom need not be a site.
+    blendCorrection(store, sim, fx = null, fy = null) {
+        const top = sim.topology;
+        if (!top?._blendCount) return 0;
+        const b = this._blendPartners ??= new BlendPartners(), ljType = this.ljType;
+        if (b.stale(this.rebuilds, top._specialKey, top._speciesKey, top._posKey, store.count, top._blendKey) || b.moved(store, sim, top, 0.25 * this.skin * this.skin)) {
+            b.build(store, sim, top, this.rcL + 2 * this.skin, j => ljType[j] >= 0);
+        }
+        return b.correct(store, sim, top, this, ljType, this.rcL2, fx, fy);
+    }
+
+    _blendType(name) { return this._typeOf.get(name) ?? -1; }
+
+    _blendScale(i, j) {
+        const an = this.anchored, special = this._special;
+        if (an[i] && an[j]) return 0;
+        return special ? this._wl[special.level(i, j)] : 1;
+    }
+
+    _blendPair(ta, tb, d2, i, j, energy) {
+        const tp = ta * this.nt + tb, { a12, a6, fc, rcL2, clamp2 } = this;
+        const r2 = d2 < clamp2 ? clamp2 : d2;
+        if (!energy) { const r2i = 1 / r2, r6i = r2i * r2i * r2i; return r2i * (a12[tp] * r6i * r6i - a6[tp] * r6i) - fc[tp]; }
+        const i6 = 1 / (r2 * r2 * r2), c6 = 1 / (rcL2 * rcL2 * rcL2);
+        let u = a12[tp] / 12 * i6 * i6 - a6[tp] / 6 * i6 - (a12[tp] / 12 * c6 * c6 - a6[tp] / 6 * c6) + fc[tp] * (r2 - rcL2) / 2;
+        if (d2 < clamp2) u += (i6 / r2 * (a12[tp] * i6 - a6[tp]) - fc[tp]) * (clamp2 - d2) / 2;
+        return u;
     }
 
     potentialEnergy(store, sim) {
@@ -496,6 +531,7 @@ export class PackedPairForce extends Force {
                 if (d2 < clamp2) lj += (i6 / r2 * (a12[tp] * i6 - a6[tp]) - fc[tp]) * (clamp2 - d2) / 2;
             }
         }
+        if (sim.topology?._blendCount) lj += this.blendCorrection(store, sim);
         return { coulomb: coul, lj };
     }
 }

@@ -5,6 +5,8 @@ import { BondedForce } from '../force/BondedForce.js';
 // 2 pi/3)^2 to second order, so K is in energy per rad^2; unlike three harmonic angles, it leaves no minimum with the
 // ligands on one side. trigonals: [{ i, j, k, l, K }], or the trigonals of a topology ({ topology }).
 export class TrigonalForce extends BondedForce {
+    weighted = true;
+
     constructor({ trigonals = [], ...topology } = {}) {
         super({ kind: 'trigonal', keys: ['K'], list: trigonals, atoms: ['i', 'j', 'k', 'l'] }, topology);
         this._u = new Float64Array(9);
@@ -13,11 +15,11 @@ export class TrigonalForce extends BondedForce {
     // The energy, adding the forces to fx and fy when given: -2K (I - u u^T) S / r on each ligand, S the sum of the u.
     _sum(store, sim, fx, fy) {
         const { x, y } = store, bc = sim.boundary, c = this._coeffs(), skip = this._skip, u = this._u;
-        const { atoms, type, count } = this._table;
+        const { atoms, type, weight, count } = this._table;
         let e = 0;
         for (let a = 0; a < count; a++) {
-            const t = type[a];
-            if (skip && skip[t]) continue;
+            const t = type[a], w = weight[a];
+            if ((skip && skip[t]) || w === 0) continue;
             const i = atoms[4 * a];
             let sx = 0, sy = 0;
             for (let m = 0; m < 3; m++) {
@@ -26,7 +28,7 @@ export class TrigonalForce extends BondedForce {
                 u[3 * m] = dx * inv; u[3 * m + 1] = dy * inv; u[3 * m + 2] = inv;
                 sx += dx * inv; sy += dy * inv;
             }
-            const K = c[t];
+            const K = w * c[t];
             e += K * (sx * sx + sy * sy);
             if (!fx) continue;
             for (let m = 0; m < 3; m++) {

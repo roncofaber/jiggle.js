@@ -3,6 +3,7 @@ import { CellGrid }                from '../utils/CellGrid.js';
 import { SpecialPairs }            from '../core/SpecialPairs.js';
 import { SpecialWeights }          from './SpecialWeights.js';
 import { Force } from '../force/Force.js';
+import { BlendPartners } from './BlendPartners.js';
 
 // The shared engine of the species pair styles: a table of per-pair entries built from species coefficients, a
 // mixing rule and explicit pairs, a cell list (or a Verlet list with skin > 0), and special-pair weights. A style
@@ -59,6 +60,8 @@ export class PairForce extends Force {
         this._lastH   = 0;
         this._lastSkin = 0;
         this._lastRadius = 0;
+        this._blendPartners = null;
+        this._blendSpecial = null;
     }
 
     // The largest pair cutoff.
@@ -173,6 +176,7 @@ export class PairForce extends Force {
             }
             pe += indexed ? this.energy(p, d2, i, j) : this.energy(p, d2);
         }, periodic);
+        if (sim.topology?._blendCount) pe += this.blendCorrection(store, sim);
         return pe;
     }
 
@@ -211,10 +215,35 @@ export class PairForce extends Force {
             if (this._needsRebuild(store, sim, periodic)) this._buildPairs(store, sim, periodic);
             const pi = this._pi, pj = this._pj;
             for (let k = 0, m = this._pairs; k < m; k++) pair(pi[k], pj[k]);
-            return;
+        } else {
+            this._grid.build(store, this._radius, sim.width, sim.height, bc);
+            this._grid.forEachPair(count, pair, periodic);
         }
+        if (sim.topology?._blendCount) this.blendCorrection(store, sim, fx, fy);
+    }
 
-        this._grid.build(store, this._radius, sim.width, sim.height, bc);
-        this._grid.forEachPair(count, pair, periodic);
+    // The pair blends (topology.setBlend), after the main kernel: adds the forces to fx and fy when given, or else
+    // returns the energy. The blended atoms' partners come from a scan over all atoms on every call.
+    blendCorrection(store, sim, fx = null, fy = null) {
+        const top = sim.topology;
+        if (!top?._blendCount) return 0;
+        const b = this._blendPartners ??= new BlendPartners(), rc = this.maxCutoff;
+        this._blendSpecial = this._special.now();
+        b.build(store, sim, top, rc);
+        return b.correct(store, sim, top, this, this._types(store), rc * rc, fx, fy);
+    }
+
+    _blendType(name) { return this._si[name] ?? -1; }
+
+    _blendScale(i, j) {
+        const special = this._blendSpecial;
+        return special ? this._special.w.lj[special.level(i, j)] : 1;
+    }
+
+    _blendPair(ta, tb, d2, i, j, energy) {
+        const p = this._fp[ta * this._n + tb];
+        if (!p || d2 >= p.rc2) return 0;
+        if (this._indexed) return energy ? this.energy(p, d2, i, j) : this.force(p, d2, i, j);
+        return energy ? this.energy(p, d2) : this.force(p, d2);
     }
 }

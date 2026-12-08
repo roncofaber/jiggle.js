@@ -296,6 +296,7 @@ export function createSystem(input = {}) {
         for (const [name, coeffs] of Object.entries(input.forceField[list] ?? {})) top._defineType(kind, `createSystem forceField.${list}`, name, coeffs);
         for (const e of t.entries) top._addTerm(kind, top.typeIndex(kind, e.type), TERMS[kind].atoms.map(a => e[a]));
         if (force && force.topology !== top) top._keepsList(kind, input[kind].style, force);
+        else if (force) top._readsTable(kind, input[kind].style, force);
         if (force) sim.addForce(force);
     }
 

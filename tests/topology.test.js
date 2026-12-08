@@ -632,3 +632,92 @@ test('a position edit in an energy transaction leaves the atoms the projection m
     tx.rollback();
     assert.deepEqual(snap(), before);
 });
+
+const blendSystem = style => createSystem({
+    box: { width: 30, height: 30 }, pair: { style, cutoff: 8 }, special: { lj: [0, 1, 1], coul: [0, 1, 1] },
+    forceField: {
+        A: { mass: 12, q: -0.3, epsilon: 0.1, sigma: 3 }, B: { mass: 14, q: 0.3, epsilon: 0.15, sigma: 3.2 }, C: { mass: 16, epsilon: 0.3, sigma: 2.6 },
+        bonds: { AB: { K: 300, r0: 1.45 } },
+    },
+    atoms: [[10, 10, 'A'], [11.5, 10, 'B'], [13, 10.5, 'A'], [10.5, 13, 'C'], [14, 13.5, 'B'], [8, 12.5, 'A'], [12, 7.5, 'C']].map(([x, y, species]) => ({ species, x, y })),
+    bond: { style: 'harmonic' }, bonds: [['AB', 0, 1], ['AB', 1, 2]],
+});
+const stateOf = sim => { sim.computeForces(); const n = sim.store.count; return [sim.energy().potential, ...sim.store.fx.subarray(0, n), ...sim.store.fy.subarray(0, n)]; };
+const allNear = (got, want, what) => got.forEach((v, k) => assert.ok(Math.abs(v - want[k]) <= 1e-12 * Math.max(1, Math.abs(want[k])), `${what} [${k}]: ${v} vs ${want[k]}`));
+const asSpecies = (style, changes) => {
+    const s = blendSystem(style);
+    for (const [i, name] of changes) s.topology.setSpecies(i, name, { keepCharge: true });
+    return stateOf(s);
+};
+
+test('a pair blend at w = 0 and w = 1 equals the plain species exactly, and is linear in between', () => {
+    for (const style of ['lj/cut/coul/dsf', 'lj/sf/coul/dsf']) {
+        const sim = blendSystem(style), top = sim.topology, plain = stateOf(sim), other = asSpecies(style, [[1, 'C']]);
+        const versions = () => [top.version, sim.topologyVersion, sim.forces.find(f => f.rebuilds !== undefined)?.rebuilds];
+        const before = versions();
+        top.setBlend(1, 'C', 0);
+        assert.deepEqual(stateOf(sim), plain, `${style}: w = 0`);
+        top.setBlend(1, 'C', 1);
+        allNear(stateOf(sim), other, `${style}: w = 1`);
+        top.setBlend(1, 'C', 0.3);
+        const blended = stateOf(sim);
+        allNear(blended, plain.map((v, k) => 0.7 * v + 0.3 * other[k]), `${style}: w = 0.3`);
+        assert.deepEqual(top.blends(), [{ atom: 1, species: 'C', w: 0.3 }]);
+        assert.deepEqual(versions(), before, `${style}: a blend is not a topology change and rebuilds no list`);
+        const tx = top.begin({ energy: true });
+        tx.clearBlend(1);
+        assert.ok(Math.abs(tx.dU() - (plain[0] - blended[0])) <= 1e-12 * Math.abs(plain[0]), `${style}: dU`);
+        tx.rollback();
+        assert.deepEqual(stateOf(sim), blended, `${style}: rollback`);
+        assert.deepEqual(versions(), before);
+        for (const [args, message] of [[[1, 'B', 0.5], /atom 1 is species 'B' already/], [[1, 'C', 1.5], /w must be a number from 0 to 1/], [[1, 'Z', 0.5], /unknown species 'Z'/]]) {
+            assert.throws(() => top.setBlend(...args), new RegExp(`^RangeError: topology\\.setBlend: ${message.source}`));
+        }
+        assert.throws(() => top.clearBlend(0), /^RangeError: topology\.clearBlend: atom 0 has no blend/);
+        top.clearBlend(1);
+        assert.deepEqual([stateOf(sim), top.blends()], [plain, []], `${style}: cleared`);
+    }
+});
+
+test('two blended partners are bilinear', () => {
+    for (const style of ['lj/cut/coul/dsf', 'lj/sf/coul/dsf']) {
+        const sim = blendSystem(style), wi = 0.3, wj = 0.6;
+        sim.topology.setBlend(3, 'A', wj);
+        sim.topology.setBlend(1, 'C', wi);
+        const c = [[], [[1, 'C']], [[3, 'A']], [[1, 'C'], [3, 'A']]].map(changes => asSpecies(style, changes));
+        const f = [(1 - wi) * (1 - wj), wi * (1 - wj), (1 - wi) * wj, wi * wj];
+        allNear(stateOf(sim), c[0].map((_, k) => f.reduce((s, fk, n) => s + fk * c[n][k], 0)), style);
+    }
+});
+
+test('a term weight scales energy and force and rolls back', () => {
+    const build = () => createSystem({
+        box: { width: 30, height: 30 }, pair: null,
+        forceField: { O: { mass: 16 }, H: { mass: 1 }, bonds: { OH: { K: 300, r0: 1 } }, angles: { HOH: { K: 50, theta0: 115 } }, trigonals: { T: { K: 20 } } },
+        atoms: [[10, 10, 'O'], [11.1, 10, 'H'], [9.5, 10.9, 'H'], [9.4, 9.2, 'H']].map(([x, y, species]) => ({ species, x, y })),
+        bond: { style: 'harmonic' }, angle: { style: 'harmonic' }, trigonal: { style: 'cosine' },
+        bonds: [['OH', 0, 1], ['OH', 0, 2], ['OH', 0, 3]], angles: [['HOH', 1, 0, 2]], trigonals: [['T', 0, 1, 2, 3]],
+    });
+    for (const [kind, atoms] of [['bond', [0, 1]], ['angle', [1, 0, 2]], ['trigonal', [0, 1, 2, 3]]]) {
+        const sim = build(), top = sim.topology, full = stateOf(sim), without = build();
+        without.topology.removeTerm(kind, atoms);
+        const none = stateOf(without), versions = [top.version, sim.topologyVersion], epoch = sim.ledger.epoch;
+        top.setWeight(kind, atoms, 0);
+        allNear(stateOf(sim), none, `${kind}: w = 0`);
+        top.setWeight(kind, atoms, 0.25);
+        const quarter = stateOf(sim);
+        allNear(quarter, none.map((v, k) => 0.75 * v + 0.25 * full[k]), `${kind}: w = 0.25`);
+        assert.deepEqual([top.version, sim.topologyVersion, sim.ledger.epoch], [...versions, epoch + 2], `${kind}: a weight is not a topology change, and outside an energy transaction a new epoch`);
+        const tx = top.begin({ energy: true });
+        tx.setWeight(kind, atoms, 1);
+        assert.ok(Math.abs(tx.dU() - (full[0] - quarter[0])) <= 1e-12 * Math.abs(full[0]), `${kind}: dU`);
+        tx.removeTerm(kind, atoms);
+        tx.rollback();
+        assert.deepEqual(stateOf(sim), quarter, `${kind}: rollback`);
+        top.setWeight(kind, atoms, 1);
+        assert.deepEqual(stateOf(sim), full, `${kind}: w = 1`);
+    }
+    const top = build().topology;
+    assert.throws(() => top.setWeight('bond', [0, 1], -0.1), /^RangeError: topology\.setWeight: w must be a number from 0 to 1/);
+    assert.throws(() => top.setWeight('bond', [1, 2], 0.5), /^RangeError: topology\.setWeight: there is no bond 1-2/);
+});

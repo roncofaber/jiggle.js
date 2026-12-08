@@ -27,6 +27,7 @@ export class Topology {
         this.speciesVersion = 0;
         this._styles        = { bond: null, angle: null, trigonal: null, pair: null };
         this._listed        = { bond: null, angle: null, trigonal: null };
+        this._readers       = { bond: null, angle: null, trigonal: null };
         this._types         = Object.fromEntries(Object.keys(this.tables).map(kind => [kind, { names: [], index: new Map(), rows: [] }]));
         this._species       = new Map();
         this._tx            = null;
@@ -45,6 +46,12 @@ export class Topology {
         this._specialKey    = 0;
         this._speciesKey    = 0;
         this._posKey        = 0;
+        this._blends        = new Map();
+        this._blendCount    = 0;
+        this._blendAtoms    = new Int32Array(8);
+        this._blendW        = new Float64Array(8);
+        this._blendSpecies  = [];
+        this._blendKey      = 0;
         this._setWeights('topology.weights', { lj: [0, 0, 0], coul: [0, 0, 0] });
     }
 
@@ -146,6 +153,31 @@ export class Topology {
     // The species definition of atom i (mass and charge, and pair coefficients, in internal units), or undefined.
     speciesOf(i) { return this._species.get(this.sim.store.species[i]); }
 
+    // The pair blends, { atom, species, w }, in atom order.
+    blends() {
+        const out = [];
+        for (let k = 0; k < this._blendCount; k++) out.push({ atom: this._blendAtoms[k], species: this._blendSpecies[k], w: this._blendW[k] });
+        return out;
+    }
+
+    // Sets (or with blend undefined clears) atom i's blend. The pair forces read the compact arrays, in atom order so
+    // that the sum is the same whatever order the blends were set in; _blendKey changes with the atoms and species,
+    // not with w, which a Switch sets every step.
+    _setBlend(i, blend) {
+        const old = this._blends.get(i);
+        if (blend) this._blends.set(i, blend); else this._blends.delete(i);
+        if (old?.species !== blend?.species) this._blendKey = ++this._clock;
+        this._packBlends();
+    }
+
+    _packBlends() {
+        const m = this._blendCount = this._blends.size;
+        if (this._blendAtoms.length < m) { this._blendAtoms = new Int32Array(2 * m); this._blendW = new Float64Array(2 * m); }
+        const atoms = [...this._blends.keys()].sort((a, b) => a - b);
+        this._blendSpecies.length = m;
+        atoms.forEach((i, k) => { const b = this._blends.get(i); this._blendAtoms[k] = i; this._blendW[k] = b.w; this._blendSpecies[k] = b.species; });
+    }
+
     // The number of atoms in rigid bodies, whose same-body pairs (level 4) the pair forces leave out.
     get rigidAtoms() { return this._rigidAtoms; }
 
@@ -240,6 +272,9 @@ export class Topology {
     // would not see terms added or removed, so the commands refuse them.
     _keepsList(kind, style, force) { this._listed[kind] = { style, force: force.constructor.name }; }
 
+    // The force a createSystem style made on the topology's table of a kind, which setWeight needs to weight its terms.
+    _readsTable(kind, style, force) { this._readers[kind] = { style, force }; }
+
     _refuseListed(where, kind) {
         const l = this._listed[kind];
         if (l) throw new RangeError(`${where}: ${kind} style '${l.style}' made a ${l.force} that keeps its own list of ${kind}s, so ${kind}s cannot change during a run`);
@@ -279,6 +314,9 @@ export class Topology {
     removeAngle(i, j, k)           { this._once('removeAngle', tx => tx.removeAngle(i, j, k)); }
     addTerm(kind, atoms, type)     { this._once('addTerm', tx => tx.addTerm(kind, atoms, type)); }
     removeTerm(kind, atoms)        { this._once('removeTerm', tx => tx.removeTerm(kind, atoms)); }
+    setWeight(kind, atoms, w)      { this._once('setWeight', tx => tx.setWeight(kind, atoms, w)); }
+    setBlend(i, species, w)        { this._once('setBlend', tx => tx.setBlend(i, species, w)); }
+    clearBlend(i)                  { this._once('clearBlend', tx => tx.clearBlend(i)); }
     setSpecies(i, name, options)   { this._once('setSpecies', tx => tx.setSpecies(i, name, options)); }
     setCharge(i, q)                { this._once('setCharge', tx => tx.setCharge(i, q)); }
     setPosition(i, x, y)           { this._once('setPosition', tx => tx.setPosition(i, x, y)); }
@@ -314,6 +352,8 @@ export class Topology {
     // After the store moved atom `from` (its last) into the removed atom's slot `to`, which has no terms left.
     _renumber(from, to, removedId) {
         this._ids.delete(removedId);
+        if (this._blends.has(to)) this._setBlend(to, undefined);
+        if (from !== to && this._blends.has(from)) { const b = this._blends.get(from); this._setBlend(from, undefined); this._setBlend(to, b); }
         if (from !== to) {
             if (Object.values(this.tables).some(t => t.termsOf(from).length)) this.version++;
             for (const table of Object.values(this.tables)) table.renumber(from, to);
@@ -343,8 +383,8 @@ export class Topology {
         return t;
     }
 
-    _insertTerm(kind, t, typeIndex, atoms) {
-        this.tables[kind].insertAt(t, typeIndex, atoms);
+    _insertTerm(kind, t, typeIndex, atoms, weight) {
+        this.tables[kind].insertAt(t, typeIndex, atoms, weight);
         if (kind === 'bond') this._touch(atoms);
     }
 
@@ -400,6 +440,7 @@ class Transaction {
         const sim = topology.sim;
         this._top  = topology;
         this._undo = [];
+        this._soft = 0;
         this._hooks = [];
         this._open = true;
         this._atomsChanged = false;
@@ -489,9 +530,9 @@ class Transaction {
         top._refuseListed(where, kind);
         if (table.find(atoms) < 0) throw new RangeError(`${where}: ${missing}`);
         for (let t; (t = table.find(atoms)) >= 0;) {
-            const type = table.type[t], stored = Array.from(table.atoms.subarray(t * n, t * n + n));
+            const type = table.type[t], weight = table.weight[t], stored = Array.from(table.atoms.subarray(t * n, t * n + n));
             top._removeTerm(kind, t);
-            this._undo.push(() => top._insertTerm(kind, t, type, stored));
+            this._undo.push(() => top._insertTerm(kind, t, type, stored, weight));
         }
         this._changed();
     }
@@ -511,6 +552,67 @@ class Transaction {
         this._termAtoms('removeTerm', kind, atoms);
         this._remove('removeTerm', kind, atoms, `there is no ${kind} ${atoms.join('-')}`);
     }
+
+    // The weight of a term (dimensionless, 0 to 1), by which its bonded force multiplies its energy and force.
+    setWeight(kind, atoms, w) {
+        const where = this._where('setWeight'), top = this._top, sim = top.sim;
+        this._termAtoms('setWeight', kind, atoms);
+        this._atoms(where, atoms);
+        this._fraction(where, w);
+        top._refuseListed(where, kind);
+        const table = top.tables[kind], t = table.find(atoms);
+        if (t < 0) throw new RangeError(`${where}: there is no ${kind} ${atoms.join('-')}`);
+        const made = top._readers[kind], type = top._types[kind].names[table.type[t]];
+        for (const f of sim.forces) {
+            if (f !== made?.force && f._table !== table) continue;
+            if (!f.weighted) throw new RangeError(`${where}: ${made?.force === f ? `${kind} style '${made.style}' made` : 'the simulation has'} a ${f.constructor.name} that does not weight its terms (force.weighted), so ${kind} weights cannot change`);
+            if (f.skipTypes?.has(type)) throw new RangeError(`${where}: ${kind} type '${type}' is held by a constraint, so its terms have no energy to weight`);
+        }
+        const old = table.weight[t];
+        table.weight[t] = w;
+        this._undo.push(() => { table.weight[t] = old; });
+        this._softChanged();
+    }
+
+    // Atom i interacts in the pair forces as (1 - w) times its species plus w times species (bilinear with a blended
+    // partner), for everything but Coulomb; its charge is its own.
+    setBlend(i, species, w) {
+        const where = this._where('setBlend'), top = this._top, store = top.sim.store;
+        this._atoms(where, [i]);
+        if (!top._species.has(species)) throw new RangeError(`${where}: unknown species '${species}'; defined: ${[...top._species.keys()].join(', ') || 'none'}`);
+        if (store.species[i] === species) throw new RangeError(`${where}: atom ${i} is species '${species}' already`);
+        this._fraction(where, w);
+        const pair = top._pair, f = pair?.forces.find(force => typeof force.blendCorrection !== 'function');
+        if (f) throw new RangeError(`${where}: pair style '${pair.style}' made a ${f.constructor.name} without blendCorrection, so it cannot blend species`);
+        this._blend(i, { species, w });
+    }
+
+    clearBlend(i) {
+        const where = this._where('clearBlend');
+        this._atoms(where, [i]);
+        if (!this._top._blends.has(i)) throw new RangeError(`${where}: atom ${i} has no blend`);
+        this._blend(i, undefined);
+    }
+
+    _blend(i, blend) {
+        const top = this._top, old = top._blends.get(i);
+        top._setBlend(i, blend);
+        this._undo.push(() => top._setBlend(i, old));
+        this._softChanged();
+    }
+
+    _fraction(where, w) {
+        if (typeof w !== 'number' || !(w >= 0 && w <= 1)) throw new RangeError(`${where}: w must be a number from 0 to 1, got ${w}`);
+    }
+
+    // A weight or blend changes the energy but not the topology the caches are built for: no version, no key.
+    _softChanged() {
+        this._soft++;
+        this._top.sim._forcesStale = true;
+    }
+
+    // Whether a command other than setWeight, setBlend and clearBlend (or a projection) is to be undone.
+    get _structural() { return this._undo.length > this._soft; }
 
     _termAtoms(command, kind, atoms) {
         const where = this._where(command), tables = this._top.tables;
@@ -710,13 +812,13 @@ class Transaction {
         }
         this._close();
         if (!this._before) {
-            if (!this._undo.length) { if (this._hooks.length) this._top.sim.ledger.bump(); return; }
+            if (!this._structural) { if (this._hooks.length || this._soft) this._top.sim.ledger.bump(); return; }
             // The new epoch starts from the reservoirs at the new degrees of freedom.
             for (const t of this._top.sim.thermostats) t.followDof?.(this._top.sim);
             this._top._committed();
             return;
         }
-        if (this._undo.length) this._top._committed({ epoch: false });
+        if (this._structural) this._top._committed({ epoch: false });
         const sim = this._top.sim;
         for (const t of sim.thermostats) t.followDof?.(sim);
         const after = this._after();
@@ -756,7 +858,7 @@ class Transaction {
         // the one before begin().
         const f = this._forces;
         sim._forcesStale = f.stale || invalidated || sim._forceEvaluations !== f.evaluations || sim._staleMarks !== f.marks;
-        if (!this._undo.length) return;
+        if (!this._structural) return;
         top.version++;
         if (this._atomsChanged) top.speciesVersion++;
         const k = this._keys;
