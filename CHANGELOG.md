@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-07
+
 ### Added
 - `topology.partners(i, out)` fills `out`, and `TermTable.countOf(i)` counts an atom's terms; `bondCount`, `partners` with `out` and `has` allocate nothing, for reaction scans.
 - Topology commands `setPosition(i, x, y)` and `setVelocity(i, vx, vy)`.
