@@ -24,6 +24,7 @@ export class RestraintForce extends Force {
         const { k, r0 = 0, w = 1 } = e;
         const base = { k: finite(where, 'k', k), r0: finite(where, 'r0', r0), w: finite(where, 'w', w) };
         if (base.k < 0) throw new RangeError(`${where}: k must be non-negative, got ${k}`);
+        if (base.w < 0) throw new RangeError(`${where}: w must be non-negative, got ${w}`);
         const index = (name, v) => {
             if (!Number.isInteger(v) || v < 0) throw new RangeError(`${where}: ${name} must be an atom index, got ${v}`);
             return v;
@@ -80,6 +81,8 @@ export class RestraintForce extends Force {
         const next = {};
         for (const key of ['k', 'r0', 'w']) if (changes[key] !== undefined) next[key] = finite(where, key, changes[key]);
         if (next.k < 0) throw new RangeError(`${where}: k must be non-negative, got ${next.k}`);
+        if (next.w < 0) throw new RangeError(`${where}: w must be non-negative, got ${next.w}`);
+        if (next.r0 < 0 && e.j < 0) throw new RangeError(`${where}: r0 must be non-negative, got ${next.r0}`);
         if (changes.point !== undefined) {
             if (e.j >= 0) throw new RangeError(`${where}: a distance restraint has no point`);
             const p = changes.point;
@@ -87,15 +90,16 @@ export class RestraintForce extends Force {
             next.px = finite(where, 'point.x', p.x);
             next.py = finite(where, 'point.y', p.y);
         }
-        const tx = sim.topology._tx, was = { ...e };
-        const before = tx ? 0 : sim._potentialEnergy();
+        const tx = sim.topology.inTransaction ? sim.topology._tx : null, was = { ...e };
+        const account = !tx && this.enabled !== false;
+        const before = account ? this.potentialEnergy(sim.store, sim) : 0;
         Object.assign(e, next);
         if (tx) {
             tx.onRollback(() => Object.assign(e, was));
             sim._forcesStale = true;
             return;
         }
-        sim.ledger.topology += sim._potentialEnergy() - before;
+        if (account) sim.ledger.topology += this.potentialEnergy(sim.store, sim) - before;
         sim._markForcesStale();
     }
 

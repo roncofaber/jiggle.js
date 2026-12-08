@@ -141,4 +141,11 @@ test('a restraint edit inside a transaction is rolled back and committed with it
     sim.topology.edit(t => r.set(1, { w: 0 }), { energy: true });
     assert.ok(Math.abs(sim.energy().conserved - c0) < 1e-12);
     assert.throws(() => r.set(1, { point: { x: 1, y: 1 } }), /no point/);
+    assert.throws(() => r.set(0, { r0: -1 }), /r0/);
+    assert.throws(() => r.set(0, { w: -1 }), /w must/);
+    const v = [sim.topology.version, sim.topologyVersion];
+    sim.topology.edit(t => r.set(0, { k: 4 }));
+    const tx2 = sim.topology.begin(); r.set(0, { k: 5 }); tx2.rollback();
+    assert.deepEqual([sim.topology.version, sim.topologyVersion], v);
+    assert.ok(!sim.topology.inTransaction);
 });

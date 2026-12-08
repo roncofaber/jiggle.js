@@ -257,6 +257,8 @@ export class Topology {
     // ── Commands and transactions ─────────────────────────────────────
 
     // With { energy: true }, tx.dU() and the commit give the change of the potential energy in the units style.
+    get inTransaction() { return this._tx !== null; }
+
     begin(options = {}) {
         if (this._tx) throw new RangeError('topology.begin: a transaction is already open; commit or roll it back first');
         rejectUnknown('topology.begin', options, ['energy']);
@@ -398,6 +400,7 @@ class Transaction {
         const sim = topology.sim;
         this._top  = topology;
         this._undo = [];
+        this._hooks = [];
         this._open = true;
         this._atomsChanged = false;
         // Solvers of charges the other forces read (ConstantPotential): forces with resolve(store, sim) and gold.
@@ -707,7 +710,7 @@ class Transaction {
         }
         this._close();
         if (!this._before) {
-            if (!this._undo.length) return;
+            if (!this._undo.length) { if (this._hooks.length) this._top.sim.ledger.bump(); return; }
             // The new epoch starts from the reservoirs at the new degrees of freedom.
             for (const t of this._top.sim.thermostats) t.followDof?.(this._top.sim);
             this._top._committed();
@@ -746,6 +749,7 @@ class Transaction {
         this._noArguments(where, args);
         this._close();
         for (let k = this._undo.length - 1; k >= 0; k--) this._undo[k]();
+        for (let k = this._hooks.length - 1; k >= 0; k--) this._hooks[k]();
         const top = this._top, sim = top.sim, invalidated = this._restoreElectrodes();
         // The forces of the state before begin() still hold unless they were evaluated since or something else (a force
         // added) marked them stale. Caches built while the transaction was open saw its edits. No new epoch: the state is
@@ -760,10 +764,11 @@ class Transaction {
         sim.topologyVersion++;
     }
 
-    // Runs fn when the transaction rolls back, after the commands made before it are undone; for state a force keeps (RestraintForce.set).
+    // Runs fn when the transaction rolls back, after the commands made before it are undone; for state a force keeps
+    // (RestraintForce.set). It is not a topology change: commit and rollback leave the topology versions alone.
     onRollback(fn) {
         this._where('onRollback');
-        this._undo.push(fn);
+        this._hooks.push(fn);
     }
 
     _noArguments(where, args) {

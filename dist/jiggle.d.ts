@@ -1308,7 +1308,7 @@ export interface TopologyTransaction {
     commit(): void;
     /** Undoes every command in reverse and restores the store fields they changed. */
     rollback(): void;
-    /** Runs fn when the transaction rolls back, after the edits made before it are undone; for state a force keeps, as RestraintForce.set. */
+    /** Runs fn when the transaction rolls back, after the edits made before it are undone; for state a force keeps, as RestraintForce.set. Not a topology change: the versions stay as they are. */
     onRollback(fn: () => void): void;
 }
 
@@ -1365,6 +1365,8 @@ export class Topology {
     defineSpecies(name: string, values: { mass: number; q?: number; [coefficient: string]: number | undefined }): void;
     species(name: string): Readonly<{ mass: number; q: number; [coefficient: string]: number }> | undefined;
     /** With { energy: true }, tx.dU() and tx.commit() give the change of the potential energy in the units style, and the commit adds the change of the conserved energy to sim.ledger.topology. */
+    /** Whether a transaction is open. */
+    readonly inTransaction: boolean;
     begin(options: { energy: true }): TopologyEnergyTransaction;
     begin(options?: { energy?: false }): TopologyTransaction;
     begin(options?: { energy?: boolean }): TopologyTransaction | TopologyEnergyTransaction;
