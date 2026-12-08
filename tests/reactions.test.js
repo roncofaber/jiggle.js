@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Simulation, PeriodicBoundary, ReflectiveBoundary, SlabBoundary, RestraintForce, Switch, createRng, createSystem } from '../src/index.js';
+import { Simulation, PeriodicBoundary, ReflectiveBoundary, SlabBoundary, RestraintForce, Switch, Reaction, VelocityLimit, LangevinThermostat, bondBreak, bondCreate, createRng, createSystem } from '../src/index.js';
+import { FORCE_CONV } from '../src/utils/units.js';
 
 function box(boundary, seed) {
     const sim = new Simulation({ width: 40, height: 30, boundary, rng: createRng(seed) });
@@ -294,4 +295,147 @@ test('a switch refuses held atoms, foreign blends and an open transaction, and a
     work.book(2);
     assert.deepEqual(work.commit(), { dU: 2 });
     assert.deepEqual([sim.ledger.epoch, sim.ledger.topology - l0], [epoch, 2]);
+});
+
+test('Metropolis acceptance follows exp(-(dU - offset)/kT)', () => {
+    const sim = new Simulation({ width: 20, height: 20, rng: createRng(1) });
+    sim.store.add({ x: 10, y: 10, mass: 12 });
+    sim.addForce(new RestraintForce({ entries: [{ atom: 0, point: { x: 10, y: 10 }, k: 2, r0: 0 }] }));
+    const temperature = 300, offset = 0.4, r = new Reaction({
+        candidates: () => [0], apply: (tx, i) => tx.setPosition(i, 11, 10), metropolis: { temperature, offset }, rng: createRng(7),
+    });
+    r.on('react', () => sim.topology.setPosition(0, 10, 10));
+    sim.addReaction(r);
+    const N = 4000;
+    for (let n = 0; n < N; n++) sim.step();
+    const p = Math.exp(-(1 - offset) / (0.0019872067 * temperature)), rate = r.stats.accepted / N, sigma = Math.sqrt(p * (1 - p) / N);
+    assert.deepEqual([r.stats.attempts, r.stats.accepted + r.stats.rejected], [N, N]);
+    assert.ok(Math.abs(r.stats.dU - 1) < 1e-12, `dU ${r.stats.dU}`);
+    assert.ok(Math.abs(rate - p) < 3 * sigma, `acceptance ${rate}, expected ${p} +- ${sigma}`);
+});
+
+const waters = fixes => {
+    const atoms = [], bonds = [];
+    for (let m = 0; m < 49; m++) {
+        const x = 3.6 * (m % 7) + 1.8, y = 3.6 * Math.floor(m / 7) + 1.8, t = 0.7 * m;
+        atoms.push({ species: 'O', x, y }, ...[-0.9, 0.9].map(d => ({ species: 'H', x: x + 0.96 * Math.cos(t + d), y: y + 0.96 * Math.sin(t + d) })));
+        bonds.push(['OH', 3 * m, 3 * m + 1], ['OH', 3 * m, 3 * m + 2]);
+    }
+    return createSystem({
+        box: { width: 25.2, height: 25.2 }, timestep: 0.5, seed: 1, velocity: { temperature: 300, seed: 1 }, fixes,
+        forceField: { O: { mass: 16, q: -0.8, epsilon: 0.15, sigma: 3.15 }, H: { mass: 1, q: 0.4, epsilon: 0, sigma: 1 }, bonds: { OH: { K: 450, r0: 0.96 } } },
+        atoms, pair: { style: 'lj/sf/coul/dsf', cutoff: 6, coulCutoff: 6, alpha: 0.2 }, bond: { style: 'harmonic' }, bonds,
+    });
+};
+
+test('a rejected reaction leaves the next steps bit-identical to never trying', () => {
+    const fixes = [{ style: 'langevin', temperature: 300, damp: 100 }];
+    const a = waters(fixes), b = waters(fixes), n = a.store.count;
+    const hop = new Reaction({
+        every: 5,
+        candidates: (sim, query) => {
+            const p = query.pairs('O', 'O', 0, 4), out = [];
+            for (let k = 0; k < p.length; k += 2) out.push([p[k], p[k + 1]]);
+            return out;
+        },
+        apply: (tx, [d, acc], sim) => {
+            tx.removeBond(d, d + 1);
+            tx.addBond('OH', acc, d + 1);
+            tx.setPosition(d + 1, sim.store.x[acc] + 0.96, sim.store.y[acc]);
+            tx.setSpecies(acc + 1, 'O', { keepCharge: true });
+        },
+        metropolis: { temperature: 300, offset: -1e4 }, rng: createRng(3),
+    });
+    b.addReaction(hop);
+    for (let k = 0; k < 50; k++) { a.step(); b.step(); }
+    assert.deepEqual([hop.stats.attempts, hop.stats.rejected], [10, 10]);
+    for (const key of ['x', 'y', 'vx', 'vy']) assert.deepEqual([...b.store[key].subarray(0, n)], [...a.store[key].subarray(0, n)], key);
+});
+
+const chain = (extra = {}) => createSystem({
+    box: { width: 60, height: 20 }, timestep: 1, seed: 2, integrator: 'verlet',
+    forceField: { A: { mass: 12, epsilon: 0.01, sigma: 1 }, B: { mass: 12, epsilon: 0.01, sigma: 1 }, bonds: { AA: { K: 10, r0: 1.5 } } },
+    atoms: Array.from({ length: 8 }, (_, i) => ({ species: 'A', x: 5 + 1.5 * i, y: 10 })),
+    pair: { style: 'lj/cut', cutoff: 3 }, bond: { style: 'harmonic' }, bonds: [], ...extra,
+});
+
+test('choose all applies each atom once per round', () => {
+    const sim = chain(), seen = [];
+    const r = new Reaction({
+        choose: 'all', candidates: () => [[0, 1], [1, 2], [2, 3], [4, 5], [5, 6]],
+        accept: ([i, j], s) => !s.topology.has('bond', i, j), apply: (tx, [i, j]) => tx.addBond('AA', i, j),
+    });
+    r.on('react', ({ candidate, dU }) => seen.push([...candidate, dU]));
+    sim.addReaction(r);
+    sim.step();
+    assert.deepEqual(seen, [[0, 1, null], [2, 3, null], [4, 5, null]]);
+    sim.step();
+    assert.deepEqual(seen.slice(3), [[1, 2, null], [5, 6, null]]);
+    assert.deepEqual(r.stats, { attempts: 5, accepted: 5, rejected: 0, dU: null });
+});
+
+test('an accepted reaction stabilizes the atoms it edited, and reactions skip atoms a Switch or a stabilization holds', () => {
+    const sim = chain({ bonds: [['AA', 6, 7]] }), made = [];
+    sim.store.vx.fill(0.2, 0, 8);
+    sim.addSwitch(new Switch({ duration: 100, terms: [{ kind: 'bond', atoms: [6, 7], from: 1, to: 0.5 }] }));
+    const r = new Reaction({
+        choose: 'all', candidates: () => [[5, 6], [1, 2], [2, 3], [0, 3]],
+        accept: ([i, j], s) => !s.topology.has('bond', i, j),
+        apply: (tx, [i, j]) => { tx.addBond('AA', i, j); if (i === 0) tx.setVelocity(4, 0.2, 0); },
+        stabilize: { steps: 3, maxDisplacement: 0.01, thermostat: group => made[made.length] = new LangevinThermostat({ temperature: 0, gamma: 0.1, group, rng: createRng(4) }) },
+    });
+    sim.addReaction(r);
+    sim.step();
+    assert.equal(r.stats.attempts, 2, '5-6 touches the Switch\'s atom 6, 2-3 the atom 2 that 1-2 edited');
+    const limits = sim.velocityLimits;
+    assert.deepEqual(limits.map(l => [...l.group.indices]), [[1, 2], [0, 3, 4]]);
+    assert.deepEqual(sim.thermostats, made);
+    assert.ok(made[1].group === limits[1].group);
+    for (let k = 0; k < 3; k++) {
+        const x = [...sim.store.x.subarray(0, 8)];
+        sim.step();
+        for (const i of [0, 1, 2, 3, 4]) assert.ok(Math.abs(sim.store.x[i] - x[i]) <= 0.01 + 1e-12, `step ${k}: atom ${i} moved ${sim.store.x[i] - x[i]}`);
+        assert.ok(Math.abs(sim.store.x[5] - x[5]) > 0.1, 'atom 5 is not limited');
+    }
+    assert.deepEqual([r.stats.attempts, sim.velocityLimits.map(l => [...l.group.indices]), sim.thermostats.length], [3, [[2, 3]], 1], 'released after 3 steps, 2-3 reacts');
+    const heat = [...made, ...limits].reduce((h, p) => h + p.heat, 0);
+    assert.ok(heat < 0 && Math.abs(sim.energy().heat - heat) <= 1e-12 * -heat, 'the released parts keep their heat in the ledger');
+});
+
+test('bondBreak breaks a bond stretched past rmax, and bondCreate bonds a pair inside rmax up to maxBonds', () => {
+    const sim = chain({ bonds: [['AA', 0, 1], ['AA', 2, 3]] }), { x, y } = sim.store;
+    x[1] = x[0] + 2.5;
+    sim.addReaction(bondBreak({ type: 'AA', rmax: 2 }));
+    sim.step();
+    assert.deepEqual([sim.topology.has('bond', 0, 1), sim.topology.has('bond', 2, 3)], [false, true]);
+
+    const grow = chain({ atoms: [[20, 10, 'A'], [21.2, 10, 'B'], [20, 11.4, 'B'], [18.4, 10, 'B'], [20, 8, 'B'], [30, 10, 'B']].map(([px, py, species]) => ({ species, x: px, y: py })) });
+    const create = bondCreate({ species: ['A', 'B'], rmin: 0, rmax: 1.9, type: 'AA', maxBonds: 2 });
+    grow.addReaction(create);
+    for (let k = 0; k < 5; k++) grow.step();
+    assert.deepEqual(grow.topology.partners(0).sort((a, b) => a - b), [1, 2]);
+    assert.deepEqual(create.stats, { attempts: 2, accepted: 2, rejected: 0, dU: null });
+});
+
+test('the velocity limit caps displacement and tallies the heat', () => {
+    const sim = createSystem({
+        box: { width: 200, height: 20 }, timestep: 1, integrator: 'verlet', groups: { fast: [0, 1] },
+        forceField: { A: { mass: 12, epsilon: 0.01, sigma: 1 } }, pair: { style: 'lj/cut', cutoff: 3 },
+        atoms: [{ species: 'A', x: 10, y: 10, vx: 0.5 }, { species: 'A', x: 50, y: 10, vx: -0.3, vy: 0.2 }, { species: 'A', x: 90, y: 10, vx: 0.5 }],
+        fixes: [{ style: 'nve/limit', group: 'fast', xmax: 0.05 }],
+    });
+    const limit = sim.velocityLimits[0], c0 = sim.energy().conserved, k0 = sim.kineticEnergy();
+    assert.ok(limit instanceof VelocityLimit);
+    for (let k = 0; k < 10; k++) {
+        const x = [...sim.store.x.subarray(0, 3)], y = [...sim.store.y.subarray(0, 3)];
+        sim.step();
+        const d = i => Math.hypot(sim.store.x[i] - x[i], sim.store.y[i] - y[i]);
+        assert.ok(Math.abs(d(0) - 0.05) < 1e-12 && Math.abs(d(1) - 0.05) < 1e-12, `step ${k}: ${d(0)}, ${d(1)}`);
+        assert.ok(Math.abs(d(2) - 0.5) < 1e-12);
+    }
+    const removed = (k0 - sim.kineticEnergy()) / FORCE_CONV, e = sim.energy();
+    assert.ok(removed > 0 && Math.abs(e.heat + removed) < 1e-12 * removed, `heat ${e.heat}, removed ${removed}`);
+    assert.ok(Math.abs(e.conserved - c0) < 1e-14 * Math.abs(c0), `conserved ${e.conserved - c0}`);
+    sim.removeVelocityLimit(limit);
+    assert.equal(sim.energy().heat, e.heat);
 });

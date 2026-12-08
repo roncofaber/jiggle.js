@@ -459,6 +459,7 @@ class Transaction {
         this._hooks = [];
         this._open = true;
         this._atomsChanged = false;
+        this._touched = new Set();
         // Solvers of charges the other forces read (ConstantPotential): forces with resolve(store, sim) and gold.
         this._solvers = sim.forces.filter(f => typeof f.resolve === 'function' && f.enabled !== false);
         this._electrodes = this._solvers.map(s => ({ charge: this._gold(s, new Float64Array(s.gold.length)), field: s.field?.field }));
@@ -530,6 +531,7 @@ class Transaction {
         if (kind === 'bond') top._canWeight(where, false);
         const t = top._addTerm(kind, typeIndex, atoms);
         this._undo.push(() => top._removeTerm(kind, t));
+        this._touch(atoms);
         this._changed();
     }
 
@@ -552,6 +554,7 @@ class Transaction {
             top._removeTerm(kind, t);
             this._undo.push(() => top._insertTerm(kind, t, type, stored, weight));
         }
+        this._touch(atoms);
         this._changed();
     }
 
@@ -589,6 +592,7 @@ class Transaction {
         const old = table.weight[t];
         table.weight[t] = w;
         this._undo.push(() => { table.weight[t] = old; });
+        this._touch(atoms);
         this._softChanged();
     }
 
@@ -619,6 +623,7 @@ class Transaction {
         const top = this._top, old = top._blends.get(i);
         top._setBlend(i, blend);
         this._undo.push(() => top._setBlend(i, old));
+        this._touched.add(i);
         this._softChanged();
     }
 
@@ -659,6 +664,7 @@ class Transaction {
         if (!keepCharge) store.charge[i] = sp.q;
         this._atomsChanged = true;
         this._undo.push(() => { store.species[i] = old.species; store.mass[i] = old.mass; store.charge[i] = old.charge; store.radius[i] = old.radius; });
+        this._touched.add(i);
         this._changed(true);
     }
 
@@ -672,6 +678,7 @@ class Transaction {
         store.charge[i] = sim.units.toInternal('charge', q);
         this._atomsChanged = true;
         this._undo.push(() => { store.charge[i] = old; });
+        this._touched.add(i);
         this._changed(true);
     }
 
@@ -690,6 +697,7 @@ class Transaction {
         const boundary = sim.boundary;
         if (boundary && !boundary.contains(store.x[i], store.y[i], sim)) boundary.applyPosition(store, i, sim);
         this._undo.push(restore);
+        this._touched.add(i);
         top._posKey = top._speciesKey = ++top._clock;
         sim._forcesStale = true;
     }
@@ -705,7 +713,13 @@ class Transaction {
         store.vx[i] = units.toInternal('velocity', vx);
         store.vy[i] = units.toInternal('velocity', vy);
         this._undo.push(restore);
+        this._touched.add(i);
     }
+
+    // The atoms the commands so far edited, in index order (constraint projections are not commands).
+    touched() { return [...this._touched].sort((a, b) => a - b); }
+
+    _touch(atoms) { for (const a of atoms) this._touched.add(a); }
 
     _notMember(where, i) {
         const store = this._top.sim.store, b = store.body[i];
@@ -769,6 +783,7 @@ class Transaction {
             set._restore(b, removed);
             restore();
         });
+        this._touch(members);
         this._changed();
     }
 
@@ -804,6 +819,7 @@ class Transaction {
             set.remove(b);
             restore();
         });
+        this._touch(members);
         this._changed();
     }
 

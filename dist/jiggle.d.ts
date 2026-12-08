@@ -121,6 +121,10 @@ export class Simulation {
     hooks: { postForce: ((sim: Simulation) => void)[]; endOfStep: ((sim: Simulation) => void)[] };
     /** The running Switches. */
     readonly switches: readonly Switch[];
+    /** The added Reactions. */
+    readonly reactions: readonly Reaction[];
+    /** The velocity limits, those of running stabilizations included; the integrator caps after each kick and before each drift. */
+    readonly velocityLimits: readonly VelocityLimit[];
     ledger: EnergyLedger;
     /** Bonds, angles, species, special levels and rigid membership; edited by commands and transactions. */
     readonly topology: Topology;
@@ -150,7 +154,7 @@ export class Simulation {
     }): Simulation;
 
     step(): void;
-    /** Damped steps under a temporary strong Langevin thermostat, shorter dt and tighter caps, all restored afterwards; starts a new energy epoch. Running Switches do not advance during it. */
+    /** Damped steps under a temporary strong Langevin thermostat, shorter dt and tighter caps, all restored afterwards; starts a new energy epoch. Running Switches, Reactions and their stabilizations do not advance during it. */
     relax(options?: { steps?: number; temperature?: number; gamma?: number; every?: number; dt?: number; maxSpeed?: number; maxOmega?: number }): this;
     resize(width: number, height: number): void;
     addForce(force: object): this;
@@ -163,6 +167,13 @@ export class Simulation {
     addGroup(name: string, indices: ArrayLike<number>): this;
     /** Starts a Switch: sets its start values now (their work accounted) and runs it from the end-of-step hooks until it completes. Refuses atoms another running Switch holds, a blend atom that already has a blend, and an open topology transaction. */
     addSwitch(sw: Switch): this;
+    /** Runs a Reaction from the end-of-step hooks until removed; refused in an open topology transaction. */
+    addReaction(reaction: Reaction): this;
+    /** Ends its stabilizations at once. */
+    removeReaction(reaction: Reaction): this;
+    addVelocityLimit(limit: VelocityLimit): this;
+    /** Its heat stays in the ledger. */
+    removeVelocityLimit(limit: VelocityLimit): this;
     addSet(set: IntegrableSet): this;
     addRigidBodies(set: RigidBodySet): this;
     removeSet(set: IntegrableSet): this;
@@ -216,9 +227,9 @@ export class EnergyLedger {
     topology: number;
     epoch: number;
     bump(): void;
-    /** Keeps a removed thermostat's heat. */
-    retire(thermostat: Thermostat): void;
-    heat(thermostats: Thermostat[]): number;
+    /** Keeps a removed thermostat's or velocity limit's heat. */
+    retire(part: { heat: number }): void;
+    heat(parts: { heat: number }[]): number;
     reservoir(thermostats: Thermostat[]): number;
 }
 
@@ -1245,6 +1256,55 @@ export class Switch {
     onDone: ((sim: Simulation) => void) | null;
 }
 
+/** Caps the speed of a group's atoms at maxDisplacement / dt, so none moves more than maxDisplacement (Å) per step (LAMMPS fix nve/limit xmax), tallying the kinetic energy it removes as heat in the ledger. Rigid members, fixed and kinematic atoms of the group are left alone. */
+export class VelocityLimit {
+    /** group: a Group, a name of sim.groups or atom indices, copied at sim.addVelocityLimit. */
+    constructor(options: { group: Group | string | ArrayLike<number>; maxDisplacement: number });
+    readonly maxDisplacement: number;
+    /** The copy of the group, kept current when atoms are removed; null until added. */
+    readonly group: Group | null;
+    /** kcal/mol, negative: the kinetic energy the caps removed. */
+    readonly heat: number;
+    cap(sim: Simulation): void;
+}
+
+export interface ReactionOptions {
+    /** Steps between rounds (default 1). */
+    every?: number;
+    /** The round's candidates, of any shape. */
+    candidates: (sim: Simulation, query: NeighborQuery) => Iterable<unknown>;
+    /** A filter on the candidates, applied before choosing. */
+    accept?: ((candidate: any, sim: Simulation) => boolean) | null;
+    /** Edits with the transaction's commands and leaves it open; the reaction commits or rolls it back. */
+    apply: (tx: TopologyEnergyTransaction, candidate: any, sim: Simulation) => void;
+    /** 'one' (default): one candidate at random; 'all': each in order, skipping those that touch an atom an earlier candidate of the round edited. */
+    choose?: 'one' | 'all';
+    /** Acceptance probability (default 1), multiplied by the Metropolis factor when there is one. */
+    probability?: number;
+    /** Accepts with min(1, exp(-(dU - offset) / kT)) on the transaction's dU; temperature and offset in the units style (offset default 0). */
+    metropolis?: { temperature: number; offset?: number } | null;
+    /** The atoms an accepted edit touched get a VelocityLimit (maxDisplacement in length) and the thermostat thermostat(group, sim) returns, if given, for steps steps; other reactions skip them meanwhile. */
+    stabilize?: { steps: number; maxDisplacement: number; thermostat?: ((group: Group, sim: Simulation) => Thermostat) | null } | null;
+    /** The reaction's own generator or a seed (default a fresh unseeded createRng()); the simulation's is never drawn. */
+    rng?: Rng | number;
+}
+
+/** Instant topology edits accepted by probability or Metropolis (LAMMPS fix bond/react without templates), run every `every` steps from the end-of-step hooks. A candidate whose edit touches an atom a running Switch or stabilization holds is rolled back and not counted. Accepted energy transactions book their change in sim.ledger.topology; without Metropolis an accepted edit starts a new epoch. */
+export class Reaction {
+    constructor(options: ReactionOptions);
+    /** Attempts so far, accepted and rejected, and the last attempt's dU (units style; null without Metropolis or before any). */
+    readonly stats: { attempts: number; accepted: number; rejected: number; dU: number | null };
+    /** After each accepted ('react') or rejected ('reject') attempt. */
+    on(event: 'react' | 'reject', listener: (e: { candidate: any; dU: number | null }) => void): this;
+    /** Whether atom i is under one of its stabilizations. */
+    holds(i: number): boolean;
+}
+
+/** Breaks bonds of the type longer than rmax (units style), each with the probability (LAMMPS fix bond/break): an atom loses at most one bond per round, its longest. */
+export function bondBreak(options: { type: string; rmax: number; probability?: number; every?: number; rng?: Rng | number }): Reaction;
+/** Bonds pairs of species [a, b] from rmin to rmax apart (units style) with the bond type, each with the probability (LAMMPS fix bond/create): an atom gains at most one bond per round, to its nearest candidate, and none past maxBonds bonds of the type. */
+export function bondCreate(options: { species: [string, string]; rmin?: number; rmax: number; type: string; probability?: number; maxBonds?: number; every?: number; rng?: Rng | number }): Reaction;
+
 export interface PackedPairForceOptions {
     /** An EwaldKernel adds the exclusion correction for pairs within a molecule; a box periodic in x needs at least 5 cells across. */
     kernel: DSFKernel | EwaldKernel;
@@ -1363,6 +1423,8 @@ export interface TopologyTransaction {
     clearBlend(i: number): void;
     /** Runs fn when the transaction rolls back, after the edits made before it are undone; for state a force keeps, as RestraintForce.set. Not a topology change: the versions stay as they are. */
     onRollback(fn: () => void): void;
+    /** The atoms the commands so far edited (terms, weights, blends, species, charges, positions, velocities, bodies), in index order; atoms a constraint projection moved are not included. */
+    touched(): number[];
 }
 
 /** A transaction begun with { work: true }: the caller measures the energy change of its edits and books it. Commands that change masses, charges, positions or degrees of freedom throw. */

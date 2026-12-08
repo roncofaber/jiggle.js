@@ -5,7 +5,8 @@ import { jointly } from '../constrain/Constraint.js';
 // 2016): half kick, half drift, thermostats, half drift, forces, half kick, with holonomic constraints projecting the
 // positions after each drift and the velocities after each kick and thermostat. Positions are then wrapped through the
 // boundary; non-holonomic constraints (recentring) act after that, then rigid sets write their members' positions and
-// kinematic sites move, before the forces. Rigid sets write their members' velocities after the last kick.
+// kinematic sites move, before the forces. Rigid sets write their members' velocities after the last kick. Velocity
+// limits cap after each kick and before each drift, so that the thermostats' velocities are capped too.
 export class BAOABIntegrator extends Integrator {
     constructor() {
         super();
@@ -44,6 +45,8 @@ export class BAOABIntegrator extends Integrator {
     kick(sim, h, holonomic) {
         const sets = sim.sets;
         for (let k = 0; k < sets.length; k++) sets[k].kick(h, sim);
+        const limits = sim.velocityLimits;
+        for (let k = 0; k < limits.length; k++) limits[k].cap(sim);
         if (holonomic.length) jointly(holonomic, c => c.velocities(sim));
     }
 
@@ -56,7 +59,8 @@ export class BAOABIntegrator extends Integrator {
             this._ref.y.set(y.subarray(0, count));
             ref = this._ref;
         }
-        const sets = sim.sets;
+        const sets = sim.sets, limits = sim.velocityLimits;
+        for (let k = 0; k < limits.length; k++) limits[k].cap(sim);
         for (let k = 0; k < sets.length; k++) sets[k].drift(h, sim);
         if (holonomic.length) jointly(holonomic, c => c.positions(sim, ref, h));
     }

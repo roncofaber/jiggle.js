@@ -65,6 +65,9 @@ export { ConstantPotential }  from './fix/ConstantPotential.js';
 export { FiniteFieldForce }   from './fix/FiniteFieldForce.js';
 export { RestraintForce }     from './fix/RestraintForce.js';
 export { Switch }             from './fix/Switch.js';
+export { Reaction }           from './fix/Reaction.js';
+export { VelocityLimit }      from './fix/VelocityLimit.js';
+export { bondBreak, bondCreate } from './fix/reactions.js';
 export { KinematicSite }      from './fix/KinematicSite.js';
 
 export { GravityForce }       from './fix/GravityForce.js';

@@ -10,6 +10,8 @@ import { EnergyLedger }      from './EnergyLedger.js';
 import { Topology }          from './Topology.js';
 import { NeighborQuery }     from './NeighborQuery.js';
 import { Switch }            from '../fix/Switch.js';
+import { Reaction }          from '../fix/Reaction.js';
+import { VelocityLimit }     from '../fix/VelocityLimit.js';
 import { AtomSet }           from '../integrate/AtomSet.js';
 import { BAOABIntegrator }   from '../integrate/BAOABIntegrator.js';
 import { LangevinThermostat } from '../thermostat/LangevinThermostat.js';
@@ -42,6 +44,8 @@ export class Simulation {
         this.groups          = new Map();
         this.hooks           = { postForce: [], endOfStep: [] };
         this.switches        = [];
+        this.reactions       = [];
+        this.velocityLimits  = [];
         this.ledger          = new EnergyLedger();
         this.integrator      = integrator;
         this.timeFs          = 0;
@@ -186,6 +190,7 @@ export class Simulation {
         for (const f of this.forces) f.onRemove?.(index, last, this.store);
         for (const set of this._userSets) set.onRemove(index, last, this.store);
         for (const g of this.groups.values()) g.onRemove(index, last);
+        for (const l of this.velocityLimits) l.onRemove(index, last);
         this.store.remove(index);
         this.topology._renumber(last, index, id);
         this._markForcesStale();
@@ -238,6 +243,39 @@ export class Simulation {
     _endSwitch(sw) {
         this.switches = this.switches.filter(s => s !== sw);
         this.hooks.endOfStep = this.hooks.endOfStep.filter(h => h !== sw._hook);
+    }
+
+    // Runs a Reaction from the end-of-step hooks until removed. Refused inside an open transaction.
+    addReaction(reaction) {
+        this._refuseInTransaction('addReaction');
+        if (!(reaction instanceof Reaction)) throw new TypeError('addReaction: expects a Reaction');
+        reaction._attach(this);
+        this.reactions = [...this.reactions, reaction];
+        this.hooks.endOfStep.push(reaction._hook);
+        return this;
+    }
+
+    // Ends its stabilizations at once.
+    removeReaction(reaction) {
+        if (!this.reactions.includes(reaction)) return this;
+        reaction._detach(this);
+        this.reactions = this.reactions.filter(r => r !== reaction);
+        this.hooks.endOfStep = this.hooks.endOfStep.filter(h => h !== reaction._hook);
+        return this;
+    }
+
+    addVelocityLimit(limit) {
+        if (!(limit instanceof VelocityLimit)) throw new TypeError('addVelocityLimit: expects a VelocityLimit');
+        limit._attach(this);
+        this.velocityLimits = [...this.velocityLimits, limit];
+        return this;
+    }
+
+    // Its heat stays in the ledger.
+    removeVelocityLimit(limit) {
+        if (this.velocityLimits.includes(limit)) this.ledger.retire(limit);
+        this.velocityLimits = this.velocityLimits.filter(l => l !== limit);
+        return this;
     }
 
     addGroup(name, indices) {
@@ -370,12 +408,13 @@ export class Simulation {
     }
 
     // Kinetic, potential and total energy in the units style (kcal/mol for real), and the ledger: heat the thermostats
-    // exchanged, work done by sites moved by code, and conserved = kinetic + potential - heat - work + reservoir -
-    // topology, which stays constant up to integration error while epoch stays the same.
+    // and velocity limits exchanged, work done by sites moved by code, and conserved = kinetic + potential - heat
+    // - work + reservoir - topology, which stays constant up to integration error while epoch stays the same.
     energy() {
         const kinetic = this.kineticEnergy() / FORCE_CONV, potential = this._potentialEnergy(), ledger = this.ledger;
         const e = v => this.units.toUser('energy', v);
-        const heat = ledger.heat(this.thermostats), work = ledger.work, reservoir = ledger.reservoir(this.thermostats);
+        const heat = ledger.heat(this.velocityLimits.length ? [...this.thermostats, ...this.velocityLimits] : this.thermostats);
+        const work = ledger.work, reservoir = ledger.reservoir(this.thermostats);
         return {
             kinetic: e(kinetic), potential: e(potential), total: e(kinetic + potential),
             heat: e(heat), work: e(work), conserved: e(kinetic + potential - heat - work + reservoir - ledger.topology), epoch: ledger.epoch,

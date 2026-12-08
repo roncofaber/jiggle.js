@@ -20,6 +20,7 @@ import { EwaldKernel }       from '../pair/EwaldKernel.js';
 import { FiniteFieldForce }  from '../fix/FiniteFieldForce.js';
 import { RestraintForce }    from '../fix/RestraintForce.js';
 import { ConstantPotential } from '../fix/ConstantPotential.js';
+import { VelocityLimit }     from '../fix/VelocityLimit.js';
 import { registerPairStyle, registerFixStyle, registerBondStyle, registerAngleStyle, registerTrigonalStyle, positive, nonNegative } from './registry.js';
 import { positive as checkPositive, nonNegative as checkNonNegative } from '../utils/validate.js';
 
@@ -224,6 +225,17 @@ registerFixStyle('freeze', {
         if (g.indices.some(i => sim.store.body[i] >= 0)) throw new RangeError(`createSystem fix 'freeze': group '${group}' holds rigid-body members, which the body set integrates`);
         sim.setFixed(g.indices, true);
         for (const i of g.indices) frozen[i] = 1;
+        return null;
+    },
+});
+// Caps the group's displacement per step at xmax (length), as LAMMPS fix nve/limit, tallying the kinetic energy it
+// removes as heat.
+registerFixStyle('nve/limit', {
+    keys: { group: null, xmax: 'length' },
+    make({ group, xmax }, { sim }) {
+        positive("createSystem fix 'nve/limit' xmax", xmax);
+        if (!sim.groups.has(group)) throw new RangeError(`createSystem fix 'nve/limit': unknown group '${group}'`);
+        sim.addVelocityLimit(new VelocityLimit({ group, maxDisplacement: xmax }));
         return null;
     },
 });
