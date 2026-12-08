@@ -1,6 +1,6 @@
 # Reference
 
-[README](../README.md) · [Scenes](scenes.md) · [Building a system](building-a-system.md) · [Lattice Monte Carlo](lattice.md) · Reference · [Units](units.md)
+[README](../README.md) · [Scenes](scenes.md) · [Building a system](building-a-system.md) · [Reactions](reactions.md) · [Lattice Monte Carlo](lattice.md) · Reference · [Units](units.md)
 
 The classes behind `createSystem` and the scenes, for building a simulation by hand or extending one. Everything is exported from the package root.
 
@@ -46,6 +46,9 @@ A `fromMixture` group takes `species`, `count`, `radius` (or `radiusMin` and `ra
 | `sim.setFixed(indices, on = true)` | Fix or free atoms; the default atom set is rebuilt |
 | `sim.hooks` | `{ postForce: [], endOfStep: [] }`, functions called with `sim` |
 | `sim.addSwitch(sw)`, `sim.switches` | Chainable; starts a [Switch](#switch), which runs from `endOfStep` and leaves `switches` (the running ones) when it completes. Refused while a topology transaction is open |
+| `sim.addReaction(reaction)` / `removeReaction(reaction)`, `sim.reactions` | Chainable; runs a [Reaction](reactions.md#reactions) from `endOfStep` every `every` steps until removed (removing it ends its stabilizations), and lists those added. `addReaction` is refused while a topology transaction is open |
+| `sim.addVelocityLimit(limit)` / `removeVelocityLimit(limit)`, `sim.velocityLimits` | Chainable; a [VelocityLimit](reactions.md#stabilization-and-velocitylimit) caps a group's speed at `maxDisplacement / dt` between the drifts, an approximate bound on the displacement per step, its removed kinetic energy kept as heat; `velocityLimits` includes those of running stabilizations |
+| `sim.query` | The [neighbour query](#neighbour-query), built on first use |
 | `sim.addParticle(desc)` / `removeParticle(index)` | O(1) removal; the atom's bonded terms go with it and the moved atom is renumbered in the topology; a rigid-body member throws (dissolve the body first) |
 | `sim.topology` | The `Topology`: bonds, angles, trigonals, species, special levels and rigid membership, edited with commands and transactions; see [Changing the topology](building-a-system.md#changing-the-topology) |
 | `sim.temperature()` | Instantaneous temperature, `2 KE / (dof kB)`, in the units style (K for real) |
@@ -216,6 +219,7 @@ A bonded style of your own that sets `weighted = true` must multiply each term's
 | `begin({ work: true })`, `tx.book(dU)` | A transaction whose energy change the caller measures: `book(dU)` adds `dU` (units style, the change at fixed positions of the edits it made), and `commit()` adds the sum to `sim.ledger.topology`, starts no new epoch and returns `{ dU }` with the sum, without evaluating the potential. It takes `setWeight`, `setBlend`, `clearBlend` and edits a force registers with `onRollback` (`RestraintForce.set`); the commands that change masses, charges, positions or degrees of freedom throw, since only `{ energy: true }` measures what they change. An edit not booked is not accounted. `energy` and `work` exclude each other; a transaction with neither starts a new epoch on commit, as before |
 | `force.termEnergy(store, sim, t)` | On the bonded styles: the energy of term `t` of the force's table at weight 1 (kcal/mol, 0 for a skipped type), the derivative of the energy in the term's weight; a weight change `dw` at fixed positions changes the energy by `dw` times it. It relies on the style's `potentialEnergy(store, sim, from, to)` summing the terms `from` to `to - 1` only, which a style that sets `weighted` must honour |
 | `force.termForces(store, sim, t, scale)` | On the bonded styles: adds `scale` times the forces of term `t` at weight 1 to `store.fx` and `fy`, through `applyTerms(store, sim, t, t + 1)`; with the weight change as `scale`, the force change of that `setWeight` at fixed positions |
+| `topology.inTransaction`, `tx.touched()` | Whether a transaction is open; the atoms the transaction's commands so far edited (terms, weights, blends, species, charges, positions, velocities, bodies), in index order, without those a constraint projection moved. A reaction reads them to find the atoms a candidate's edit touches |
 | `tx.dU()` | On a transaction begun with `{ energy: true }`: the change of the potential energy so far (units style), with the electrode charges re-solved and new constraints applied, leaving the transaction open for `commit()` or an exact `rollback()` |
 | `force.blendCorrection(store, sim, fx, fy)` | On `PairForce`, `PackedPairForce` and `CoulombPairForce` (which returns 0): the blend correction, which `apply` and `potentialEnergy` add after the main kernel; with `fx` and `fy` it adds the forces, else returns the energy, for the present positions (`PackedPairForce` brings its lists up to date first). `setBlend` refuses a pair style that made a force without it, and a simulation with no pair force other than `CoulombPairForce` that has it (`pair: null`, for one) |
 | `force.adoptTypes(from)` | On `PairForce`, `PackedPairForce` and `CoulombPairForce`: takes the type tables of a force the same pair style made for a larger species table; `defineSpecies` calls it. `PackedPairForce` keeps its own `clamp` (the build's default unless given) |
@@ -279,11 +283,15 @@ Each step's changes are one topology transaction, and their energy change at fix
 
 #### Reaction and VelocityLimit
 
+`Reaction`, `bondBreak`, `bondCreate` and `VelocityLimit`, their options and refusals are in [Reactions and switching](reactions.md#reactions). The notes here are on how they run.
+
 A reaction's `apply(tx, candidate, sim)` runs twice for a candidate: first in a plain transaction that is rolled back, to read the atoms it edits before any draw (so `tx.dU()` is not available in it), then in the energy transaction that is committed. It must therefore make the same edits for a given state; its side effects outside the transaction happen twice, held and rejected candidates included, and it must not draw from `sim.rng`. Under `choose: 'all'` without Metropolis, the second run follows the edits of the candidates accepted before it in the round: a second run that also edits their atoms drops the candidate (not counted), and any other difference from the first run throws.
 
 A reaction's stabilization adds its thermostat alongside the simulation's own, which keeps acting on the stabilized atoms (LAMMPS `fix bond/react` takes them out of the thermostatted group instead), and while a thermostat on a group runs, `sim.momentumDof()` is 0, so a global thermostat targets two more degrees of freedom for the stabilization's duration.
 
 `VelocityLimit` caps free atoms only: it leaves rigid-body members, fixed and kinematic atoms alone, so a stabilization of atoms in rigid bodies limits nothing.
+
+`VelocityLimit` caps once a step, between the drifts after the thermostats, where its heat is exact, so its displacement bound is approximate: a step can exceed `maxDisplacement` by about `dt² |F| / m` from the kicks around the cap.
 
 #### ConstantPotential
 

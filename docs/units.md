@@ -1,6 +1,6 @@
 # Units and constants
 
-[README](../README.md) · [Scenes](scenes.md) · [Building a system](building-a-system.md) · [Lattice Monte Carlo](lattice.md) · [Reference](reference.md) · Units
+[README](../README.md) · [Scenes](scenes.md) · [Building a system](building-a-system.md) · [Reactions](reactions.md) · [Lattice Monte Carlo](lattice.md) · [Reference](reference.md) · Units
 
 ## Unit styles
 

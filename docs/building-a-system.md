@@ -1,6 +1,6 @@
 # Building a system
 
-[README](../README.md) · [Scenes](scenes.md) · Building a system · [Lattice Monte Carlo](lattice.md) · [Reference](reference.md) · [Units](units.md)
+[README](../README.md) · [Scenes](scenes.md) · Building a system · [Reactions](reactions.md) · [Lattice Monte Carlo](lattice.md) · [Reference](reference.md) · [Units](units.md)
 
 `createSystem` reads like a LAMMPS input and returns a `Simulation`. Unknown keys throw and name the accepted ones. `units` sets the style of every dimensioned value: `real` (default), `metal` or `lj` (see [Units and constants](units.md)); the comments below are for `real`.
 
@@ -107,7 +107,7 @@ requestAnimationFrame(function frame(now) {
 | `pair` | required: the pair style, or `null` for none |
 | `neighbor` | `{ skin }` |
 | `velocity` | `{ temperature, seed }`: initial velocities |
-| `fixes` | thermostats, freezing, fields and electrodes |
+| `fixes` | thermostats, freezing, fields, electrodes, restraints and velocity limits |
 | `integrator` | `'baoab'` (default) or `'verlet'` |
 | `groups` | named atom index lists |
 | `constraints` | SHAKE bonds and recentred groups |
@@ -155,6 +155,8 @@ Other fixes:
 
 - `freeze` (`group`) fixes the group's atoms (zero velocity, not integrated), as LAMMPS `fix setforce 0 0 0`; it refuses rigid-body members.
 - `electrode/conp` (`left`, `right` group names, `planeLeft`, `planeRight`, and `potential = 0`, `mode = 'potential'`, `charge = 0`, `sites = 'surface'`, `every = 1`, `selfRadius = 1`, `invertEvery = 0`, `temperature = 300`, `thermoTau = 100`, as `ConstantPotential`) makes the two groups constant-potential electrodes, as LAMMPS `fix electrode/conp`: it solves with the pair style's Coulomb kernel (a pair style with Coulomb is required) and, when present, the `kspace` solver and the `efield` fix (with `kspace` the `efield` fix is required, since it sets the drop across the periodic x boundary), runs before every other force, and its groups count as charged for the pair force's lists even when neutral at build.
+- `nve/limit` (`group`, `xmax` in length) caps the speed of the group's free atoms at `xmax / dt`, as LAMMPS `fix nve/limit`, once a step between the drifts, so the kinetic energy it removes is tallied exactly as heat and the displacement per step is `xmax` to within about `dt² |F| / m` (`VelocityLimit`; see [Stabilization and VelocityLimit](reactions.md#stabilization-and-velocitylimit)).
+- `restrain` (`entries`: tethers `{ atom, point: { x, y }, k, r0 = 0, w = 1 }` and distance restraints `{ atoms: [i, j], k, r0, w = 1 }`, `k` in energy/length², `r0` and the point in length) adds a `RestraintForce`, as LAMMPS `fix spring tether` and `fix restrain bond`; see [RestraintForce](reference.md#restraintforce).
 - `efield` (`field`, energy per length and charge: kcal/(mol Å e) in real) applies a uniform field along +x to every charge, as LAMMPS `fix efield`; with a box periodic in x it holds a potential drop `field * width` across the cell, and `sim.energy()` takes each charge's x unwrapped by its image flags.
 
 ### Integrator, groups and constraints
@@ -293,7 +295,7 @@ const { dU } = sim.topology.edit(tx => {
 console.log(`dU = ${dU.toFixed(1)} kcal/mol`);
 ```
 
-`dU` depends on the geometry the transfer happens from: with the proton far from oxygen 3, the new O-H bond would start stretched and `dU` would be mostly its strain. A reaction rule accepts or rejects the move on `dU`.
+`dU` depends on the geometry the transfer happens from: with the proton far from oxygen 3, the new O-H bond would start stretched and `dU` would be mostly its strain. A reaction rule accepts or rejects the move on `dU`; a `Reaction` does it every few steps, with the proton moved to the acceptor by `setPosition`, as in [the proton-hopping example](reactions.md#worked-example-proton-hopping).
 
 A Monte Carlo reaction step makes the move, reads `dU` with the transaction open, and keeps or undoes it on a Metropolis test. Moving the proton back:
 

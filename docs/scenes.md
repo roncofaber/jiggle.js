@@ -1,6 +1,6 @@
 # Scenes
 
-[README](../README.md) · Scenes · [Building a system](building-a-system.md) · [Lattice Monte Carlo](lattice.md) · [Reference](reference.md) · [Units](units.md)
+[README](../README.md) · Scenes · [Building a system](building-a-system.md) · [Reactions](reactions.md) · [Lattice Monte Carlo](lattice.md) · [Reference](reference.md) · [Units](units.md)
 
 A scene is a ready-made simulation with its own renderer and controls. `mount` runs one on a canvas; the scenes can also be built and stepped without it.
 

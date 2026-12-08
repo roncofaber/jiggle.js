@@ -1,6 +1,6 @@
 # Lattice Monte Carlo
 
-[README](../README.md) · [Scenes](scenes.md) · [Building a system](building-a-system.md) · Lattice Monte Carlo · [Reference](reference.md) · [Units](units.md)
+[README](../README.md) · [Scenes](scenes.md) · [Building a system](building-a-system.md) · [Reactions](reactions.md) · Lattice Monte Carlo · [Reference](reference.md) · [Units](units.md)
 
 `createLattice` builds a lattice Monte Carlo simulation the way SPPARKS composes one: a lattice, a model (the Hamiltonian) and a sweep (the moves), each a style looked up by name, in any units style:
 

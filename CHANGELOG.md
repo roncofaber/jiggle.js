@@ -4,8 +4,25 @@
 
 ### Added
 - `topology.partners(i, out)` fills `out`, and `TermTable.countOf(i)` counts an atom's terms; `bondCount`, `partners` with `out` and `has` allocate nothing, for reaction scans.
+- Topology commands `setPosition(i, x, y)` and `setVelocity(i, vx, vy)`, undone by a rollback; an energy commit counts the kinetic energy a velocity edit changes.
+- `tx.touched()`, the atoms a transaction's commands edited, and `topology.inTransaction`.
+- `sim.query`, a neighbour query with minimum images: `within(i, r)`, `pairs(a, b, rmin, rmax)`, `distance(i, j)` and `angle(i, j, k)`.
+- The `trigonal` term kind with style `cosine` (`TrigonalForce`, `E = K |u1 + u2 + u3|^2`), holding three ligands 120° apart in the plane without a false minimum.
+- `createSystem` `trigonal`, `trigonals` and `forceField.trigonals`, `topology.addTerm`, `removeTerm` and `defineTrigonalType`, and `registerTrigonalStyle`.
+- `RestraintForce` and the `restrain` fix style: tethers to a point and distance restraints, as LAMMPS `fix spring tether` and `fix restrain bond`, edited by `set` with the energy change accounted.
+- `topology.setWeight(kind, atoms, w)` and `TermTable.weight`: per-term weights the bonded styles multiply energy and force by, with `termEnergy`, `termForces` and `applyTerms` on the bonded forces.
+- `topology.setBlend(i, species, w)`, `clearBlend(i)` and `blends()`: an atom's pair interactions blended between two species, as dual-topology alchemical LJ, with `blendCorrection` on the pair forces.
+- `topology.begin({ work: true })` with `tx.book(dU)`, for edits whose energy change the caller measures, and `tx.onRollback(fn)`.
+- `Switch`, `sim.addSwitch` and `sim.switches`: term weights, charges, pair blends and restraints ramped over time, as LAMMPS `fix adapt`, with the work in `sim.ledger.topology`.
+- `Reaction`, `sim.addReaction`, `removeReaction` and `sim.reactions`: topology edits on candidates every `every` steps, accepted by probability or Metropolis on `tx.dU()`, as LAMMPS `fix bond/react` without templates, with stabilization, `react` and `reject` events and `stats`.
+- `bondBreak` and `bondCreate`, reactions after LAMMPS `fix bond/break` and `fix bond/create`.
+- `VelocityLimit`, `sim.addVelocityLimit`, `removeVelocityLimit` and `sim.velocityLimits`, and the `nve/limit` fix style, as LAMMPS `fix nve/limit`, with the kinetic energy removed tallied as heat.
+- `sim.staleMarks`, which advances each time the forces are marked stale.
+- `TermTable({ match })` (`'reversed'` or `'centre'`), and a weight argument to `add` and `insertAt`.
+- A Reactions and switching page in the docs, with a proton-hopping example (MOBHY).
 
 ### Changed
+- `ledger.retire(part)` and `ledger.heat(parts)` take anything with a `heat`, velocity limits as well as thermostats.
 - A rollback leaves the neighbour lists of `lj/sf/coul/*` as they were before `begin()`, so the steps after it are bit for bit those of a simulation that never began the transaction.
 - Topology edits rebuild only what they change: a charge edit that keeps charged atoms charged no longer rebuilds the `lj/sf/coul/*` lists, and edits that leave the integrated atoms alone no longer rebuild the free-atom set or the thermostats' channels.
 - `begin({ energy: true })` evaluates the potential once when re-solving a `ConstantPotential` leaves the electrode charges as they were, and `ConstantPotential.saveState()` keeps the factorization instead of copying it.

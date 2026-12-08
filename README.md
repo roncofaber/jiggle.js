@@ -72,6 +72,7 @@ Unknown keys throw and name the accepted ones, so a typo never passes silently. 
 |------|--------|
 | [Scenes](docs/scenes.md) | `mount` (options, speed, worker, handle, events, observing), the water slab, the electrode slab, the lattice scene |
 | [Building a system](docs/building-a-system.md) | `createSystem` and every input key, bonds and angles, drawing, adding styles, per-atom properties |
+| [Reactions and switching](docs/reactions.md) | `Reaction`, `bondBreak` and `bondCreate`, stabilization and `VelocityLimit`, `Switch`, restraints, trigonal terms, a proton-hopping example |
 | [Lattice Monte Carlo](docs/lattice.md) | `createLattice`, models, sweeps, adding lattice styles |
 | [Reference](docs/reference.md) | `Simulation`, `ParticleStore`, forces by LAMMPS category, dynamics, renderers, analysis |
 | [Units and constants](docs/units.md) | Unit styles, constants, and the units the scenes use |

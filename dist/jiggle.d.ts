@@ -776,6 +776,10 @@ export interface SystemAtom { species: string; x: number; y: number; vx?: number
 export type SystemFix =
     | { style: 'langevin' | 'nvt' | 'temp/berendsen'; temperature: number; damp: number }
     | { style: 'andersen'; temperature: number; nu: number }
+    /** Caps the group's displacement per step at xmax (length), as LAMMPS fix nve/limit. */
+    | { style: 'nve/limit'; group: string; xmax: number }
+    /** A RestraintForce, with k in energy/length^2 and r0 and the points in length of the units style. */
+    | { style: 'restrain'; entries: (TetherEntry | DistanceRestraintEntry)[] }
     | { style: string; [key: string]: unknown };
 export interface SystemTermTypes { [type: string]: { [coefficient: string]: number } }
 export interface SystemInput {
@@ -1258,7 +1262,7 @@ export class Switch {
     onDone: ((sim: Simulation) => void) | null;
 }
 
-/** Caps the speed of a group's atoms at maxDisplacement / dt, so none moves more than maxDisplacement (Å) per step (LAMMPS fix nve/limit xmax), tallying the kinetic energy it removes as heat in the ledger. An atom held by holonomic constraints is slowed with every atom they join it to, by one factor, so their velocities stay on the constraints; its displacement can exceed the bound by the position projection's correction, of order maxDisplacement^2 over the bond length. The atoms a holonomic constraint joins come from its pairs; addVelocityLimit, and each step before it changes anything, refuse a holonomic constraint without pairs whose dof(group) counts atoms of the group. Rigid members, fixed and kinematic atoms of the group are left alone. */
+/** Caps the speed of a group's atoms at maxDisplacement / dt (LAMMPS fix nve/limit xmax) once a step, between the drifts after the thermostats, where only the kinetic energy changes, so the heat it tallies in the ledger (the kinetic energy removed) is exact. The displacement bound is approximate: a step can exceed maxDisplacement (Å) by about dt^2 |F| / m from the kicks around the cap. An atom held by holonomic constraints is slowed with every atom they join it to, by one factor, so their velocities stay on the constraints. The atoms a holonomic constraint joins come from its pairs; addVelocityLimit, and each step before it changes anything, refuse a holonomic constraint without pairs whose dof(group) counts atoms of the group. Rigid members, fixed and kinematic atoms of the group are left alone. */
 export class VelocityLimit {
     /** group: a Group, a name of sim.groups or atom indices, copied at sim.addVelocityLimit. */
     constructor(options: { group: Group | string | ArrayLike<number>; maxDisplacement: number });
