@@ -6,7 +6,7 @@ import { jointly } from '../constrain/Constraint.js';
 // positions after each drift and the velocities after each kick and thermostat. Positions are then wrapped through the
 // boundary; non-holonomic constraints (recentring) act after that, then rigid sets write their members' positions and
 // kinematic sites move, before the forces. Rigid sets write their members' velocities after the last kick. Velocity
-// limits cap after each kick's projection and before each drift, so that the thermostats' velocities are capped too.
+// limits cap between the drifts, after the thermostats, where only the kinetic energy changes, so their heat is exact.
 export class BAOABIntegrator extends Integrator {
     constructor() {
         super();
@@ -18,10 +18,11 @@ export class BAOABIntegrator extends Integrator {
         if (sim._forcesStale) sim.computeForces();
         const h = 0.5 * sim.dt, holonomic = sim._holonomic(), limits = sim.velocityLimits.length ? sim.velocityLimits : null;
         if (limits && holonomic.length) for (let k = 0; k < limits.length; k++) limits[k]._check(sim, holonomic, 'VelocityLimit');
-        this.kick(sim, h, holonomic, limits);
-        this.drift(sim, h, holonomic, limits);
+        this.kick(sim, h, holonomic);
+        this.drift(sim, h, holonomic);
         this.thermostats(sim);
-        this.drift(sim, h, holonomic, limits);
+        if (limits) for (let k = 0; k < limits.length; k++) limits[k].cap(sim);
+        this.drift(sim, h, holonomic);
         let sets = sim.sets;
         for (let k = 0; k < sets.length; k++) sets[k].wrap(sim);
         if (sim.boundary.filterParticles) {
@@ -34,7 +35,7 @@ export class BAOABIntegrator extends Integrator {
         for (let k = 0; k < sets.length; k++) sets[k].afterDrift(sim);
         for (let k = 0; k < forces.length; k++) { const f = forces[k]; if (f.enabled !== false && f.move) f.move(sim); }
         sim.computeForces();
-        this.kick(sim, h, holonomic, limits);
+        this.kick(sim, h, holonomic);
         for (let k = 0; k < sets.length; k++) sets[k].guard(sim);
         for (let k = 0; k < sets.length; k++) sets[k].afterKick(sim);
         if (sim.zeroCOMVelocity) sim.removeDrift();
@@ -43,14 +44,13 @@ export class BAOABIntegrator extends Integrator {
         sim.timeFs += sim.dt;
     }
 
-    kick(sim, h, holonomic, limits = null) {
+    kick(sim, h, holonomic) {
         const sets = sim.sets;
         for (let k = 0; k < sets.length; k++) sets[k].kick(h, sim);
         if (holonomic.length) jointly(holonomic, c => c.velocities(sim));
-        if (limits) for (let k = 0; k < limits.length; k++) limits[k].cap(sim);
     }
 
-    drift(sim, h, holonomic, limits = null) {
+    drift(sim, h, holonomic) {
         let ref = null;
         if (holonomic.length) {
             const { x, y, count } = sim.store;
@@ -60,7 +60,6 @@ export class BAOABIntegrator extends Integrator {
             ref = this._ref;
         }
         const sets = sim.sets;
-        if (limits) for (let k = 0; k < limits.length; k++) limits[k].cap(sim);
         for (let k = 0; k < sets.length; k++) sets[k].drift(h, sim);
         if (holonomic.length) jointly(holonomic, c => c.positions(sim, ref, h));
     }

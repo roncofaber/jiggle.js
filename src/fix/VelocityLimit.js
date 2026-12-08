@@ -2,12 +2,12 @@ import { Group } from '../core/Group.js';
 import { FORCE_CONV } from '../utils/units.js';
 import { rejectUnknown } from '../utils/validate.js';
 
-// Caps the speed of the group's atoms at maxDisplacement / dt, so that none moves more than maxDisplacement (Å) in a
-// step, as LAMMPS fix nve/limit xmax. The integrator caps after each kick's constraint projection and before each
-// drift, so a thermostat acting between the drifts is capped too. An atom held by holonomic constraints is slowed with
-// every atom they join it to, by one factor, which keeps their velocities on the constraints; its displacement then
-// exceeds the bound only by the position projection's correction, of order maxDisplacement^2 over the bond length.
-// The kinetic energy removed is tallied as heat (kcal/mol), as a thermostat's. The group is a Group, a name of
+// Caps the speed of the group's atoms at maxDisplacement / dt, as LAMMPS fix nve/limit xmax. The integrator caps once a
+// step, between the drifts after the thermostats, where only the kinetic energy changes, so the heat it tallies (the
+// kinetic energy removed, kcal/mol) is exact, as a thermostat's; a cap after a kick would book a heat off by a first-
+// order term. The displacement per step is therefore about maxDisplacement: the kicks around the cap add about
+// dt^2 |F| / m. An atom held by holonomic constraints is slowed with every atom they join it to, by one factor, which
+// keeps their velocities on the constraints. The group is a Group, a name of
 // sim.groups or atom indices, copied at sim.addVelocityLimit; rigid members, fixed and kinematic atoms are left alone.
 export class VelocityLimit {
     constructor(options = {}) {
