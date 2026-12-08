@@ -13,7 +13,7 @@ export { BondedForce }        from './force/BondedForce.js';
 
 // input
 export { createSystem }       from './input/createSystem.js';
-export { registerPairStyle, registerFixStyle, registerBondStyle, registerAngleStyle, registerLatticeStyle, registerModelStyle, registerSweepStyle } from './input/registry.js';
+export { registerPairStyle, registerFixStyle, registerBondStyle, registerAngleStyle, registerTrigonalStyle, registerLatticeStyle, registerModelStyle, registerSweepStyle } from './input/registry.js';
 export { createLattice }      from './input/createLattice.js';
 
 // pair
@@ -37,6 +37,7 @@ export { PPPMForce }          from './kspace/PPPMForce.js';
 export { HarmonicBondForce }  from './bond/HarmonicBondForce.js';
 export { FENEBondForce }      from './bond/FENEBondForce.js';
 export { HarmonicAngleForce } from './angle/HarmonicAngleForce.js';
+export { TrigonalForce }      from './angle/TrigonalForce.js';
 
 // constrain
 export { Constraint }         from './constrain/Constraint.js';

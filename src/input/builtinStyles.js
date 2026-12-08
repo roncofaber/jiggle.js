@@ -14,11 +14,12 @@ import { AndersenThermostat } from '../thermostat/AndersenThermostat.js';
 import { HarmonicBondForce } from '../bond/HarmonicBondForce.js';
 import { FENEBondForce }    from '../bond/FENEBondForce.js';
 import { HarmonicAngleForce } from '../angle/HarmonicAngleForce.js';
+import { TrigonalForce }    from '../angle/TrigonalForce.js';
 import { PackedPairForce }   from '../pair/PackedPairForce.js';
 import { EwaldKernel }       from '../pair/EwaldKernel.js';
 import { FiniteFieldForce }  from '../fix/FiniteFieldForce.js';
 import { ConstantPotential } from '../fix/ConstantPotential.js';
-import { registerPairStyle, registerFixStyle, registerBondStyle, registerAngleStyle, positive, nonNegative } from './registry.js';
+import { registerPairStyle, registerFixStyle, registerBondStyle, registerAngleStyle, registerTrigonalStyle, positive, nonNegative } from './registry.js';
 import { positive as checkPositive, nonNegative as checkNonNegative } from '../utils/validate.js';
 
 function checkLJ(species, pairs) {
@@ -234,4 +235,11 @@ registerAngleStyle('harmonic', {
         if (!Number.isFinite(c.theta0) || c.theta0 < 0 || c.theta0 > 180) throw new RangeError(`${where} theta0 must be between 0 and 180 degrees`);
     },
     make: (params, { topology }) => new HarmonicAngleForce({ topology }),
+});
+
+// E = K |u1 + u2 + u3|^2; K in energy per rad^2, as the harmonic angle's K.
+registerTrigonalStyle('cosine', {
+    coeffs: { K: 'energy' },
+    check: (c, where) => checkNonNegative(`${where} K`, c.K),
+    make: (params, { topology }) => new TrigonalForce({ topology }),
 });

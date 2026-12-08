@@ -4,6 +4,7 @@ const pairStyles = new Map();
 const fixStyles = new Map();
 const bondStyles = new Map();
 const angleStyles = new Map();
+const trigonalStyles = new Map();
 const latticeStyles = new Map();
 const modelStyles = new Map();
 const sweepStyles = new Map();
@@ -35,6 +36,11 @@ export function registerAngleStyle(name, spec, options) {
     register(angleStyles, 'registerAngleStyle', name, spec && { keys: spec.keys ?? {}, coeffs: spec.coeffs ?? {}, check: spec.check ?? null, make: spec.make }, options);
 }
 
+export function registerTrigonalStyle(name, spec, options) {
+    rejectUnknown(`registerTrigonalStyle '${name}'`, spec ?? {}, ['keys', 'coeffs', 'check', 'make']);
+    register(trigonalStyles, 'registerTrigonalStyle', name, spec && { keys: spec.keys ?? {}, coeffs: spec.coeffs ?? {}, check: spec.check ?? null, make: spec.make }, options);
+}
+
 const simple = (map, fn) => (name, spec, options) => {
     rejectUnknown(`${fn} '${name}'`, spec ?? {}, ['keys', 'make']);
     register(map, fn, name, spec && { keys: spec.keys ?? {}, make: spec.make }, options);
@@ -56,6 +62,8 @@ export const bondStyle = name => bondStyles.get(name);
 export const angleStyle = name => angleStyles.get(name);
 export const bondStyleNames = () => [...bondStyles.keys()];
 export const angleStyleNames = () => [...angleStyles.keys()];
+export const trigonalStyle = name => trigonalStyles.get(name);
+export const trigonalStyleNames = () => [...trigonalStyles.keys()];
 export const pairStyle = name => pairStyles.get(name);
 export const fixStyle = name => fixStyles.get(name);
 export const pairStyleNames = (filter = () => true) => [...pairStyles].filter(([, s]) => filter(s)).map(([n]) => n);

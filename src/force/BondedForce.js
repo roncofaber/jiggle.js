@@ -1,7 +1,7 @@
 import { Force } from './Force.js';
 import { TermTable } from '../core/TermTable.js';
 
-const ARITY = { bond: 2, angle: 3 };
+const ARITY = { bond: 2, angle: 3, trigonal: 4 };
 
 // What the bonded forces share: a term table and a flat array of coefficients (keys, in that order) per term type.
 // On a topology ({ topology, kind, skipTypes }) the force reads the topology's table and coefficient rows on every

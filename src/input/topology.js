@@ -1,11 +1,14 @@
 import { rejectUnknown }  from '../utils/validate.js';
-import { bondStyle, angleStyle, bondStyleNames, angleStyleNames } from './registry.js';
+import { bondStyle, angleStyle, trigonalStyle, bondStyleNames, angleStyleNames, trigonalStyleNames } from './registry.js';
 
-// The bonded terms of a createSystem input: a style per kind (bond, angle), coefficients per type in
-// forceField.bonds / forceField.angles, and lists of [type, atom indices] (an angle's vertex in the middle).
+// The bonded terms of a createSystem input: a style per kind (bond, angle, trigonal), coefficients per type in
+// forceField.bonds / .angles / .trigonals, and lists of [type, atom indices] (an angle's vertex in the middle, a
+// trigonal's centre first). key names a term the same whichever order its atoms may be given in.
+const sorted = atoms => [...atoms].sort((a, b) => a - b);
 export const TERMS = {
-    bond:  { list: 'bonds',  arity: 2, atoms: ['i', 'j'],      find: bondStyle,  names: bondStyleNames },
-    angle: { list: 'angles', arity: 3, atoms: ['i', 'j', 'k'], find: angleStyle, names: angleStyleNames },
+    bond:     { list: 'bonds',     arity: 2, atoms: ['i', 'j'],           find: bondStyle,     names: bondStyleNames,     key: a => sorted(a).join('-') },
+    angle:    { list: 'angles',    arity: 3, atoms: ['i', 'j', 'k'],      find: angleStyle,    names: angleStyleNames,    key: ([i, j, k]) => { const [a, b] = sorted([i, k]); return `${a}-${j}-${b}`; } },
+    trigonal: { list: 'trigonals', arity: 4, atoms: ['i', 'j', 'k', 'l'], find: trigonalStyle, names: trigonalStyleNames, key: ([i, ...l]) => `${i}:${sorted(l).join('-')}` },
 };
 
 export function findTermStyle(kind, style, list) {
@@ -42,7 +45,7 @@ export function readTerms(kind, spec, style, types = {}, list = [], atomCount) {
         if (!(type in types)) throw new RangeError(`createSystem: ${t.list}[${n}] type '${type}' is not in forceField.${t.list}`);
         if (atoms.some(a => !Number.isInteger(a) || a < 0 || a >= atomCount) || new Set(atoms).size !== atoms.length)
             throw new RangeError(`createSystem: ${t.list}[${n}] needs ${t.arity} different atom indices from 0 to ${atomCount - 1}`);
-        const ends = [atoms[0], atoms[t.arity - 1]].sort((a, b) => a - b), key = t.arity === 2 ? ends.join('-') : `${ends[0]}-${atoms[1]}-${ends[1]}`;
+        const key = t.key(atoms);
         if (seen.has(key)) throw new RangeError(`createSystem: ${t.list}[${n}] ${JSON.stringify(term)} repeats ${t.list}[${seen.get(key)}]; each ${kind} is listed once`);
         seen.set(key, n);
         return { type, ...Object.fromEntries(t.atoms.map((k, m) => [k, atoms[m]])), ...types[type] };

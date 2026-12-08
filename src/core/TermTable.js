@@ -1,10 +1,15 @@
-// Bonded terms of one kind (bonds: arity 2, angles: arity 3 with the vertex in the middle, dihedrals: 4) as flat typed
-// arrays, with per-atom incidence. Holds type indices only; coefficients live with the force field.
+const MATCHES = ['reversed', 'centre'];
+
+// Bonded terms of one kind (bonds: arity 2, angles: arity 3 with the vertex in the middle, dihedrals: 4, trigonals: 4
+// with the centre first) as flat typed arrays, with per-atom incidence. Holds type indices only; coefficients live with
+// the force field. match is the rule find() names the same term by.
 export class TermTable {
-    constructor({ kind, arity }) {
+    constructor({ kind, arity, match = 'reversed' }) {
         if (!Number.isInteger(arity) || arity < 2) throw new RangeError(`TermTable: arity must be an integer of at least 2, got ${arity}`);
+        if (!MATCHES.includes(match)) throw new RangeError(`TermTable: match must be ${MATCHES.map(m => `'${m}'`).join(' or ')}, got ${JSON.stringify(match)}`);
         this.kind    = kind;
         this.arity   = arity;
+        this.match   = match;
         this.count   = 0;
         this.version = 0;
         this.atoms   = new Int32Array(64 * arity);
@@ -59,13 +64,16 @@ export class TermTable {
         return t;
     }
 
-    // A term matches its atoms in order or reversed (a bond either way, an angle with its ends swapped).
+    // With match 'reversed', a term matches its atoms in order or reversed (a bond either way, an angle with its ends
+    // swapped); with 'centre', its first atom and the others in any order.
     find(atoms) {
         const n = this.arity, A = this.atoms, l = this._inc[atoms[0]];
         if (!l) return -1;
+        const centre = this.match === 'centre';
         for (const t of l) {
             const o = t * n;
-            if (n === 2 ? (A[o] === atoms[0] && A[o + 1] === atoms[1]) || (A[o] === atoms[1] && A[o + 1] === atoms[0])
+            if (centre ? this._matchesCentre(o, atoms)
+                : n === 2 ? (A[o] === atoms[0] && A[o + 1] === atoms[1]) || (A[o] === atoms[1] && A[o + 1] === atoms[0])
                 : n === 3 ? A[o + 1] === atoms[1] && ((A[o] === atoms[0] && A[o + 2] === atoms[2]) || (A[o] === atoms[2] && A[o + 2] === atoms[0]))
                 : this._matches(o, atoms)) return t;
         }
@@ -80,6 +88,18 @@ export class TermTable {
             if (A[o + k] !== atoms[n - 1 - k]) reversed = false;
         }
         return forward || reversed;
+    }
+
+    _matchesCentre(o, atoms) {
+        const n = this.arity, A = this.atoms;
+        if (A[o] !== atoms[0]) return false;
+        for (let k = 1; k < n; k++) {
+            let m = 1;
+            while (m < n && A[o + m] !== atoms[k]) m++;
+            if (m === n) return false;
+            for (m = 1; m < k; m++) if (atoms[m] === atoms[k]) return false;
+        }
+        return true;
     }
 
     termsOf(i) { return (this._inc[i] ?? []).slice(); }

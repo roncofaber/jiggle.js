@@ -122,6 +122,10 @@ export class Simulation {
     ledger: EnergyLedger;
     /** Bonds, angles, species, special levels and rigid membership; edited by commands and transactions. */
     readonly topology: Topology;
+    /** Neighbour queries for choosing reaction candidates, built on first use. */
+    readonly query: NeighborQuery;
+    /** Advances each time the forces are marked stale (an atom, set or force added or removed, the special weights changed); a rollback keeps a mark made while its transaction was open. */
+    readonly staleMarks: number;
     /** Advances when the atom sets are rebuilt (atoms added, removed or fixed), on addGroup, and at once on markTopologyStale, which every topology command and rollback calls; thermostats and renderers watch it. */
     topologyVersion: number;
     integrator: Integrator;
@@ -765,8 +769,8 @@ export interface SystemInput {
     boundary?: 'p p' | 'f p' | 'f f' | PeriodicBoundary | SlabBoundary | ReflectiveBoundary | AbsorbingBoundary;
     /** In the units style's time (fs for real); default 1 fs. */
     timestep?: number;
-    /** Species entries, `pairs` (cross terms keyed 'A-B' in either order, or 'mix'), and `bonds` and `angles` (coefficients per bond or angle type). */
-    forceField: { pairs?: { [pair: string]: { [coefficient: string]: number } | 'mix' }; bonds?: SystemTermTypes; angles?: SystemTermTypes; [species: string]: SystemSpecies | { [key: string]: { [coefficient: string]: number } | 'mix' } | undefined };
+    /** Species entries, `pairs` (cross terms keyed 'A-B' in either order, or 'mix'), and `bonds`, `angles` and `trigonals` (coefficients per type). */
+    forceField: { pairs?: { [pair: string]: { [coefficient: string]: number } | 'mix' }; bonds?: SystemTermTypes; angles?: SystemTermTypes; trigonals?: SystemTermTypes; [species: string]: SystemSpecies | { [key: string]: { [coefficient: string]: number } | 'mix' } | undefined };
     /** Counts per species on a jittered grid, or explicit atoms. */
     atoms: { [species: string]: number } | SystemAtom[];
     /** Required; null for no pair force (not allowed with charged species). Cutoffs in the style's length. */
@@ -781,10 +785,14 @@ export interface SystemInput {
     bond?: { style: string; [key: string]: unknown };
     /** Angle style (built-in 'harmonic'); needed when angles are given. */
     angle?: { style: string; [key: string]: unknown };
+    /** Trigonal style (built-in 'cosine'); needed when trigonals are given. */
+    trigonal?: { style: string; [key: string]: unknown };
     /** [type, i, j] with indices into the atoms array, which must then be explicit. */
     bonds?: [string, number, number][];
     /** [type, i, j, k] with j the vertex. */
     angles?: [string, number, number, number][];
+    /** [type, centre, l1, l2, l3]; the ligands in any order. */
+    trigonals?: [string, number, number, number, number][];
     /** Weights of 1-2, 1-3 and 1-4 pairs along the bonds, as LAMMPS special_bonds; default [0, 0, 0] each. */
     special?: { lj?: [number, number, number]; coul?: [number, number, number] };
     /** Verlet list skin in the style's length; default 0. */
@@ -859,6 +867,8 @@ export function registerPairStyle(name: string, style: PairStyle, options?: { re
 export function registerFixStyle(name: string, style: FixStyle, options?: { replace?: boolean }): void;
 export interface BondEntry { type: string; i: number; j: number; [coefficient: string]: number | string }
 export interface AngleEntry { type: string; i: number; j: number; k: number; [coefficient: string]: number | string }
+/** i the centre. */
+export interface TrigonalEntry { type: string; i: number; j: number; k: number; l: number; [coefficient: string]: number | string }
 export interface BondStyle {
     /** The bond command's keys (style implied) and their dimensions. */
     keys?: { [key: string]: UnitDimension | string | null };
@@ -877,10 +887,20 @@ export interface AngleStyle {
     check?(coeffs: { [coefficient: string]: number }, where: string): void;
     make(params: { [key: string]: unknown }, context: { sim: Simulation; types: SystemTermTypes; angles: AngleEntry[]; topology: Topology }): SystemForce;
 }
+export interface TrigonalStyle {
+    keys?: { [key: string]: UnitDimension | string | null };
+    /** Per-type coefficients, given in forceField.trigonals. Every one must be a finite number. */
+    coeffs?: { [coefficient: string]: UnitDimension | string | null };
+    /** As BondStyle.check, run by createSystem and topology.defineTrigonalType. */
+    check?(coeffs: { [coefficient: string]: number }, where: string): void;
+    make(params: { [key: string]: unknown }, context: { sim: Simulation; types: SystemTermTypes; trigonals: TrigonalEntry[]; topology: Topology }): SystemForce;
+}
 /** Adds a bond style createSystem can use by name; a registered name throws unless replace is true. */
 export function registerBondStyle(name: string, style: BondStyle, options?: { replace?: boolean }): void;
 /** Adds an angle style createSystem can use by name; a registered name throws unless replace is true. */
 export function registerAngleStyle(name: string, style: AngleStyle, options?: { replace?: boolean }): void;
+/** Adds a trigonal style createSystem can use by name; a registered name throws unless replace is true. */
+export function registerTrigonalStyle(name: string, style: TrigonalStyle, options?: { replace?: boolean }): void;
 
 /** Sites of a periodic 2D lattice: positions in Å, neighbours of site i at neighbors[offsets[i]] .. neighbors[offsets[i + 1] - 1]. */
 export class Lattice {
@@ -1200,10 +1220,11 @@ export class PackedPairForce {
 
 /** Bonded terms of one kind as flat typed arrays with per-atom incidence; holds type indices only. */
 export class TermTable {
-    /** arity: 2 for bonds, 3 for angles (the vertex in the middle), or more (dihedrals). */
-    constructor(options: { kind: string; arity: number });
+    /** arity: 2 for bonds, 3 for angles (the vertex in the middle), 4 for trigonals (the centre first), or more (dihedrals). match: the rule find uses, default 'reversed'. */
+    constructor(options: { kind: string; arity: number; match?: 'reversed' | 'centre' });
     readonly kind: string;
     readonly arity: number;
+    readonly match: 'reversed' | 'centre';
     count: number;
     version: number;
     /** The atoms of term t at atoms[t * arity] .. atoms[t * arity + arity - 1] (the vertex in the middle for an angle); valid below count. */
@@ -1215,7 +1236,7 @@ export class TermTable {
     removeAt(t: number): void;
     /** Puts a term at index t and moves the term there to the end: the exact inverse of removeAt(t). Returns t. */
     insertAt(t: number, type: number, atoms: ArrayLike<number>): number;
-    /** The index of the term on these atoms in order or reversed (a bond either way, an angle with its ends swapped), or -1. */
+    /** The index of the term on these atoms, or -1: with match 'reversed' in order or reversed (a bond either way, an angle with its ends swapped), with 'centre' the same first atom and the others in any order. */
     find(atoms: ArrayLike<number>): number;
     termsOf(i: number): number[];
     /** The number of terms atom i is in. */
@@ -1224,6 +1245,20 @@ export class TermTable {
     renumber(from: number, to: number): void;
     /** Removes and returns the terms of atom i. */
     removeAtom(i: number): { type: number; atoms: number[] }[];
+}
+
+/** sim.query: minimum-image neighbour queries on a cell grid rebuilt when the simulation has stepped, atoms were added or removed, or a topology edit moved an atom. Lengths in the units style's length, angles in degrees. */
+export interface NeighborQuery {
+    /** Atoms j != i within r of atom i. A view of a buffer the next within() or pairs() overwrites: copy what you keep. */
+    within(i: number, r: number): Int32Array;
+    /** Flat [i0, j0, i1, j1, ...] with species a at i and b at j and rmin <= distance <= rmax; i < j when a === b. A view of a buffer the next within() or pairs() overwrites. */
+    pairs(a: string, b: string, rmin: number, rmax: number): Int32Array;
+    /** Minimum-image distance. */
+    distance(i: number, j: number): number;
+    /** Angle at vertex j between the bonds to i and k, in degrees. */
+    angle(i: number, j: number, k: number): number;
+    /** The number of grid builds so far. */
+    readonly builds: number;
 }
 
 export interface TopologyEnergy { dU: number }
@@ -1237,10 +1272,17 @@ export interface TopologyTransaction {
     /** j is the vertex. */
     addAngle(type: string, i: number, j: number, k: number): void;
     removeAngle(i: number, j: number, k: number): void;
+    /** The general form for any kind, atoms in its order (a trigonal's centre first, its ligands in any order). */
+    addTerm(kind: 'bond' | 'angle' | 'trigonal', atoms: number[], type: string): void;
+    removeTerm(kind: 'bond' | 'angle' | 'trigonal', atoms: number[]): void;
     /** The atom takes the species' mass, charge (keepCharge keeps its charge) and drawn radius (sigma / 2, or 1 Å); throws on a rigid-body member whose mass would change. */
     setSpecies(i: number, name: string, options?: { keepCharge?: boolean }): void;
     /** Charge in the units style; a nonzero charge under a createSystem pair style without Coulomb throws. */
     setCharge(i: number, q: number): void;
+    /** Moves atom i to (x, y) in the units style, folded by the boundary as a step folds it (keeping the image counters); refused for rigid members, kinematic atoms and electrode atoms. */
+    setPosition(i: number, x: number, y: number): void;
+    /** Atom i's velocity in the units style; refused for rigid members and fixed atoms. The energy commit counts the kinetic energy it changes. */
+    setVelocity(i: number, vx: number, vy: number): void;
     /** Body b becomes free atoms with the velocities they had in the body. The set must be registered (sim.addRigidBodies) with mass and inertia equal to its template's sums, and the members' masses must equal the template's. */
     dissolve(set: RigidBodySet, b: number): void;
     /** Free atoms in template order become a new body at pose (units style), or at set.fit(sim, members). Refuses fixed atoms, atoms already in a body or set, wrong species or mass, atoms bonded to each other, and a set with mass or inertia overrides. */
@@ -1259,10 +1301,10 @@ export interface TopologyEnergyTransaction extends TopologyTransaction {
     commit(): TopologyEnergy;
 }
 
-/** sim.topology: bonds, angles, species, special levels and rigid membership of a simulation. A command outside a transaction is a transaction of one. */
+/** sim.topology: bonds, angles, trigonals, species, special levels and rigid membership of a simulation. A command outside a transaction is a transaction of one. */
 export class Topology {
     readonly sim: Simulation;
-    tables: { bond: TermTable; angle: TermTable };
+    tables: { bond: TermTable; angle: TermTable; trigonal: TermTable };
     /** Weights of the 1-2, 1-3 and 1-4 pairs, as LAMMPS special_bonds; assigning checks and freezes them, advances specialVersion and starts a new ledger epoch, and throws while a transaction is open. */
     get weights(): { readonly lj: readonly number[]; readonly coul: readonly number[] };
     set weights(w: { lj: number[]; coul: number[] });
@@ -1279,8 +1321,8 @@ export class Topology {
     /** The atoms bonded to i; with out, into that array (emptied first), allocating nothing. */
     partners(i: number, out?: number[]): number[];
     bondCount(i: number): number;
-    has(kind: 'bond' | 'angle', ...atoms: number[]): boolean;
-    terms(kind: 'bond' | 'angle', i: number): { type: string; atoms: number[] }[];
+    has(kind: 'bond' | 'angle' | 'trigonal', ...atoms: number[]): boolean;
+    terms(kind: 'bond' | 'angle' | 'trigonal', i: number): { type: string; atoms: number[] }[];
     /** The special level of a pair (0 none, 1 to 3 for 1-2 to 1-4, 4 within a rigid body), read without compiling special(). */
     level(i: number, j: number): number;
     /** The definition of atom i's species (internal units), or undefined. */
@@ -1288,17 +1330,18 @@ export class Topology {
     /** The number of atoms in rigid bodies. */
     readonly rigidAtoms: number;
     /** Type names in type-index order, as table.type stores them. */
-    typeNames(kind: 'bond' | 'angle'): readonly string[];
+    typeNames(kind: 'bond' | 'angle' | 'trigonal'): readonly string[];
     /** The index of a type, or -1. */
-    typeIndex(kind: 'bond' | 'angle', name: string): number;
+    typeIndex(kind: 'bond' | 'angle' | 'trigonal', name: string): number;
     /** The names of the columns of coefficients(kind), from the kind's style. */
-    coefficientNames(kind: 'bond' | 'angle'): string[];
-    /** Sets the bond, angle or pair style the types and species are checked against. */
-    defineStyle(kind: 'bond' | 'angle' | 'pair', spec: BondStyle | AngleStyle | PairStyle): void;
+    coefficientNames(kind: 'bond' | 'angle' | 'trigonal'): string[];
+    /** Sets the bond, angle, trigonal or pair style the types and species are checked against. */
+    defineStyle(kind: 'bond' | 'angle' | 'trigonal' | 'pair', spec: BondStyle | AngleStyle | TrigonalStyle | PairStyle): void;
     defineBondType(name: string, coeffs: { [coefficient: string]: number }): void;
     defineAngleType(name: string, coeffs: { [coefficient: string]: number }): void;
+    defineTrigonalType(name: string, coeffs: { [coefficient: string]: number }): void;
     /** One row of coefficients per type, in internal units. */
-    coefficients(kind: 'bond' | 'angle'): Float64Array[];
+    coefficients(kind: 'bond' | 'angle' | 'trigonal'): Float64Array[];
     /** In a createSystem system the pair style makes its forces again for the whole species table, so the new species is checked and mixed as at build; one the style cannot take (lj/cut without sigma, a charge without Coulomb) throws. */
     defineSpecies(name: string, values: { mass: number; q?: number; [coefficient: string]: number | undefined }): void;
     species(name: string): Readonly<{ mass: number; q: number; [coefficient: string]: number }> | undefined;
@@ -1314,8 +1357,12 @@ export class Topology {
     removeBond(i: number, j: number): void;
     addAngle(type: string, i: number, j: number, k: number): void;
     removeAngle(i: number, j: number, k: number): void;
+    addTerm(kind: 'bond' | 'angle' | 'trigonal', atoms: number[], type: string): void;
+    removeTerm(kind: 'bond' | 'angle' | 'trigonal', atoms: number[]): void;
     setSpecies(i: number, name: string, options?: { keepCharge?: boolean }): void;
     setCharge(i: number, q: number): void;
+    setPosition(i: number, x: number, y: number): void;
+    setVelocity(i: number, vx: number, vy: number): void;
     dissolve(set: RigidBodySet, b: number): void;
     adopt(set: RigidBodySet, members: number[], pose?: TopologyPose): void;
 }
@@ -1431,6 +1478,12 @@ export class FENEBondForce extends BondedForce {
 /** E = K (theta - theta0)^2 with theta0 in radians and j the vertex. */
 export class HarmonicAngleForce extends BondedForce {
     constructor(options?: { angles?: { i: number; j: number; k: number; K: number; theta0: number }[]; topology?: Topology; kind?: 'angle' });
+    apply(store: ParticleStore, sim: Simulation): void;
+    potentialEnergy(store: ParticleStore, sim: Simulation): number;
+}
+/** E = K |u1 + u2 + u3|^2, u the unit vectors from the centre i to its ligands; (K/2) sum (gap - 2 pi/3)^2 near its minimum, so K is per rad^2. */
+export class TrigonalForce extends BondedForce {
+    constructor(options?: { trigonals?: { i: number; j: number; k: number; l: number; K: number }[]; topology?: Topology; kind?: 'trigonal' });
     apply(store: ParticleStore, sim: Simulation): void;
     potentialEnergy(store: ParticleStore, sim: Simulation): number;
 }

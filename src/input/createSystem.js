@@ -22,7 +22,7 @@ import { RigidBodySet }        from '../integrate/RigidBodySet.js';
 import { TERMS, findTermStyle, readTerms, readSpecial } from './topology.js';
 import { speciesRadius }       from '../core/Topology.js';
 
-const TOP = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'bond', 'angle', 'bonds', 'angles', 'special', 'neighbor', 'velocity', 'fixes', 'seed', 'properties', 'integrator', 'groups', 'constraints', 'rigid', 'limit', 'kspace', 'dielectric'];
+const TOP = ['units', 'box', 'boundary', 'timestep', 'forceField', 'atoms', 'pair', 'bond', 'angle', 'trigonal', 'bonds', 'angles', 'trigonals', 'special', 'neighbor', 'velocity', 'fixes', 'seed', 'properties', 'integrator', 'groups', 'constraints', 'rigid', 'limit', 'kspace', 'dielectric'];
 const INTEGRATORS = { baoab: BAOABIntegrator, verlet: VelocityVerletIntegrator };
 const BASE_SPECIES = { mass: 'mass', q: 'charge' };
 const ATOM_FIELDS = { x: 'length', y: 'length', vx: 'velocity', vy: 'velocity', q: 'charge' };
@@ -50,7 +50,7 @@ function findPairStyle(pair) {
 
 function readForceField(forceField, coeffs) {
     if (!forceField || typeof forceField !== 'object') throw new RangeError('createSystem: forceField is required');
-    const { pairs = {}, bonds, angles, ...species } = forceField;
+    const { pairs = {}, bonds, angles, trigonals, ...species } = forceField;
     const names = Object.keys(species);
     if (!names.length) throw new RangeError('createSystem: forceField needs at least one species');
     const allowed = [...Object.keys(BASE_SPECIES), ...Object.keys(coeffs)];
@@ -160,16 +160,17 @@ const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
 
 function toInternal(input, u, pairSpec, termSpecs) {
     const map = (o, dims) => isObj(o) ? Object.fromEntries(Object.entries(o).map(([k, v]) => [k, dims[k] && typeof v === 'number' ? u.toInternal(dims[k], v) : v])) : o;
-    const { forceField, atoms, box, timestep, pair, neighbor, velocity, fixes, bond, angle } = input;
+    const { forceField, atoms, box, timestep, pair, neighbor, velocity, fixes, bond, angle, trigonal } = input;
     const coeffs = pairSpec?.species ?? {}, speciesDims = { ...BASE_SPECIES, ...coeffs };
     let ff = forceField;
     if (isObj(forceField)) {
-        const { pairs, bonds, angles, ...species } = forceField;
+        const { pairs, bonds, angles, trigonals, ...species } = forceField;
         const byType = (types, dims) => isObj(types) ? Object.fromEntries(Object.entries(types).map(([k, c]) => [k, map(c, dims)])) : types;
         ff = Object.fromEntries(Object.entries(species).map(([n, sp]) => [n, map(sp, speciesDims)]));
         if (pairs !== undefined) ff.pairs = byType(pairs, coeffs);
         if (bonds !== undefined) ff.bonds = byType(bonds, termSpecs.bond?.coeffs ?? {});
         if (angles !== undefined) ff.angles = byType(angles, termSpecs.angle?.coeffs ?? {});
+        if (trigonals !== undefined) ff.trigonals = byType(trigonals, termSpecs.trigonal?.coeffs ?? {});
     }
     return {
         ...input,
@@ -180,6 +181,7 @@ function toInternal(input, u, pairSpec, termSpecs) {
         pair: map(pair, pairSpec?.keys ?? {}),
         bond: map(bond, termSpecs.bond?.keys ?? {}),
         angle: map(angle, termSpecs.angle?.keys ?? {}),
+        trigonal: map(trigonal, termSpecs.trigonal?.keys ?? {}),
         neighbor: map(neighbor, { skin: 'length' }),
         velocity: map(velocity, { temperature: 'temperature' }),
         limit: map(input.limit, { speed: 'velocity', omega: 'frequency' }),
@@ -198,9 +200,9 @@ export function createSystem(input = {}) {
     rejectUnknown('createSystem', input, TOP);
     const u = createUnits(input.units);
     const pairSpec = findPairStyle(input.pair);
-    const termSpecs = { bond: findTermStyle('bond', input.bond, input.bonds), angle: findTermStyle('angle', input.angle, input.angles) };
+    const termSpecs = Object.fromEntries(Object.entries(TERMS).map(([kind, t]) => [kind, findTermStyle(kind, input[kind], input[t.list])]));
     const {
-        units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed, bond, angle, bonds, angles, special, properties, integrator = 'baoab', groups = {}, constraints = [], rigid, limit, kspace, dielectric = 1,
+        units = 'real', box, boundary = 'p p', timestep, forceField, atoms, pair, neighbor = {}, velocity, fixes = [], seed, bond, angle, trigonal, bonds, angles, trigonals, special, properties, integrator = 'baoab', groups = {}, constraints = [], rigid, limit, kspace, dielectric = 1,
     } = toInternal(input, u, pairSpec, termSpecs);
     if (!box || typeof box !== 'object') throw new RangeError('createSystem: box { width, height } is required');
     rejectUnknown('createSystem box', box, ['width', 'height']);
@@ -232,10 +234,11 @@ export function createSystem(input = {}) {
     if (kspace && !(boundaryObject.periodicX && boundaryObject.periodicY)) throw new RangeError("createSystem: kspace needs boundary 'p p'");
     const sim = new Simulation({ width: box.width, height: box.height, boundary: boundaryObject, rng, units, integrator: new Integrator(), ...(timestep !== undefined && { dt: timestep }), ...(limit?.speed !== undefined && { maxSpeed: limit.speed }) });
     placeAtoms(sim, atoms, species, box, rng, addProperties(sim.store, properties));
-    if ((bonds?.length || angles?.length) && !Array.isArray(atoms)) throw new RangeError('createSystem: bonds and angles need explicit atoms (an array), whose order gives the indices');
+    if ((bonds?.length || angles?.length || trigonals?.length) && !Array.isArray(atoms)) throw new RangeError('createSystem: bonds, angles and trigonals need explicit atoms (an array), whose order gives the indices');
     const terms = {
         bond: readTerms('bond', termSpecs.bond, bond, forceField.bonds ?? undefined, bonds, sim.store.count),
         angle: readTerms('angle', termSpecs.angle, angle, forceField.angles ?? undefined, angles, sim.store.count),
+        trigonal: readTerms('trigonal', termSpecs.trigonal, trigonal, forceField.trigonals ?? undefined, trigonals, sim.store.count),
     };
     const molecules = addRigid(sim, rigid, species, limit?.omega);
     for (const members of molecules) sim.topology._setRigid(members, members);
@@ -365,7 +368,7 @@ function readFix(fix) {
 // The species table, from the input's own values: the topology converts them from the units style as toInternal does.
 function defineSpecies(topology, pairSpec, forceField) {
     if (pairSpec) topology.defineStyle('pair', pairSpec);
-    const { pairs, bonds, angles, ...species } = forceField;
+    const { pairs, bonds, angles, trigonals, ...species } = forceField;
     for (const [name, values] of Object.entries(species)) {
         topology.defineSpecies(name, Object.fromEntries(Object.entries(values).filter(([, v]) => v !== undefined)));
     }

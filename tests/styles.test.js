@@ -122,3 +122,73 @@ test('special Coulomb weights follow LAMMPS coul/dsf: the damped term less (1 - 
     close(pair({ coul: [0.5, 0, 0] }), dsf - 0.5 * bare, 1e-7, 'coul 0.5');
     close(pair({ coul: [1, 0, 0] }), dsf, 1e-7, 'coul 1');
 });
+
+// A centre at (cx, cy) and three ligands at the given distances and angles (degrees), folded into the 60 Å box.
+const star = ([cx, cy], ligands) => [[cx, cy], ...ligands.map(([r, deg]) => [cx + r * Math.cos(deg * Math.PI / 180), cy + r * Math.sin(deg * Math.PI / 180)])]
+    .map(([x, y]) => [((x % 60) + 60) % 60, ((y % 60) + 60) % 60]);
+const TRIGONAL = { forceField: { trigonals: { t: { K: 50 } } }, input: { trigonal: { style: 'cosine' }, trigonals: [['t', 0, 1, 2, 3]] } };
+// K |u1 + u2 + u3|^2 for ligands at these angles (degrees) around the centre, K = 50.
+const trigonalEnergy = degs => 50 * (degs.reduce((s, d) => s + Math.cos(d * Math.PI / 180), 0) ** 2 + degs.reduce((s, d) => s + Math.sin(d * Math.PI / 180), 0) ** 2);
+
+test('trigonal forces are minus the energy gradient', () => {
+    const h = 1e-6;
+    let seed = 7;
+    const random = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+    const configs = [
+        star([30, 30], [[0.9, 160], [1, 0], [1.1, 80]]),
+        star([0.4, 30], [[1, 170], [1.2, -100], [0.95, 20]]),
+        star([30, 59.7], [[1, 10], [1, 10.06], [1.1, 250]]),
+        star([30, 30], [[1, 179.97], [1.05, -179.97], [0.9, 60]]),
+        ...Array.from({ length: 6 }, () => star([10 + 40 * random(), 10 + 40 * random()], Array.from({ length: 3 }, () => [0.8 + 0.5 * random(), 360 * random()]))),
+    ];
+    close(bonded(configs[0], TRIGONAL).energy, trigonalEnergy([160, 0, 80]), 1e-12, 'trigonal energy');
+    for (const [n, atoms] of configs.entries()) {
+        const base = bonded(atoms, TRIGONAL);
+        atoms.forEach((_, a) => ['x', 'y'].forEach((axis, d) => {
+            const moved = s => atoms.map((p, b) => (b === a ? p.map((v, e) => (e === d ? v + s : v)) : p));
+            const fd = -(bonded(moved(h), TRIGONAL).energy - bonded(moved(-h), TRIGONAL).energy) / (2 * h);
+            close(base[`f${axis}`][a], fd, 1e-6, `config ${n} f${axis}[${a}]`);
+        }));
+    }
+});
+
+test('the trigonal energy and force are continuous when two ligands swap angular order', () => {
+    const at = deg => bonded(star([30, 30], [[1, 0], [1, 60], [1, deg]]), TRIGONAL);
+    const [before, on, after] = [60 - 1e-4, 60, 60 + 1e-4].map(at);
+    for (const [what, a, b] of [['before', before, on], ['after', on, after]]) {
+        close(a.energy, b.energy, 1e-4, `energy ${what}`);
+        for (const axis of ['fx', 'fy']) a[axis].forEach((f, n) => close(f, b[axis][n], 1e-4, `${axis}[${n}] ${what}`));
+    }
+});
+
+test('the trigonal term has its minimum at 120° gaps and none with the ligands on one side', () => {
+    const atoms = star([30, 30], [[1, 0], [1, 80], [1, 160]]);
+    const sim = createSystem({
+        box: { width: 60, height: 60 }, forceField: { O: { mass: 16 }, H: { mass: 1 }, ...TRIGONAL.forceField },
+        atoms: atoms.map(([x, y], n) => ({ species: n ? 'H' : 'O', x, y })), pair: null, ...TRIGONAL.input,
+    });
+    sim.relax({ steps: 4000, temperature: 0 });
+    const { x, y } = sim.store, phi = [1, 2, 3].map(l => Math.atan2(y[l] - y[0], x[l] - x[0]) * 180 / Math.PI).sort((a, b) => a - b);
+    const gaps = [phi[1] - phi[0], phi[2] - phi[1], 360 - phi[2] + phi[0]];
+    for (const g of gaps) close(g, 120, 1e-3, `gap ${gaps.map(v => v.toFixed(3)).join(', ')}`);
+    assert.ok(sim.energy().potential < 1e-8);
+    const near = bonded(star([30, 30], [[1, 0], [1, 121], [1, 240]]), TRIGONAL).energy, harmonic = 25 * [1, -1, 0].reduce((s, d) => s + (d * Math.PI / 180) ** 2, 0);
+    assert.ok(Math.abs(near / harmonic - 1) < 0.01, `near the minimum ${near} vs (K/2) sum (gap - 120°)^2 = ${harmonic}`);
+});
+
+test('trigonal terms match on the centre and the unordered ligands, and a rollback of addTerm is exact', () => {
+    const atoms = [...star([20, 30], [[1, 0], [1, 100], [1, 230]]), ...star([40, 30], [[1, 30], [1, 140], [1, 260]])];
+    const { sim } = bonded(atoms, { forceField: TRIGONAL.forceField, input: { trigonal: { style: 'cosine' }, trigonals: [['t', 0, 1, 2, 3], ['t', 4, 5, 6, 7]] } });
+    const top = sim.topology, table = top.tables.trigonal;
+    assert.ok(top.has('trigonal', 0, 3, 1, 2));
+    assert.ok(!top.has('trigonal', 1, 0, 2, 3));
+    assert.throws(() => top.addTerm('trigonal', [4, 7, 6, 5], 't'), /^RangeError: topology\.addTerm: trigonal 4-7-6-5 already exists/);
+    const before = { atoms: Array.from(table.atoms.subarray(0, 8)), type: Array.from(table.type.subarray(0, 2)), energy: sim.energy().potential };
+    const tx = top.begin({ energy: true });
+    tx.removeTerm('trigonal', [0, 2, 3, 1]);
+    tx.addTerm('trigonal', [0, 3, 1, 2], 't');
+    tx.removeTerm('trigonal', [4, 5, 6, 7]);
+    close(tx.dU(), -trigonalEnergy([30, 140, 260]), 1e-12, 'dU');
+    tx.rollback();
+    assert.deepEqual({ atoms: Array.from(table.atoms.subarray(0, 8)), type: Array.from(table.type.subarray(0, 2)), energy: sim.energy().potential }, before);
+});

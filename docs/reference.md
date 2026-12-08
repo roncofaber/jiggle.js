@@ -45,8 +45,8 @@ A `fromMixture` group takes `species`, `count`, `radius` (or `radiusMin` and `ra
 | `sim.addRigidBodies(set)` / `sim.addSet(set)` / `sim.removeSet(set)` | Chainable; integrable sets besides the default `AtomSet` |
 | `sim.setFixed(indices, on = true)` | Fix or free atoms; the default atom set is rebuilt |
 | `sim.hooks` | `{ postForce: [], endOfStep: [] }`, functions called with `sim` |
-| `sim.addParticle(desc)` / `removeParticle(index)` | O(1) removal; the atom's bonds and angles go with it and the moved atom is renumbered in the topology; a rigid-body member throws (dissolve the body first) |
-| `sim.topology` | The `Topology`: bonds, angles, species, special levels and rigid membership, edited with commands and transactions; see [Changing the topology](building-a-system.md#changing-the-topology) |
+| `sim.addParticle(desc)` / `removeParticle(index)` | O(1) removal; the atom's bonded terms go with it and the moved atom is renumbered in the topology; a rigid-body member throws (dissolve the body first) |
+| `sim.topology` | The `Topology`: bonds, angles, trigonals, species, special levels and rigid membership, edited with commands and transactions; see [Changing the topology](building-a-system.md#changing-the-topology) |
 | `sim.temperature()` | Instantaneous temperature, `2 KE / (dof kB)`, in the units style (K for real) |
 | `sim.degreesOfFreedom(group?)` | Two per free atom and three per planar rigid body, less those the constraints remove and those of the total momentum: two when the box is periodic in x and y, every atom is free or in a body and every thermostat conserves momentum, or with `zeroCOMVelocity` two (three in a box with no periodic direction) |
 | `sim.initVelocities(temperature)` | Chainable Maxwell-Boltzmann velocity initialization in K |
@@ -191,30 +191,30 @@ Morse pair potential, same species/mixing API: `{ De, re, a }` per species, `ove
 
 ### bond and angle (`src/bond`, `src/angle`)
 
-`HarmonicBondForce({ bonds: [{ i, j, K, r0 }] })`, `FENEBondForce({ bonds: [{ i, j, K, R0, epsilon, sigma }] })` and `HarmonicAngleForce({ angles: [{ i, j, k, K, theta0 }] })` (theta0 in radians here, j the vertex), the forces of the built-in bond and angle styles; `SpecialPairs(count, bonds, rigid?)` (in `src/core`) lists the 1-2, 1-3 and 1-4 pairs of a bond graph for `setSpecial`, along the shortest bond path through every atom, and with `rigid` (groups of atom indices) gives the members of one group level 4 to each other.
+`HarmonicBondForce({ bonds: [{ i, j, K, r0 }] })`, `FENEBondForce({ bonds: [{ i, j, K, R0, epsilon, sigma }] })`, `HarmonicAngleForce({ angles: [{ i, j, k, K, theta0 }] })` (theta0 in radians here, j the vertex) and `TrigonalForce({ trigonals: [{ i, j, k, l, K }] })` (centre `i`, `E = K |u1 + u2 + u3|^2` with `u` the unit vectors from the centre to the ligands, `(K/2) Σ (gap - 2π/3)^2` near its minimum, K per rad²), the forces of the built-in bond, angle and trigonal styles; `SpecialPairs(count, bonds, rigid?)` (in `src/core`) lists the 1-2, 1-3 and 1-4 pairs of a bond graph for `setSpecial`, along the shortest bond path through every atom, and with `rigid` (groups of atom indices) gives the members of one group level 4 to each other.
 
 Built with an explicit list, a bonded force keeps a private table, and its fields (`.i`, `.j`, `.K`, `.r0`, `.bonds`, `.angles`) no longer exist. Built by `createSystem`, or with `{ topology, kind, skipTypes }` in place of a list, it reads `sim.topology`'s table and coefficient rows on every call and so follows edits; `skipTypes` (a `Set` of type names) leaves out the types SHAKE holds. Only a force on a topology survives `sim.removeParticle`.
 
 #### Topology and TermTable
 
-`sim.topology` is a `Topology` (`src/core/Topology.js`), and its bond and angle tables are `TermTable`s (`src/core/TermTable.js`). The commands, transactions and queries are in [Changing the topology](building-a-system.md#changing-the-topology); these are the parts a force or fix of your own reads.
+`sim.topology` is a `Topology` (`src/core/Topology.js`), and its bond, angle and trigonal tables are `TermTable`s (`src/core/TermTable.js`). The commands, transactions and queries are in [Changing the topology](building-a-system.md#changing-the-topology); these are the parts a force or fix of your own reads.
 
 | Member | Meaning |
 |--------|---------|
-| `topology.tables.bond`, `.angle` | `TermTable`s |
+| `topology.tables.bond`, `.angle`, `.trigonal` | `TermTable`s |
 | `topology.coefficients(kind)` | One `Float64Array` row of coefficients per type, in internal units, in the order of the style's `coeffs` |
 | `topology.special()` | The `SpecialPairs` snapshot with `level(i, j)`: 1 to 3 along the bonds (all bond types, shaken ones too, through rigid bodies), 4 within one rigid body, 0 otherwise; `null` with no bonds and no bodies. Recompiled when `specialVersion` or the atom count changes |
 | `topology.weights` | `{ lj, coul }`, three weights each for levels 1 to 3 (the `special` input); level 4 is always left out. Assigning a new one checks and freezes it, advances `specialVersion` and starts a new ledger epoch; refused while a transaction is open |
 | `topology.version`, `specialVersion`, `speciesVersion` | Counters to watch in a cache: `version` once per committed or rolled-back transaction, `specialVersion` when special levels change, `speciesVersion` on `defineSpecies`, `setSpecies` and `setCharge`; the last two at the command, inside a transaction too |
 | `topology.indexOf(id)` | The index of the atom with that `store.id`, -1 if it was removed |
-| `topology.defineStyle(kind, spec)` | Sets the bond, angle or pair style the types and species are checked against; createSystem does it, and a hand-built system does it before `defineBondType` or `defineSpecies` |
+| `topology.defineStyle(kind, spec)` | Sets the bond, angle, trigonal or pair style the types and species are checked against; createSystem does it, and a hand-built system does it before `defineBondType` or `defineSpecies` |
 | `topology.species(name)` | The frozen record of a species (`mass`, `q`, pair coefficients, internal units) |
 | `tx.dU()` | On a transaction begun with `{ energy: true }`: the change of the potential energy so far (units style), with the electrode charges re-solved and new constraints applied, leaving the transaction open for `commit()` or an exact `rollback()` |
 | `force.adoptTypes(from)` | On `PairForce`, `PackedPairForce` and `CoulombPairForce`: takes the type tables of a force the same pair style made for a larger species table; `defineSpecies` calls it. `PackedPairForce` keeps its own `clamp` (the build's default unless given) |
-| `table.kind`, `arity`, `count`, `version` | Bond tables have arity 2, angle tables arity 3 with the vertex in the middle |
+| `table.kind`, `arity`, `count`, `version`, `match` | Bond tables have arity 2, angle tables arity 3 with the vertex in the middle, trigonal tables arity 4 with the centre first; `match` is the rule `find` uses, `'reversed'` or `'centre'` (`new TermTable({ kind, arity, match })`) |
 | `table.atoms`, `table.type` | Flat `Int32Array`s: the atoms of term `t` at `atoms[t * arity ...]` and its type index at `type[t]`; valid below `count` |
 | `table.add(type, atoms)`, `removeAt(t)` | Add a term, or swap-remove one (the last term takes index `t`) |
-| `table.find(atoms)`, `termsOf(i)`, `countOf(i)` | The index of the term on those atoms (a bond in either order, an angle with its vertex in the middle), or -1; the terms an atom is in (a copy); their number |
+| `table.find(atoms)`, `termsOf(i)`, `countOf(i)` | The index of the term on those atoms, or -1: with `'reversed'` in order or reversed (a bond either way, an angle with its ends swapped), with `'centre'` the same first atom and the others in any order (a trigonal); the terms an atom is in (a copy); their number |
 | `table.renumber(from, to)`, `removeAtom(i)` | What atom removal uses: atom `from` becomes `to`, and the terms of an atom are removed |
 
 A `ConstantPotential` also has `resolve(store, sim)`, which solves the electrode charges for the present positions, charges and topology at once, keeping a `'thermo'` mode's charge instead of stepping its thermostat; a transaction with `{ energy: true }` calls it. `saveState()` and `restoreState(state)` keep and put back the solver's whole state, which a rolled-back energy transaction uses so that the next steps are as if it had never begun. A transaction finds the solvers as the forces with `resolve` (and `gold`, the indices of the atoms whose charges they set).

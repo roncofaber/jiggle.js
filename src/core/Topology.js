@@ -17,13 +17,17 @@ export const speciesRadius = sp => (Number.isFinite(sp.sigma) ? sp.sigma / 2 : D
 export class Topology {
     constructor(sim) {
         this.sim            = sim;
-        this.tables         = { bond: new TermTable({ kind: 'bond', arity: 2 }), angle: new TermTable({ kind: 'angle', arity: 3 }) };
+        this.tables         = {
+            bond: new TermTable({ kind: 'bond', arity: 2 }),
+            angle: new TermTable({ kind: 'angle', arity: 3 }),
+            trigonal: new TermTable({ kind: 'trigonal', arity: 4, match: 'centre' }),
+        };
         this.version        = 0;
         this.specialVersion = 0;
         this.speciesVersion = 0;
-        this._styles        = { bond: null, angle: null, pair: null };
-        this._listed        = { bond: null, angle: null };
-        this._types         = { bond: { names: [], index: new Map(), rows: [] }, angle: { names: [], index: new Map(), rows: [] } };
+        this._styles        = { bond: null, angle: null, trigonal: null, pair: null };
+        this._listed        = { bond: null, angle: null, trigonal: null };
+        this._types         = Object.fromEntries(Object.keys(this.tables).map(kind => [kind, { names: [], index: new Map(), rows: [] }]));
         this._species       = new Map();
         this._tx            = null;
         this._txCount       = 0;
@@ -35,7 +39,7 @@ export class Topology {
         this._rigidAtoms    = 0;
         this._snapshot      = null;
         this._compiled      = { key: -1, count: -1 };
-        this._find          = { bond: [0, 0], angle: [0, 0, 0] };
+        this._find          = { bond: [0, 0], angle: [0, 0, 0], trigonal: [0, 0, 0, 0] };
         this._near1         = [];
         this._clock         = 0;
         this._specialKey    = 0;
@@ -121,11 +125,12 @@ export class Topology {
 
     bondCount(i) { return this.tables.bond.countOf(i); }
 
-    has(kind, a, b, c) {
+    has(kind, a, b, c, d) {
         const atoms = this._find[kind];
-        if (!atoms) return this.tables[kind].find([a, b, c]) >= 0;
+        if (!atoms) return this.tables[kind].find([a, b, c, d]) >= 0;
         atoms[0] = a; atoms[1] = b;
         if (atoms.length > 2) atoms[2] = c;
+        if (atoms.length > 3) atoms[3] = d;
         return this.tables[kind].find(atoms) >= 0;
     }
 
@@ -154,11 +159,11 @@ export class Topology {
 
     // ── Styles, types and species ─────────────────────────────────────
 
-    // spec: the registered bond or angle style (its coeffs give each coefficient's dimension, null for none), or for
-    // 'pair' the pair style (its species give the per-species coefficients).
+    // spec: the registered bond, angle or trigonal style (its coeffs give each coefficient's dimension, null for none),
+    // or for 'pair' the pair style (its species give the per-species coefficients).
     defineStyle(kind, spec) {
         const where = 'topology.defineStyle';
-        if (!(kind in this._styles)) throw new RangeError(`${where}: kind must be 'bond', 'angle' or 'pair', got ${JSON.stringify(kind)}`);
+        if (!Object.hasOwn(this._styles, kind)) throw new RangeError(`${where}: kind must be 'bond', 'angle', 'trigonal' or 'pair', got ${JSON.stringify(kind)}`);
         if (this._styles[kind]) throw new RangeError(`${where}: the ${kind} style is already defined`);
         if (kind === 'pair' && this._species.size) throw new RangeError(`${where}: define the pair style before any species; species ${[...this._species.keys()].join(', ')} are already defined`);
         const dims = kind === 'pair' ? spec?.species : spec?.coeffs;
@@ -168,6 +173,7 @@ export class Topology {
 
     defineBondType(name, coeffs)  { this._defineType('bond', 'topology.defineBondType', name, coeffs); }
     defineAngleType(name, coeffs) { this._defineType('angle', 'topology.defineAngleType', name, coeffs); }
+    defineTrigonalType(name, coeffs) { this._defineType('trigonal', 'topology.defineTrigonalType', name, coeffs); }
 
     _defineType(kind, where, name, coeffs) {
         const spec = this._styles[kind], types = this._types[kind];
@@ -269,6 +275,8 @@ export class Topology {
     removeBond(i, j)               { this._once('removeBond', tx => tx.removeBond(i, j)); }
     addAngle(type, i, j, k)        { this._once('addAngle', tx => tx.addAngle(type, i, j, k)); }
     removeAngle(i, j, k)           { this._once('removeAngle', tx => tx.removeAngle(i, j, k)); }
+    addTerm(kind, atoms, type)     { this._once('addTerm', tx => tx.addTerm(kind, atoms, type)); }
+    removeTerm(kind, atoms)        { this._once('removeTerm', tx => tx.removeTerm(kind, atoms)); }
     setSpecies(i, name, options)   { this._once('setSpecies', tx => tx.setSpecies(i, name, options)); }
     setCharge(i, q)                { this._once('setCharge', tx => tx.setCharge(i, q)); }
     setPosition(i, x, y)           { this._once('setPosition', tx => tx.setPosition(i, x, y)); }
@@ -490,6 +498,24 @@ class Transaction {
     addAngle(type, i, j, k)  { this._add('addAngle', 'angle', type, [i, j, k], `angle ${i}-${j}-${k} already exists`); }
     removeAngle(i, j, k)     { this._remove('removeAngle', 'angle', [i, j, k], `there is no angle ${i}-${j}-${k}`); }
 
+    // The general form for any kind, atoms in the kind's order (a trigonal's centre first).
+    addTerm(kind, atoms, type) {
+        this._termAtoms('addTerm', kind, atoms);
+        this._add('addTerm', kind, type, atoms, `${kind} ${atoms.join('-')} already exists`);
+    }
+
+    removeTerm(kind, atoms) {
+        this._termAtoms('removeTerm', kind, atoms);
+        this._remove('removeTerm', kind, atoms, `there is no ${kind} ${atoms.join('-')}`);
+    }
+
+    _termAtoms(command, kind, atoms) {
+        const where = this._where(command), tables = this._top.tables;
+        if (!Object.hasOwn(tables, kind)) throw new RangeError(`${where}: kind must be 'bond', 'angle' or 'trigonal', got ${JSON.stringify(kind)}`);
+        const n = tables[kind].arity;
+        if (!Array.isArray(atoms) || atoms.length !== n) throw new RangeError(`${where}: a ${kind} needs an array of ${n} atom indices, got ${JSON.stringify(atoms)}`);
+    }
+
     setSpecies(i, name, options = {}) {
         const where = this._where('setSpecies'), store = this._top.sim.store;
         if (!options || typeof options !== 'object') throw new RangeError(`${where}: options must be { keepCharge }`);
@@ -640,7 +666,7 @@ class Transaction {
         });
         for (const [kind, table] of Object.entries(top.tables)) for (const i of members) for (const term of table.termsOf(i)) {
             const atoms = Array.from(table.atoms.subarray(term * table.arity, (term + 1) * table.arity));
-            if (atoms.every(a => members.includes(a))) throw new RangeError(`${where}: atoms ${atoms.join(kind === 'bond' ? ' and ' : '-')} are ${kind === 'bond' ? 'bonded' : 'in an angle'}; remove the ${kind} before making them one rigid body`);
+            if (atoms.every(a => members.includes(a))) throw new RangeError(`${where}: atoms ${atoms.join(kind === 'bond' ? ' and ' : '-')} are ${{ bond: 'bonded', angle: 'in an angle' }[kind] ?? `in a ${kind} term`}; remove the ${kind} before making them one rigid body`);
         }
         top._canWeight(where, true);
         const at = pose === undefined ? null : this._pose(where, pose), restore = this._keep(members);
