@@ -18,6 +18,7 @@ import { TrigonalForce }    from '../angle/TrigonalForce.js';
 import { PackedPairForce }   from '../pair/PackedPairForce.js';
 import { EwaldKernel }       from '../pair/EwaldKernel.js';
 import { FiniteFieldForce }  from '../fix/FiniteFieldForce.js';
+import { RestraintForce }    from '../fix/RestraintForce.js';
 import { ConstantPotential } from '../fix/ConstantPotential.js';
 import { registerPairStyle, registerFixStyle, registerBondStyle, registerAngleStyle, registerTrigonalStyle, positive, nonNegative } from './registry.js';
 import { positive as checkPositive, nonNegative as checkNonNegative } from '../utils/validate.js';
@@ -129,6 +130,24 @@ registerFixStyle('efield', {
     make({ field }, context) {
         if (!Number.isFinite(field)) throw new RangeError("createSystem fix 'efield': field must be finite");
         return (context.field = new FiniteFieldForce({ field }));
+    },
+});
+
+// Tethers to a point and distance restraints: entries [{ atom, point: { x, y }, k, r0, w }] and [{ atoms: [i, j], k, r0, w }]
+// with k in energy/length^2 and r0 and the point in length.
+registerFixStyle('restrain', {
+    keys: { entries: null },
+    make({ entries }, { sim }) {
+        if (!Array.isArray(entries)) throw new TypeError("createSystem fix 'restrain': entries must be an array");
+        const u = sim.units, length = v => (typeof v === 'number' ? u.toInternal('length', v) : v);
+        return new RestraintForce({
+            entries: entries.map(e => !e || typeof e !== 'object' ? e : {
+                ...e,
+                ...(typeof e.k === 'number' && { k: u.toInternal('energy/length^2', e.k) }),
+                ...(e.r0 !== undefined && { r0: length(e.r0) }),
+                ...(e.point && typeof e.point === 'object' && { point: { x: length(e.point.x), y: length(e.point.y) } }),
+            }),
+        });
     },
 });
 

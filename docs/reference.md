@@ -248,7 +248,11 @@ canvas.addEventListener('mousemove', e => mouse.setPosition(px, py));   // sim u
 
 #### Others
 
-`GravityForce({ gx, gy })`, `FiniteFieldForce` (a uniform field along x, as LAMMPS `fix efield`, which the long-range water slab uses for the potential difference; it takes each charge's x unwrapped through the image flags, `x + imageX * width`), and `ConstantPotential` and `KinematicSite`, described below. Each defines `potentialEnergy`, so `sim.energy()` includes it.
+`GravityForce({ gx, gy })`, `FiniteFieldForce` (a uniform field along x, as LAMMPS `fix efield`, which the long-range water slab uses for the potential difference; it takes each charge's x unwrapped through the image flags, `x + imageX * width`), `RestraintForce`, and `ConstantPotential` and `KinematicSite`, described below. Each defines `potentialEnergy`, so `sim.energy()` includes it.
+
+#### RestraintForce
+
+`RestraintForce({ entries })` holds atoms with harmonic restraints, `E = w (k/2) (r - r0)^2`, with the boundary's minimum image. An entry is a tether `{ atom, point: { x, y }, k, r0 = 0, w = 1 }` (the atom to a point of the box, as LAMMPS `fix spring tether`) or a distance restraint `{ atoms: [i, j], k, r0, w = 1 }` (as LAMMPS `fix restrain bond`). The class takes internal units (kcal/(mol Å²), Å); the `restrain` fix style in `createSystem` (`{ style: 'restrain', entries }`) takes the units style, `k` in energy/length². `restraint.set(index, { point, k, r0, w })` edits an entry and adds the energy change at fixed positions to the ledger, so `conserved` stays flat; inside an open topology transaction the transaction's energy commit takes it in and a rollback undoes the edit. A particle with a restraint cannot be removed.
 
 #### ConstantPotential
 

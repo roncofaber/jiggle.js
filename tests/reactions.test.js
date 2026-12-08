@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Simulation, PeriodicBoundary, ReflectiveBoundary, SlabBoundary, createRng } from '../src/index.js';
+import { Simulation, PeriodicBoundary, ReflectiveBoundary, SlabBoundary, RestraintForce, createRng, createSystem } from '../src/index.js';
 
 function box(boundary, seed) {
     const sim = new Simulation({ width: 40, height: 30, boundary, rng: createRng(seed) });
@@ -78,4 +78,67 @@ test('the neighbour query bounds its grid for a long thin box and r = 0', () => 
     for (let k = 0; k < 20; k++) sim.store.add({ x: k * 500, y: 5 });
     assert.equal(sim.query.within(0, 0).length, 0);
     assert.ok(sim.query._nx * sim.query._ny <= 1024 * 1024);
+});
+
+function restrained(boundary) {
+    const sim = new Simulation({ width: 20, height: 20, boundary, rng: createRng(5) });
+    for (const [x, y] of [[1, 1.5], [19, 2.2], [10, 10], [11.4, 10.7]]) sim.store.add({ x, y, mass: 12 });
+    const r = new RestraintForce({ entries: [
+        { atom: 0, point: { x: 19.4, y: 0.6 }, k: 3, r0: 0.5, w: 0.7 },
+        { atoms: [1, 3], k: 2, r0: 4, w: 1.3 },
+        { atoms: [2, 3], k: 5, r0: 1, w: 1 },
+    ] });
+    sim.addForce(r);
+    return { sim, r };
+}
+
+test('restraint forces are minus the energy gradient', () => {
+    for (const boundary of [new PeriodicBoundary(), new ReflectiveBoundary()]) {
+        const { sim } = restrained(boundary), s = sim.store, h = 1e-6;
+        s.fx.fill(0); s.fy.fill(0);
+        for (const f of sim.forces) f.apply(s, sim);
+        for (let i = 0; i < 4; i++) for (const [pos, force] of [[s.x, s.fx], [s.y, s.fy]]) {
+            const p = pos[i], f = force[i];
+            pos[i] = p + h; const up = sim._potentialEnergy();
+            pos[i] = p - h; const down = sim._potentialEnergy();
+            pos[i] = p;
+            assert.ok(Math.abs(f + (up - down) / (2 * h)) < 1e-6, `atom ${i}: force ${f}, gradient ${-(up - down) / (2 * h)}`);
+        }
+    }
+});
+
+test('moving a tether point is accounted, so conserved stays flat', () => {
+    const drift = move => {
+        const sim = createSystem({
+            box: { width: 30, height: 30 }, forceField: { Ar: { mass: 39.95, epsilon: 0.238, sigma: 3.4 } }, atoms: { Ar: 30 },
+            pair: { style: 'lj/cut', cutoff: 8 }, velocity: { temperature: 100 }, seed: 4, timestep: 1,
+            fixes: [{ style: 'restrain', entries: [{ atom: 0, point: { x: 5, y: 5 }, k: 0.5, r0: 0 }] }],
+        });
+        const r = sim.forces.find(f => f instanceof RestraintForce);
+        const c0 = sim.energy().conserved;
+        let worst = 0;
+        for (let n = 0; n < 100; n++) {
+            if (move) r.set(0, { point: { x: 5 + 0.1 * n, y: 5 + 0.05 * n }, k: 0.5 + 0.01 * n });
+            sim.step();
+            worst = Math.max(worst, Math.abs(sim.energy().conserved - c0));
+        }
+        return worst;
+    };
+    const base = drift(false), moved = drift(true);
+    assert.ok(moved < 2 * base + 1e-9, `conserved drifted ${moved} against ${base} without moving`);
+});
+
+test('a restraint edit inside a transaction is rolled back and committed with its energy', () => {
+    const { sim, r } = restrained(new PeriodicBoundary());
+    const u0 = sim._potentialEnergy(), c0 = sim.energy().conserved;
+    const tx = sim.topology.begin({ energy: true });
+    r.set(1, { k: 9, r0: 1, w: 0.2 });
+    r.set(0, { point: { x: 2, y: 3 } });
+    assert.ok(Math.abs(tx.dU() - (sim._potentialEnergy() - u0)) < 1e-12);
+    tx.rollback();
+    assert.equal(sim._potentialEnergy(), u0);
+    assert.deepEqual(r.entries[1], { k: 2, r0: 4, w: 1.3, i: 1, j: 3 });
+    sim.topology.edit(t => r.set(1, { w: 0 }), { energy: true });
+    assert.ok(Math.abs(sim.energy().conserved - c0) < 1e-12);
+    assert.throws(() => r.set(1, { point: { x: 1, y: 1 } }), /no point/);
 });

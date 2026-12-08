@@ -760,6 +760,12 @@ class Transaction {
         sim.topologyVersion++;
     }
 
+    // Runs fn when the transaction rolls back, after the commands made before it are undone; for state a force keeps (RestraintForce.set).
+    onRollback(fn) {
+        this._where('onRollback');
+        this._undo.push(fn);
+    }
+
     _noArguments(where, args) {
         if (args.length) throw new RangeError(`${where}: takes no arguments; ask for the energy change with begin({ energy: true }), then tx.dU() or tx.commit()`);
     }

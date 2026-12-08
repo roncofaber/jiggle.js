@@ -63,6 +63,7 @@ export { BerendsenThermostat } from './thermostat/BerendsenThermostat.js';
 export { AndersenThermostat } from './thermostat/AndersenThermostat.js';
 export { ConstantPotential }  from './fix/ConstantPotential.js';
 export { FiniteFieldForce }   from './fix/FiniteFieldForce.js';
+export { RestraintForce }     from './fix/RestraintForce.js';
 export { KinematicSite }      from './fix/KinematicSite.js';
 
 export { GravityForce }       from './fix/GravityForce.js';

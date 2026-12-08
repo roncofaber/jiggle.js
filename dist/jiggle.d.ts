@@ -1185,6 +1185,23 @@ export class FiniteFieldForce extends Force {
     potentialEnergy(store: ParticleStore, sim: Simulation): number;
 }
 
+/** A tether of an atom to a box point, E = w k/2 (r - r0)^2 (LAMMPS fix spring tether); r0 defaults to 0, w to 1. Internal units (kcal/(mol Å^2), Å). */
+export interface TetherEntry { atom: number; point: { x: number; y: number }; k: number; r0?: number; w?: number }
+/** A distance restraint between two atoms (LAMMPS fix restrain bond). */
+export interface DistanceRestraintEntry { atoms: [number, number]; k: number; r0: number; w?: number }
+
+/** Tethers and distance restraints with minimum images; sim.energy() includes their energy. */
+export class RestraintForce extends Force {
+    constructor(options?: { entries?: (TetherEntry | DistanceRestraintEntry)[] });
+    /** Each entry as stored: k, r0, w, atom indices i and j (j is -1 for a tether) and, for a tether, px and py. */
+    entries: { i: number; j: number; k: number; r0: number; w: number; px?: number; py?: number }[];
+    attach(sim: Simulation): void;
+    apply(store: ParticleStore, sim: Simulation): void;
+    potentialEnergy(store: ParticleStore, sim: Simulation): number;
+    /** Edits an entry (point only on a tether). The energy change at fixed positions goes to the ledger's topology term, unless a transaction is open: its energy commit takes it in and its rollback undoes the edit. Needs the force added to a simulation. */
+    set(index: number, changes: { point?: { x: number; y: number }; k?: number; r0?: number; w?: number }): void;
+}
+
 export interface PackedPairForceOptions {
     /** An EwaldKernel adds the exclusion correction for pairs within a molecule; a box periodic in x needs at least 5 cells across. */
     kernel: DSFKernel | EwaldKernel;
@@ -1291,6 +1308,8 @@ export interface TopologyTransaction {
     commit(): void;
     /** Undoes every command in reverse and restores the store fields they changed. */
     rollback(): void;
+    /** Runs fn when the transaction rolls back, after the edits made before it are undone; for state a force keeps, as RestraintForce.set. */
+    onRollback(fn: () => void): void;
 }
 
 /** A transaction begun with { energy: true }. */
