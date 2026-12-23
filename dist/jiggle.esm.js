@@ -5080,6 +5080,8 @@ class DSFKernel {
         this.table[tableSize] = 0;
         this.eTable[tableSize] = 0;
         this.probe = null;
+        // The limit of energy(r) - C / r at r = 0: a charge's interaction with itself beyond the bare Coulomb.
+        this.selfLimit = -coupling * (sp * alpha + this.Uc + this.Fc * cutoff);
     }
 
     energy(r) {
@@ -6072,6 +6074,7 @@ class EwaldKernel {
         this.n = tableSize;
         this.rMin = rMin;
         this.selfCoefficient = -coupling * alpha / SQRT_PI;
+        this.selfLimit = 2 * this.selfCoefficient;   // the limit of energy(r) - C / r at r = 0
         this.probe = null;
         const a = alpha, sp = 2 / SQRT_PI;
         const fPair = r => coupling * (erfc(a * r) / (r * r) + sp * a * Math.exp(-a * a * r * r) / r) / r;
@@ -6373,14 +6376,19 @@ const MODES = ['potential', 'charge', 'thermo'];
 // The arrays a solve leaves for the next one; the others are filled before each use.
 const STATE = ['volt', 'x', 'yL', 'yR', 'active', '_actA', '_mask', '_cholL', '_cholR'];
 
-// A_ii = e(selfRadius = 1 A) keeps A positive definite and sets the capacitance.
+// A_ii = e(selfRadius = 1 A) keeps A positive definite and sets the capacitance. With eta instead, the electrode charges
+// are Gaussians (eta^2/pi)^(3/2) exp(-eta^2 r^2), as LAMMPS fix electrode: A_ii gets their self energy sqrt(2/pi) eta C, and
+// the terms -C erfc(eta r)/r of an electrode charge with a point charge and -C erfc(eta r/sqrt(2))/r of two electrode charges
+// are added here (matrix, potential, forces and energy), so the Coulomb force keeps treating every charge as a point. The probe
+// sees the electrode charges as points.
 // Add before the Coulomb force: the charges it solves make that force the exact derivative of E = U_coul - sum q V.
 // Each solve finds the charges the electrolyte induces at zero potential (s = -A^-1 phi) and each electrode's response to
 // a unit potential (A^-1 1_L, A^-1 1_R); their sums form the 2 x 2 macro capacitance (as LAMMPS fix electrode), from which
 // mode 'potential' fixes the potential difference, 'charge' the charge Q on the left electrode (-Q on the right), and
 // 'thermo' moves Q as the thermo-potentiostat of Deissenbeck et al. (PRL 126, 136803, 2021), as LAMMPS fix electrode/thermo.
 // With a k-space solver (EwaldForce or PPPMForce, box periodic in x and y) the matrix is dense: A_ij is the full periodic
-// pair potential, its reciprocal part read from a table, and the electrolyte potential comes from the solver. With a
+// pair potential, its reciprocal part read from a table, and the electrolyte potential comes from the solver; a
+// SlabCorrection takes the images along x off both, which makes left and right two conductors as in a walled box. With a
 // FiniteFieldForce as well, the gold is one conductor (the halves meet through the x boundary): every site obeys
 // phi_i - E x_i = psi with x unwrapped by the image flags, the field E takes the place of psi_L - psi_R as the macro
 // variable (LAMMPS fix electrode ffield), and the potential difference is E times the box width. Mode 'charge' is
@@ -6388,8 +6396,8 @@ const STATE = ['volt', 'x', 'yL', 'yR', 'active', '_actA', '_mask', '_cholL', '_
 // geometry the total dipole M does not follow W Q), and holding M instead does not hold the electrode charge.
 class ConstantPotential extends Force {
     constructor({ coulomb, left, right, potential = 0, every = 1, tolerance = 1e-6,
-                  maxIterations = 200, selfRadius = 1.0, sites = 'surface', planeLeft, planeRight, invertEvery = 0,
-                  mode = 'potential', charge = 0, temperature = 300, thermoTau = 100, rng = createRng(), kspace = null, field = null }) {
+                  maxIterations = 200, selfRadius = null, eta = null, sites = 'surface', planeLeft, planeRight, invertEvery = 0,
+                  mode = 'potential', charge = 0, temperature = 300, thermoTau = 100, rng = createRng(), kspace = null, slab = null, field = null }) {
         super();
         if (!MODES.includes(mode)) throw new RangeError(`Unknown constant-potential mode: ${mode}`);
         if (!Number.isFinite(charge)) throw new RangeError('charge must be finite');
@@ -6398,16 +6406,29 @@ class ConstantPotential extends Force {
         if (!Number.isInteger(invertEvery) || invertEvery < 0) throw new RangeError('invertEvery must be a non-negative integer');
         if (!Number.isFinite(tolerance) || tolerance <= 0) throw new RangeError('tolerance must be finite and positive');
         if (!Number.isInteger(maxIterations) || maxIterations <= 0) throw new RangeError('maxIterations must be a positive integer');
-        if (!Number.isFinite(selfRadius) || selfRadius <= 0) throw new RangeError('selfRadius must be finite and positive');
+        if (eta !== null) {
+            if (selfRadius !== null) throw new RangeError('give eta or selfRadius, not both: each sets the self energy of the electrode charges');
+            if (!Number.isFinite(eta) || eta <= 0) throw new RangeError('eta must be finite and positive');
+            if (coulomb.selfLimit === undefined) throw new RangeError('eta needs a 1/r Coulomb kernel (DSFKernel or EwaldKernel)');
+            if (erfc(eta * coulomb.rc / Math.SQRT2) > 1e-5) throw new RangeError(`eta ${eta} makes the electrode charges too wide for the Coulomb cutoff ${coulomb.rc}: eta must be at least ${(4.42 / coulomb.rc).toPrecision(3)}`);
+        } else selfRadius ??= 1;
+        if (eta === null && (!Number.isFinite(selfRadius) || selfRadius <= 0)) throw new RangeError('selfRadius must be finite and positive');
         if (!['surface', 'all'].includes(sites)) throw new RangeError(`Unknown cpmSites: ${sites}`);
         if (!Number.isFinite(planeLeft) || !Number.isFinite(planeRight)) throw new RangeError('planeLeft and planeRight must be finite');
         if (field && !kspace) throw new RangeError('a finite field needs a k-space solver');
         if (kspace && kspace.kernel !== coulomb) throw new RangeError('kspace must use the same kernel as coulomb, or the solved charges do not match the forces');
+        if (slab && (!kspace || field)) throw new RangeError('slab needs a k-space solver and no finite field');
         if (field && mode === 'charge') throw new RangeError("mode 'charge' is not available under a finite field; use 'potential' or 'thermo'");
         this.coulomb       = coulomb;
         this.kspace        = kspace;
+        this.slab          = slab;
         this.field         = field;
         this.selfRadius    = selfRadius;
+        this.eta           = eta;
+        this._selfGauss    = eta === null ? 0 : Math.sqrt(2 / Math.PI) * eta * coulomb.C;
+        this._near         = eta === null ? null : new VerletList();
+        this._slot         = null;
+        this._nearMask     = null;
         this._diagLR       = 0;
         this._table        = null;
         this.mode          = mode;
@@ -6426,7 +6447,8 @@ class ConstantPotential extends Force {
         this.invertEvery   = invertEvery;
         this.tolerance     = tolerance;
         this.maxIterations = maxIterations;
-        this.diag          = coulomb.energy(selfRadius);
+        this.diag          = eta === null ? coulomb.energy(selfRadius) : this._selfGauss + coulomb.selfLimit;
+        if (eta !== null && !kspace && !(this.diag > 0)) throw new RangeError(`eta ${eta} is too small for this kernel: the self term of an electrode charge would be negative`);
         this.gold          = Int32Array.from([...left, ...right]);
         this.nLeft         = left.length;
         const n = this.gold.length;
@@ -6491,7 +6513,7 @@ class ConstantPotential extends Force {
 
     // Electrostatic energy of the electrode charges beyond the pair terms: self energy, and the work of the potentiostat
     // (-sum q V) at constant potential. Pair energy plus this is conserved when the charges are solved every step.
-    potentialEnergy(store) {
+    potentialEnergy(store, sim) {
         const { charge } = store;
         // The solver's energy already holds each charge's interaction with its own images, (1/2) madelung q^2.
         const diag = this.kspace ? this._diagLR - this.kspace.madelung : this.diag, volt = this.mode === 'potential' && !this.field;
@@ -6500,6 +6522,10 @@ class ConstantPotential extends Force {
             const q = charge[this.gold[a]];
             e += 0.5 * diag * q * q;
             if (volt) e -= q * this.volt[a];
+        }
+        if (this.eta !== null) {
+            const C = this.coulomb.C;
+            this._eachSmeared(store, sim, (i, j, a, b, dx, dy, r2, w) => { const r = Math.sqrt(r2); e -= C * charge[i] * charge[j] * erfc(w * r) / r; });
         }
         return e;
     }
@@ -6538,6 +6564,62 @@ class ConstantPotential extends Force {
         this._factorAge++;
         this._steps++;
         if (this._stale || ++this._since >= this.every) this.update(store, sim);
+        if (this.eta !== null) this._smearedForces(store, sim);
+    }
+
+    // Calls visit(i, j, a, b, dx, dy, r2, w) for each pair within the range of the Gaussian terms that has an active electrode
+    // atom; a and b are the atoms' places in active, -1 for others, and the pair's term is -C q_i q_j erfc(w r)/r.
+    _eachSmeared(store, sim, visit) {
+        const { x, y, charge, count } = store, { active, nActive, nLeft, eta, coulomb } = this, W = sim.width, H = sim.height;
+        const px = !!sim.boundary?.periodicX, py = !!sim.boundary?.periodicY;
+        if (!this._slot || this._slot.length < count) { this._slot = new Int32Array(charge.length); this._nearMask = new Uint8Array(charge.length); }
+        const slot = this._slot.fill(-1, 0, count), mask = this._nearMask.fill(0, 0, count);
+        // erfc(5) is 1.5e-12
+        const mixed = Math.min(coulomb.rc, 5 / eta), both = Math.min(coulomb.rc, 5 * Math.SQRT2 / eta);
+        const bands = [[Infinity, -Infinity], [Infinity, -Infinity]];
+        for (let a = 0; a < nActive; a++) {
+            const i = active[a], band = bands[this._actA[a] < nLeft ? 0 : 1];
+            slot[i] = a; mask[i] = 1;
+            band[0] = Math.min(band[0], x[i]); band[1] = Math.max(band[1], x[i]);
+        }
+        for (const [lo, hi] of bands) {
+            const mid = (lo + hi) / 2, reach = (hi - lo) / 2 + mixed;
+            if (!(reach > 0)) continue;
+            for (let j = 0; j < count; j++) {
+                if (charge[j] === 0) continue;
+                let d = x[j] - mid;
+                if (px) d -= W * Math.round(d / W);
+                if (Math.abs(d) < reach) mask[j] = 1;
+            }
+        }
+        const { n, order, start, partner } = this._near.update(store, sim, both, 0, mask), m2 = mixed * mixed;
+        for (let p = 0; p < n; p++) {
+            const i = order[p], a = slot[i];
+            for (let k = start[p]; k < start[p + 1]; k++) {
+                const j = partner[k], b = slot[j], pair = a >= 0 && b >= 0;
+                if (a < 0 && b < 0) continue;
+                let dx = x[i] - x[j], dy = y[i] - y[j];
+                if (px) dx -= W * Math.round(dx / W);
+                if (py) dy -= H * Math.round(dy / H);
+                const r2 = dx * dx + dy * dy;
+                if (r2 > 0 && (pair || r2 < m2)) visit(i, j, a, b, dx, dy, r2, pair ? eta / Math.SQRT2 : eta);
+            }
+        }
+    }
+
+    _smearedForces(store, sim) {
+        const { charge, fx, fy } = store, C = this.coulomb.C;
+        this._eachSmeared(store, sim, (i, j, a, b, dx, dy, r2, w) => {
+            const r = Math.sqrt(r2);
+            const f = -C * charge[i] * charge[j] * (erfc(w * r) / r + 2 * w / Math.sqrt(Math.PI) * Math.exp(-w * w * r2)) / r2;
+            fx[i] += f * dx; fy[i] += f * dy; fx[j] -= f * dx; fy[j] -= f * dy;
+        });
+    }
+
+    // The matrix term of two electrode charges at squared distance r2, beyond the kernel.
+    _smearedPair(r2) {
+        const r = Math.sqrt(r2);
+        return this.eta === null || r >= this.coulomb.rc ? 0 : -this.coulomb.C * erfc(this.eta * r / Math.SQRT2) / r;
     }
 
     update(store, sim, hold = false) {
@@ -6559,6 +6641,14 @@ class ConstantPotential extends Force {
         if (lr && !direct) { this.failures++; return; }
         if (!direct) this._assemble(store, sim);
         if (lr) this._electrolytePotentialLR(store, sim); else this._electrolytePotential(store, sim);
+        if (this.eta !== null) {
+            const { phi } = this, C = this.coulomb.C;
+            this._eachSmeared(store, sim, (i, j, a, b, dx, dy, r2, w) => {
+                if (a >= 0 && b >= 0) return;
+                const r = Math.sqrt(r2);
+                phi[a >= 0 ? a : b] -= C * charge[a >= 0 ? j : i] * erfc(w * r) / r;
+            });
+        }
         const { nLeft, _cx: cs, _cl: cl, _cr: cr, _b, _onesL, _onesR, phi, volt, _actA: actA } = this;
         let q0 = 0;
         for (let c = 0; c < m; c++) {
@@ -6674,6 +6764,7 @@ class ConstantPotential extends Force {
     onRemove(index, last) {
         const a = this.gold.indexOf(last);
         if (a >= 0) this.gold[a] = index;
+        for (let c = 0; c < this.nActive; c++) if (this.active[c] === last) this.active[c] = index;
         this._stale = true;
     }
 
@@ -6733,12 +6824,12 @@ class ConstantPotential extends Force {
             this._needFactor = true;
         }
         this.kspace.setup(sim, store);
-        this._diagLR = k.energy(this.selfRadius) + this._table.at(this.selfRadius, 0);
+        this._diagLR = this.eta === null ? k.energy(this.selfRadius) + this._table.at(this.selfRadius, 0) : this._selfGauss + this.kspace.madelung;
     }
 
     // Lower triangle of the dense matrix: real space at the minimum image plus the tabulated reciprocal part.
     _fillDense(L, store, sim, m) {
-        const { x, y } = store, { active, coulomb, _table: table, _diagLR: diag } = this;
+        const { x, y } = store, { active, coulomb, slab, _table: table, _diagLR: diag } = this;
         const W = sim.width, H = sim.height, rc2 = coulomb.rc2;
         for (let a = 0; a < m; a++) {
             const i = active[a], xi = x[i], yi = y[i];
@@ -6748,7 +6839,7 @@ class ConstantPotential extends Force {
                 let dx = xi - x[j], dy = yi - y[j];
                 dx -= W * Math.round(dx / W); dy -= H * Math.round(dy / H);
                 const r2 = dx * dx + dy * dy;
-                L[b * m + a] = (r2 < rc2 ? coulomb.energy(Math.sqrt(r2)) : 0) + table.at(dx, dy);
+                L[b * m + a] = (r2 < rc2 ? coulomb.energy(Math.sqrt(r2)) + this._smearedPair(r2) : 0) + table.at(dx, dy) + (slab ? slab.pair(xi - x[j], sim) : 0);
             }
         }
     }
@@ -6801,6 +6892,7 @@ class ConstantPotential extends Force {
             phi[a] = v;
         }
         this.kspace.potentialAt(store, sim, active.subarray(0, nActive), phiK, isGold);
+        if (this.slab) this.slab.addPotentialAt(store, sim, active.subarray(0, nActive), phiK, isGold);
         for (let a = 0; a < nActive; a++) phi[a] += phiK[a];
     }
 
@@ -6881,7 +6973,7 @@ class ConstantPotential extends Force {
                 let dy = yi - y[j];
                 if (wrap) dy -= H * Math.round(dy / H);
                 const d2 = dx * dx + dy * dy;
-                if (d2 < rc2) { cols[nnz] = b; vals[nnz++] = coulomb.energyR2(d2); }
+                if (d2 < rc2) { cols[nnz] = b; vals[nnz++] = coulomb.energyR2(d2) + this._smearedPair(d2); }
             }
         }
         _rowStart[n] = nnz;
@@ -7092,19 +7184,20 @@ registerPairStyle('lj/sf/coul/long', {
 // kernel and, when present, the kspace solver and the efield fix. createSystem puts it first among the forces.
 registerFixStyle('electrode/conp', {
     keys: {
-        left: null, right: null, potential: 'energy/charge', mode: null, charge: 'charge', sites: null, every: null, selfRadius: 'length',
+        left: null, right: null, potential: 'energy/charge', mode: null, charge: 'charge', sites: null, every: null, selfRadius: 'length', eta: 'inverseLength',
         invertEvery: null, planeLeft: 'length', planeRight: 'length', temperature: 'temperature', thermoTau: 'time',
     },
-    make({ left, right, planeLeft, planeRight, ...rest }, { sim, rng, coulomb, kspace, field }) {
+    make({ left, right, planeLeft, planeRight, ...rest }, { sim, rng, coulomb, kspace, slab, field }) {
         if (!coulomb) throw new RangeError("createSystem fix 'electrode/conp': needs a pair style with Coulomb");
-        if (kspace && !field) throw new RangeError("createSystem fix 'electrode/conp': with kspace it needs the efield fix, which sets the potential drop across the periodic x boundary; without it the electrodes also face each other across that boundary");
         const indices = name => {
             const g = sim.groups.get(name);
             if (!g) throw new RangeError(`createSystem fix 'electrode/conp': unknown group '${name}'`);
             return g.indices;
         };
+        if (kspace && !field && !slab) throw new RangeError("createSystem fix 'electrode/conp': with kspace it needs the efield fix, which sets the potential drop across the periodic x boundary, or kspace slab: true with a vacuum gap at that boundary, which makes the electrodes two conductors");
+        if (field && slab) throw new RangeError("createSystem fix 'electrode/conp': the efield fix and kspace slab: true exclude each other");
         if (planeLeft === undefined || planeRight === undefined) throw new RangeError("createSystem fix 'electrode/conp': needs planeLeft and planeRight");
-        return new ConstantPotential({ ...rest, coulomb, left: indices(left), right: indices(right), planeLeft, planeRight, kspace, field, rng });
+        return new ConstantPotential({ ...rest, coulomb, left: indices(left), right: indices(right), planeLeft, planeRight, kspace, slab, field, rng });
     },
 });
 
@@ -7494,6 +7587,145 @@ class GroupRecenter extends Constraint {
         if (!this.x0) this._init(store);
         const [dx, dy] = this._measure(store, sim);
         return Math.hypot(dx, dy);
+    }
+}
+
+const TOLERANCE = 1e-10, MAX_REACH = 0.45, STEP = 0.025;
+
+// ln(sin(pi d) / (pi d))
+const logSinc = d => { const s = Math.PI * d; return Math.abs(s) < 1e-4 ? -s * s / 6 : Math.log(Math.sin(s) / s); };
+
+// Coefficients C_ab of logSinc(r (v - w)) = sum C_ab T_a(v) T_b(w) for v and w in [-1, 1]. The nearest singularity, one box
+// away, sets how many Chebyshev polynomials the tolerance takes: about 30 where the charges fill 90% of the box.
+function expansion(r) {
+    const z = (1 - r) / r, n = Math.ceil(-Math.log(TOLERANCE) / Math.log(z + Math.sqrt(z * z - 1))) + 1;
+    const T = (a, k) => Math.cos(Math.PI * a * (k + 0.5) / n), node = Float64Array.from({ length: n }, (_, k) => T(1, k));
+    const values = new Float64Array(n * n), half = new Float64Array(n * n), C = new Float64Array(n * n);
+    for (let k = 0; k < n; k++) for (let l = 0; l < n; l++) values[k * n + l] = logSinc(r * (node[k] - node[l]));
+    for (const [from, to] of [[values, half], [half, C]]) {
+        for (let a = 0; a < n; a++) for (let l = 0; l < n; l++) {
+            let s = 0;
+            for (let k = 0; k < n; k++) s += T(a, k) * from[k * n + l];
+            to[l * n + a] = s * (a ? 2 : 1) / n;
+        }
+    }
+    return { n, C };
+}
+
+// Takes the periodic images along x off an Ewald or PPPM sum, for a slab with a vacuum gap at the x boundary (the purpose of
+// LAMMPS kspace_modify slab, for charges in a plane). Averaged over y, a charge of the lattice has the potential
+// -(2 C / H) ln|sin(pi x / W)| and a row of charges along y alone -(2 C / H) ln|x|, so each pair gets the difference
+// (2 C / H) ln(sin(pi x / W) / (pi x / W)), summed over all pairs through its Chebyshev expansion. What is left of the
+// images varies along y and falls as exp(-2 pi gap / H).
+class SlabCorrection extends Force {
+    constructor({ kernel }) {
+        super();
+        this.kernel = kernel;
+        this._reach = 0;
+        this._n = 0;
+        this._C = null;
+        this._sum = null;
+        this._value = null;
+        this._slope = null;
+        this._v = null;
+        this._q = null;
+        this._f = null;
+    }
+
+    // The correction of a pair of unit charges dx apart.
+    pair(dx, sim) { return 2 * this.kernel.C / sim.height * logSinc(dx / sim.width); }
+
+    // The potential of the charges not skipped, and its derivative, as Chebyshev series over the part of the box they fill.
+    _build(store, sim, skip = null) {
+        const { x, charge, count } = store, W = sim.width, p = this.kernel.probe, probed = p && p.q;
+        let far = 0;
+        for (let i = 0; i < count; i++) {
+            if (charge[i] === 0 && !skip?.[i]) continue;
+            const u = Math.abs(x[i] / W - Math.floor(x[i] / W) - 0.5);
+            if (u > far) far = u;
+        }
+        if (probed) far = Math.max(far, Math.abs(p.x / W - Math.floor(p.x / W) - 0.5));
+        if (far > MAX_REACH) throw new RangeError(`SlabCorrection: the charges span ${(200 * far).toFixed(0)}% of the box width; leave a vacuum gap of at least 10% at the x boundary`);
+        const reach = Math.max(STEP, Math.ceil(far / STEP - 1e-9) * STEP);
+        if (reach !== this._reach) {
+            ({ n: this._n, C: this._C } = expansion(reach));
+            this._reach = reach;
+            for (const k of ['_sum', '_value', '_slope']) this[k] = new Float64Array(this._n + 2);
+        }
+        const { _n: n, _C: C, _sum: sum, _value: value, _slope: slope } = this;
+        sum.fill(0);
+        // Four charges at a time: each recurrence waits on its last step, so four run in about the time of one.
+        const v = this._places(count + 4), q = this._q;
+        let m = 0;
+        for (let i = 0; i < count; i++) if (charge[i] !== 0 && !skip?.[i]) { q[m] = charge[i]; v[m++] = (x[i] / W - Math.floor(x[i] / W) - 0.5) / reach; }
+        if (probed) { q[m] = p.q; v[m++] = (p.x / W - Math.floor(p.x / W) - 0.5) / reach; }
+        while (m % 4) { q[m] = 0; v[m++] = 0; }
+        for (let i = 0; i < m; i += 4) {
+            const v0 = 2 * v[i], v1 = 2 * v[i + 1], v2 = 2 * v[i + 2], v3 = 2 * v[i + 3];
+            let a0 = q[i], a1 = q[i + 1], a2 = q[i + 2], a3 = q[i + 3], b0 = a0 * v0 / 2, b1 = a1 * v1 / 2, b2 = a2 * v2 / 2, b3 = a3 * v3 / 2;
+            for (let k = 0; k < n; k++) {
+                sum[k] += a0 + a1 + a2 + a3;
+                const c0 = v0 * b0 - a0, c1 = v1 * b1 - a1, c2 = v2 * b2 - a2, c3 = v3 * b3 - a3;
+                a0 = b0; b0 = c0; a1 = b1; b1 = c1; a2 = b2; b2 = c2; a3 = b3; b3 = c3;
+            }
+        }
+        const K = 2 * this.kernel.C / sim.height;
+        for (let a = 0; a < n; a++) {
+            let s = 0;
+            for (let b = 0; b < n; b++) s += C[a * n + b] * sum[b];
+            value[a] = K * s;
+        }
+        slope.fill(0);
+        for (let a = n - 1; a > 0; a--) slope[a - 1] = slope[a + 1] + 2 * a * value[a];
+        slope[0] /= 2;
+        for (let a = 0; a < n; a++) slope[a] /= reach * W;
+    }
+
+    _places(n) {
+        if (!this._v || this._v.length < n) for (const k of ['_v', '_q', '_f']) this[k] = new Float64Array(n + 64);
+        return this._v;
+    }
+
+    // Clenshaw's sum of a series at x.
+    _at(series, x, W) {
+        const v = (x / W - Math.floor(x / W) - 0.5) / this._reach, v2 = 2 * v;
+        let a = 0, b = 0;
+        for (let k = this._n - 1; k > 0; k--) { const c = v2 * a - b + series[k]; b = a; a = c; }
+        return v * a - b + series[0];
+    }
+
+    apply(store, sim) {
+        this._build(store, sim);
+        const { fx, charge, count } = store, W = sim.width, p = this.kernel.probe, { _v: v, _f: f, _slope: s, _n: n } = this;
+        let m = 0;
+        for (let i = 0; i < count; i++) if (charge[i] !== 0) m++;
+        // The build left the charges' places in v, in this order.
+        for (let i = 0; i < m; i += 4) {
+            const v0 = 2 * v[i], v1 = 2 * v[i + 1], v2 = 2 * v[i + 2], v3 = 2 * v[i + 3];
+            let a0 = 0, a1 = 0, a2 = 0, a3 = 0, b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+            for (let k = n - 1; k > 0; k--) {
+                const sk = s[k], c0 = v0 * a0 - b0 + sk, c1 = v1 * a1 - b1 + sk, c2 = v2 * a2 - b2 + sk, c3 = v3 * a3 - b3 + sk;
+                b0 = a0; a0 = c0; b1 = a1; a1 = c1; b2 = a2; a2 = c2; b3 = a3; a3 = c3;
+            }
+            f[i] = v0 * a0 / 2 - b0 + s[0]; f[i + 1] = v1 * a1 / 2 - b1 + s[0]; f[i + 2] = v2 * a2 / 2 - b2 + s[0]; f[i + 3] = v3 * a3 / 2 - b3 + s[0];
+        }
+        m = 0;
+        for (let i = 0; i < count; i++) if (charge[i] !== 0) fx[i] -= charge[i] * f[m++];
+        if (p && p.q) p.fx = (p.fx ?? 0) - p.q * this._at(this._slope, p.x, W);
+    }
+
+    potentialEnergy(store, sim) {
+        this._build(store, sim);
+        const { x, charge, count } = store, W = sim.width, p = this.kernel.probe;
+        let e = p && p.q ? p.q * this._at(this._value, p.x, W) : 0;
+        for (let i = 0; i < count; i++) if (charge[i] !== 0) e += charge[i] * this._at(this._value, x[i], W);
+        return 0.5 * e;
+    }
+
+    // The potential of the charges not skipped, added to out at the sites.
+    addPotentialAt(store, sim, sites, out, skip) {
+        this._build(store, sim, skip);
+        for (let a = 0; a < sites.length; a++) out[a] += this._at(this._value, store.x[sites[a]], sim.width);
     }
 }
 
@@ -8192,9 +8424,10 @@ function createSystem(input = {}) {
 
     const { species, pairs } = readForceField(forceField, pairSpec?.species ?? {});
     if (kspace !== undefined) {
-        if (!isObj(kspace)) throw new RangeError("createSystem: kspace must be { style: 'ewald' | 'pppm', accuracy?, order?, mesh? }");
-        rejectUnknown('createSystem kspace', kspace, ['style', 'accuracy', 'order', 'mesh']);
+        if (!isObj(kspace)) throw new RangeError("createSystem: kspace must be { style: 'ewald' | 'pppm', accuracy?, order?, mesh?, slab? }");
+        rejectUnknown('createSystem kspace', kspace, ['style', 'accuracy', 'order', 'mesh', 'slab']);
         if (!KSPACE_STYLES.includes(kspace.style)) throw new RangeError(`createSystem: unknown kspace style '${kspace.style}'; known: ${KSPACE_STYLES.join(', ')}`);
+        if (kspace.slab !== undefined && typeof kspace.slab !== 'boolean') throw new RangeError('createSystem: kspace slab must be true or false');
     }
     if (kspace && !pairSpec?.longRange) throw new RangeError(`createSystem: kspace needs a coul/long pair style, not '${pair?.style}'`);
     if (pairSpec?.longRange && !kspace) throw new RangeError(`createSystem: pair style '${pair.style}' needs kspace { style: 'ewald' | 'pppm' }`);
@@ -8223,7 +8456,7 @@ function createSystem(input = {}) {
     }
 
     // Fixes that change the topology (freeze) come before the pair style, which reads them; the rest after the forces.
-    const build = { rng, frozen: new Uint8Array(sim.store.count), kspaceInput: kspace ?? null, kspace: null, field: null, coulomb: null, coupling: COULOMB_K / dielectric };
+    const build = { rng, frozen: new Uint8Array(sim.store.count), kspaceInput: kspace ?? null, kspace: null, slab: null, field: null, coulomb: null, coupling: COULOMB_K / dielectric };
     const fixSpecs = fixes.map(readFix);
     const makeFix = ({ spec, style, params }) => {
         const part = spec.make(params, Object.assign(build, { sim, style }));
@@ -8256,6 +8489,7 @@ function createSystem(input = {}) {
             ? new EwaldForce({ kernel: build.coulomb, accuracy })
             : new PPPMForce({ kernel: build.coulomb, accuracy, ...(order !== undefined && { order }), ...(mesh !== undefined && { mesh }) });
         sim.addForce(build.kspace);
+        if (kspace.slab) sim.addForce(build.slab = new SlabCorrection({ kernel: build.coulomb }));
     }
     const top = sim.topology;
     for (const [kind, t] of Object.entries(terms)) {
@@ -9840,7 +10074,7 @@ const WATER_SLAB_FF = {
 // Completes a slab's potential profile under a quasi-2D Ewald sum, in place: phi holds the real-space part convolved
 // periodically; this adds the y-averaged reciprocal part (its k_y = 0 terms), subtracts the mean field E times x, and
 // offsets phi so the bins wholly inside [lo, hi] and inside its mirror [width - hi, width - lo] centre on zero.
-function longRangeProfile(phi, charge, { kernel, field, width, height, bin, lo, hi }) {
+function longRangeProfile(phi, charge, { kernel, field, width, height, bin, lo, hi, slab = null }) {
     const nb = charge.length;
     const kmax = 2 * kernel.alpha * Math.sqrt(-Math.log(1e-12)), area = width * height;
     for (let m = 1; m * 2 * Math.PI / width <= kmax; m++) {
@@ -9849,6 +10083,9 @@ function longRangeProfile(phi, charge, { kernel, field, width, height, bin, lo, 
         let cr = 0, ci = 0;
         for (let j = 0; j < nb; j++) { const xj = (j + 0.5) * bin; cr += charge[j] * Math.cos(kx * xj); ci += charge[j] * Math.sin(kx * xj); }
         for (let i = 0; i < nb; i++) { const xi = (i + 0.5) * bin; phi[i] += w * (cr * Math.cos(kx * xi) + ci * Math.sin(kx * xi)); }
+    }
+    if (slab) {
+        for (let i = 0; i < nb; i++) for (let j = 0; j < nb; j++) if (charge[j] !== 0 && i !== j) phi[i] += charge[j] * slab((i - j) * bin);
     }
     let left = 0, nl = 0, right = 0, nr = 0;
     for (let i = 0; i < nb; i++) {
@@ -9949,6 +10186,7 @@ function validateStart(start, p) {
     for (const k of ['latticeA', 'auLayers']) {
         if (start[k] !== p[k]) throw new RangeError(`start was built with ${k} ${start[k]}, not ${p[k]}`);
     }
+    if ((start.vacuum ?? 0) !== p.vacuum) throw new RangeError(`start was built with vacuum ${start.vacuum ?? 0}, not ${p.vacuum}`);
     for (const k of ['Na', 'Cl', 'O']) {
         if (start.charges?.[k] !== p.charges[k]) throw new RangeError(`start was built with ${k} charge ${start.charges?.[k]}, not ${p.charges[k]}`);
     }
@@ -10014,7 +10252,7 @@ function cropStart(start, { width, height, xMin, xMax, gold, pairSigma, ljIndex 
     return { waterPos, ionList };
 }
 
-function exportStart({ width, height, latticeA, auLayers, charges, forceField, electrodeMode, water, store, ionFrom, ionCount }) {
+function exportStart({ width, height, latticeA, auLayers, vacuum, charges, forceField, electrodeMode, water, store, ionFrom, ionCount }) {
     const round = v => Math.round(v * 1000) / 1000;
     const { x: bx, y: by, theta: th, count: nW } = water;
     const { x, y } = store;
@@ -10024,7 +10262,7 @@ function exportStart({ width, height, latticeA, auLayers, charges, forceField, e
         waterList.push(round(bx[b]), roundY(by[b]), round(((th[b] % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI)));
     }
     for (let i = ionFrom; i < ionFrom + ionCount; i++) { ionSpecies.push(store.species[i]); ions.push(round(x[i]), roundY(y[i])); }
-    return { version: STATE_VERSION, width, height, latticeA, auLayers, charges, forceField: structuredClone(forceField), electrodeMode, water: waterList, ions, ionSpecies };
+    return { version: STATE_VERSION, width, height, latticeA, auLayers, ...(vacuum && { vacuum }), charges, forceField: structuredClone(forceField), electrodeMode, water: waterList, ions, ionSpecies };
 }
 
 // Electrode code shared by the slab scenes (createWaterSlab, createElectrodeSlab): force-field checks, gold layers,
@@ -10170,7 +10408,7 @@ const WATER_SLAB_OPTIONS = [
     'width', 'height', 'dt', 'temperature', 'thermostat', 'tau', 'gamma', 'ionGamma', 'maxSpeed', 'waterDensity', 'pairsPerWater',
     'forceField', 'coulomb', 'accuracy', 'pppmOrder', 'pppmMesh', 'coulombCutoff', 'coulombAlpha', 'ljCutoff', 'skin', 'shellEvery',
     'thermostatEvery', 'auLayers', 'latticeA', 'electrodeMode', 'charge', 'chargeMode', 'potential', 'electrodeCharge', 'thermoTau',
-    'cpmEvery', 'cpmSites', 'cpmInvertEvery', 'ionBin', 'waterBin', 'window', 'selfRadius', 'cursorSigma', 'cursorEpsilon',
+    'cpmEvery', 'cpmSites', 'cpmInvertEvery', 'ionBin', 'waterBin', 'window', 'selfRadius', 'eta', 'vacuum', 'cursorSigma', 'cursorEpsilon',
     'cursorCharge', 'cursorCutoff', 'cursorGrowSteps', 'start', 'healSteps', 'seed', 'region',
 ];
 const THERMOSTATS = ['csvr', 'langevin', 'csvr/regional', 'nose-hoover'];
@@ -10210,7 +10448,7 @@ function resolveOptions({
     electrodeMode = 'anchored', charge = 0.5,
     chargeMode = 'potential', potential = 0, electrodeCharge = 0, thermoTau = 100, cpmEvery = 1, cpmSites = 'surface', cpmInvertEvery = 0,
     ionBin = 1.0, waterBin = 0.5, window = 900,
-    selfRadius = 1.0,
+    selfRadius = null, eta = null, vacuum = 0,
     cursorSigma = 4.0, cursorEpsilon = 3.0, cursorCharge = 1, cursorCutoff = 8, cursorGrowSteps = 40,
     start = null, healSteps = null, seed, region = 20,
     ...rest
@@ -10235,7 +10473,11 @@ function resolveOptions({
     checkElectrodeOptions({ auLayers, electrodeMode, charge, chargeMode, chargeModes: ['uniform', 'potential', 'charge', 'thermo'], potential, cpmEvery, cpmSites });
     oneOf('coulomb solver', coulombKind, ['dsf', 'ewald', 'pppm']);
     const longRange = coulombKind !== 'dsf';
-    if (longRange && !['potential', 'thermo'].includes(chargeMode)) throw new RangeError("a long-range coulomb needs chargeMode 'potential' or 'thermo' (the voltage is a finite field)");
+    nonNegative$1('vacuum', vacuum);
+    if (vacuum && !longRange) throw new RangeError("vacuum needs a long-range coulomb: with 'dsf' the box is walled in x");
+    if (vacuum && vacuum < coulombCutoff) throw new RangeError('vacuum must be at least coulombCutoff');
+    if (longRange && chargeMode === 'uniform') throw new RangeError("a long-range coulomb needs chargeMode 'potential', 'thermo' or, with vacuum, 'charge'");
+    if (longRange && !vacuum && chargeMode === 'charge') throw new RangeError("chargeMode 'charge' with a long-range coulomb needs vacuum, a gap that makes the electrodes two conductors");
     finite$2('electrodeCharge', electrodeCharge);
     positive$2('thermoTau', thermoTau);
     finite$2('cursorCharge', cursorCharge);
@@ -10247,7 +10489,7 @@ function resolveOptions({
     });
     const pairSigma = (a, b) => ljPairs.find(p => (p.types[0] === a && p.types[1] === b) || (p.types[0] === b && p.types[1] === a))?.sigma
         ?? 0.5 * (LJ_TYPES[a].sigma + LJ_TYPES[b].sigma);
-    if (start) validateStart(start, { width, height, latticeA, auLayers, charges, forceField: ff });
+    if (start) validateStart(start, { width, height, latticeA, auLayers, vacuum, charges, forceField: ff });
     if (height < 3 * (Math.max(coulombCutoff, ljCutoff) + skin)) {
         throw new RangeError('height must be at least 3 times (largest cutoff + skin)');
     }
@@ -10260,7 +10502,7 @@ function resolveOptions({
     return {
         width, height, dt, temperature, thermostatKind, tau, gamma, ionGamma, maxSpeed, waterDensity, pairsPerWater, coulombKind, accuracy,
         pppmOrder, pppmMesh, coulombCutoff, coulombAlpha, ljCutoff, skin, shellEvery, thermostatEvery, auLayers, latticeA, electrodeMode,
-        charge, chargeMode, potential, electrodeCharge, thermoTau, cpmEvery, cpmSites, cpmInvertEvery, ionBin, waterBin, window, selfRadius,
+        charge, chargeMode, potential, electrodeCharge, thermoTau, cpmEvery, cpmSites, cpmInvertEvery, ionBin, waterBin, window, selfRadius, eta, vacuum,
         cursorSigma, cursorEpsilon, cursorCharge, cursorCutoff, cursorGrowSteps, start, healSteps, seed, region,
         ff, LJ_TYPES, charges, custom, longRange, pairSigma,
     };
@@ -10278,7 +10520,8 @@ function waterSlabInput(options) {
     // The two electrodes are halves of one slab of 2 * auLayers layers that continues through the
     // x boundary, in ABAB stacking, so the back layers face each other across the relaxed central gap.
     const { gaps } = relaxGoldSlab({ auLayers: 2 * auLayers, ljCutoff, spacing: ySp, gold: ff.Au });
-    const layerX = [gaps[auLayers - 1] / 2];
+    // With vacuum they are two electrodes, each half the gap further in.
+    const layerX = [(gaps[auLayers - 1] + o.vacuum) / 2], finiteField = longRange && !o.vacuum;
     for (let k = 0; k < auLayers - 1; k++) layerX.push(layerX[k] + gaps[auLayers + k]);
     const surfGap = gaps[2 * auLayers - 2];
     const surfXL = layerX[auLayers - 1], surfXR = width - surfXL;
@@ -10293,7 +10536,7 @@ function waterSlabInput(options) {
     const nAu = atoms.length;
     // The left gold half sits one box width on (image flag 1), so the field's sawtooth lies inside the gold; image
     // flags then keep every charge's x unwrapped and the field energy continuous.
-    if (longRange) for (const i of electrodes.left) atoms[i].ix = 1;
+    if (finiteField) for (const i of electrodes.left) atoms[i].ix = 1;
     if (chargeMode === 'uniform') {
         for (const i of surfL) atoms[i].q = o.charge;
         for (const i of surfR) atoms[i].q = -o.charge;
@@ -10329,11 +10572,11 @@ function waterSlabInput(options) {
     if (electrodeMode !== 'recenter') fixes.push({ style: 'freeze', group: electrodeMode === 'frozen' ? 'gold' : 'back' });
     const constraints = electrodeMode === 'recenter' ? [{ style: 'recenter', group: 'left' }, { style: 'recenter', group: 'right' }] : [];
     if (!o.custom) fixes.push(...thermostatFixes(o.thermostatKind, o));
-    if (longRange) fixes.push({ style: 'efield', field: 0 });
+    if (finiteField) fixes.push({ style: 'efield', field: 0 });
     const meanX = list => list.reduce((s, i) => s + atoms[i].x, 0) / list.length;
     if (chargeMode !== 'uniform') fixes.push({
         style: 'electrode/conp', left: 'left', right: 'right', potential: o.potential, mode: chargeMode, charge: o.electrodeCharge,
-        sites: o.cpmSites, every: o.cpmEvery, selfRadius: o.selfRadius, invertEvery: o.cpmInvertEvery, temperature: o.temperature, thermoTau: o.thermoTau,
+        sites: o.cpmSites, every: o.cpmEvery, ...(o.eta !== null ? { eta: o.eta } : {}), ...(o.selfRadius !== null ? { selfRadius: o.selfRadius } : {}), invertEvery: o.cpmInvertEvery, temperature: o.temperature, thermoTau: o.thermoTau,
         planeLeft: surfXL - surfGap / 2 - meanX(electrodes.left), planeRight: surfXR + surfGap / 2 - meanX(electrodes.right),
     });
 
@@ -10352,7 +10595,7 @@ function waterSlabInput(options) {
         atoms, groups, fixes, constraints,
         rigid: { templates: { water: [{ species: 'O', dx: 0, dy: 0 }, { species: 'H', dx: hx, dy: hy }, { species: 'H', dx: hx, dy: -hy }] }, molecules },
         pair: longRange ? { style: 'lj/sf/coul/long', ...pair } : { style: 'lj/sf/coul/dsf', ...pair, alpha: o.coulombAlpha },
-        ...(longRange && { kspace: { style: o.coulombKind, accuracy: o.accuracy, ...(o.coulombKind === 'pppm' && { order: o.pppmOrder, ...(o.pppmMesh !== null && { mesh: o.pppmMesh }) }) } }),
+        ...(longRange && { kspace: { style: o.coulombKind, accuracy: o.accuracy, ...(o.vacuum && { slab: true }), ...(o.coulombKind === 'pppm' && { order: o.pppmOrder, ...(o.pppmMesh !== null && { mesh: o.pppmMesh }) }) } }),
         neighbor: { skin: o.skin },
         limit: { speed: o.maxSpeed, omega: 0.3 },
     };
@@ -10373,7 +10616,7 @@ function createWaterSlab(options) {
     const sim = createSystem(input);
     const store = sim.store, rng = sim.rng, builtCharge = Float64Array.from(store.charge.subarray(0, store.count));
     const find = (...types) => sim.forces.find(f => types.some(T => f instanceof T)) ?? null;
-    const pairs = find(PackedPairForce), cpm = find(ConstantPotential), kspace = find(EwaldForce, PPPMForce), field = find(FiniteFieldForce);
+    const pairs = find(PackedPairForce), cpm = find(ConstantPotential), kspace = find(EwaldForce, PPPMForce), field = find(FiniteFieldForce), slab = find(SlabCorrection);
     const coulomb = pairs.k;
     // Every gold atom stays in the Coulomb lists: setCharge charges the surface after the lists are built.
     for (let i = 0; i < nAu; i++) pairs.alwaysCharged[i] = 1;
@@ -10519,10 +10762,10 @@ function createWaterSlab(options) {
     // Pair energy, the electrode self and potentiostat terms, and the cursor's interaction with every site.
     const potentialEnergy = () => {
         const e = pairs.potentialEnergy(store, sim);
-        let u = e.coulomb + e.lj + (cpm ? cpm.potentialEnergy(store) : 0) + site.potentialEnergy(store, sim);
+        let u = e.coulomb + e.lj + (cpm ? cpm.potentialEnergy(store, sim) : 0) + site.potentialEnergy(store, sim);
         if (kspace) {
             const k = kspace.potentialEnergy(store, sim);
-            u += k.reciprocal + k.self + k.background + field.potentialEnergy(store, sim);
+            u += k.reciprocal + k.self + k.background + (field ? field.potentialEnergy(store, sim) : 0) + (slab ? slab.potentialEnergy(store, sim) : 0);
         }
         return u;
     };
@@ -10575,7 +10818,7 @@ function createWaterSlab(options) {
     }
 
     const exportState = () => exportStart({
-        width, height, latticeA, auLayers, charges, forceField: ff, electrodeMode, water: body, store, ionFrom: nAu, ionCount: nIon,
+        width, height, latticeA, auLayers, vacuum: layout.options.vacuum, charges, forceField: ff, electrodeMode, water: body, store, ionFrom: nAu, ionCount: nIon,
     });
 
     return {
@@ -10635,7 +10878,7 @@ function createWaterSlab(options) {
         // Mean electrostatic potential across x over the sampling window, averaged over y, in kcal/(mol e) per
         // charge-profile bin; it is the model's own DSF potential, so it is exact up to the binning.
         // Under a long-range solver: the real-space part convolved periodically, plus the y-averaged reciprocal part
-        // (its k_y = 0 terms), minus the mean field times x, offset so the gold halves read about +dV/2 and -dV/2.
+        // (its k_y = 0 terms), minus the mean field times x, offset so the gold halves read about +dV/2 and -dV/2; with vacuum, less the images along x.
         potentialProfile() {
             potentialTable ??= yAveragedKernel(coulomb, { bin: waterBin, height });
             const q = profiles.charge.mean('q');
@@ -10644,11 +10887,11 @@ function createWaterSlab(options) {
             const n = Math.min(chargeSampled, window);
             let E = 0;
             for (let k = 0; k < n; k++) E += fieldSamples[k];
-            E = n ? E / n : field.field;
+            E = n ? E / n : field?.field ?? 0;
             // Gauge: bins wholly inside the gold between its back two layers (clear of the charged surface plane),
             // centred on zero between the halves.
             const [lo, hi] = auLayers > 1 ? [layerX[0], layerX[1]] : [0, surfXL];
-            return longRangeProfile(phi, q, { kernel: coulomb, field: E, width, height, bin: waterBin, lo, hi });
+            return longRangeProfile(phi, q, { kernel: coulomb, field: E, width, height, bin: waterBin, lo, hi, slab: slab && (dx => slab.pair(dx, sim)) });
         },
         // Differential capacitance var(Q)/kT of the left electrode over the sampling window, in e^2/(kcal/mol),
         // the units of cpm.vacuumCapacitance; null where the charge does not fluctuate at fixed potential.
@@ -12967,4 +13210,4 @@ function mount(canvas, {
     };
 }
 
-export { AU_ION_2D, AU_ION_3D, AbsorbingBoundary, AndersenThermostat, AtomSet, AttractorForce, BAOABIntegrator, BerendsenThermostat, BondedForce, BoundaryForce, BuckinghamForce, COULOMB_K, CSVRThermostat, CanvasRenderer, CellGrid, Channel, ConstantPotential, Constraint, CoulombPairForce, DSFKernel, ELECTRODE_FF, EnergyLedger, EwaldForce, EwaldKernel, FENEBondForce, FORCE_CONV, FiniteFieldForce, FlockForce, Force, GravityForce, Group, GroupRecenter, HarmonicAngleForce, HarmonicBondForce, IntegrableSet, Integrator, IsingModel, KB, KCAL_PER_VOLT, KinematicSite, LATTICE_PALETTE, LJForce, LangevinThermostat, Lattice, LatticeGasModel, LatticeModel, LatticeSimulation, MeanSquaredDisplacement, MorseForce, MouseForce, MouseLJForce, NoseHooverChainThermostat, PPPMForce, PackedPairForce, PairForce, ParticleStore, PeriodicBoundary, PottsModel, RadialDistribution, RattleConstraint, Reaction, ReflectiveBoundary, RegionalCSVRThermostat, RepulsionForce, RestraintForce, RigidBodySet, RollingProfile, ScreenedCoulomb2DForce, Simulation, SimulationClock, SlabBoundary, SoftForce, SpecialPairs, SpringForce, Switch, TIP3P, TermTable, Thermostat, Topology, TrigonalForce, UNIT_STYLES, VelocityLimit, VelocityVerletIntegrator, VortexForce, WATER_SLAB_FF, WATER_SLAB_PALETTE, WATER_SLAB_SIZES, YukawaForce, bondBreak, bondCreate, createElectrodeSlab, createLattice, createScene as createLatticeScene, createRng, createSystem, createUnits, createWaterSlab, createWaterSlabScene, glauber, harmonicRestraint, honeycombLattice, kawasaki, latticeLook, metropolis, mount, potentialProfile, registerAngleStyle, registerBondStyle, registerFixStyle, registerLatticeStyle, registerModelStyle, registerPairStyle, registerSweepStyle, registerTrigonalStyle, relaxGoldSlab, squareLattice, swendsenWang, triangularLattice, waterSlabInput, layout as waterSlabLayout, waterSlabLook, wham, wolff, yAveragedKernel };
+export { AU_ION_2D, AU_ION_3D, AbsorbingBoundary, AndersenThermostat, AtomSet, AttractorForce, BAOABIntegrator, BerendsenThermostat, BondedForce, BoundaryForce, BuckinghamForce, COULOMB_K, CSVRThermostat, CanvasRenderer, CellGrid, Channel, ConstantPotential, Constraint, CoulombPairForce, DSFKernel, ELECTRODE_FF, EnergyLedger, EwaldForce, EwaldKernel, FENEBondForce, FORCE_CONV, FiniteFieldForce, FlockForce, Force, GravityForce, Group, GroupRecenter, HarmonicAngleForce, HarmonicBondForce, IntegrableSet, Integrator, IsingModel, KB, KCAL_PER_VOLT, KinematicSite, LATTICE_PALETTE, LJForce, LangevinThermostat, Lattice, LatticeGasModel, LatticeModel, LatticeSimulation, MeanSquaredDisplacement, MorseForce, MouseForce, MouseLJForce, NoseHooverChainThermostat, PPPMForce, PackedPairForce, PairForce, ParticleStore, PeriodicBoundary, PottsModel, RadialDistribution, RattleConstraint, Reaction, ReflectiveBoundary, RegionalCSVRThermostat, RepulsionForce, RestraintForce, RigidBodySet, RollingProfile, ScreenedCoulomb2DForce, Simulation, SimulationClock, SlabBoundary, SlabCorrection, SoftForce, SpecialPairs, SpringForce, Switch, TIP3P, TermTable, Thermostat, Topology, TrigonalForce, UNIT_STYLES, VelocityLimit, VelocityVerletIntegrator, VortexForce, WATER_SLAB_FF, WATER_SLAB_PALETTE, WATER_SLAB_SIZES, YukawaForce, bondBreak, bondCreate, createElectrodeSlab, createLattice, createScene as createLatticeScene, createRng, createSystem, createUnits, createWaterSlab, createWaterSlabScene, glauber, harmonicRestraint, honeycombLattice, kawasaki, latticeLook, metropolis, mount, potentialProfile, registerAngleStyle, registerBondStyle, registerFixStyle, registerLatticeStyle, registerModelStyle, registerPairStyle, registerSweepStyle, registerTrigonalStyle, relaxGoldSlab, squareLattice, swendsenWang, triangularLattice, waterSlabInput, layout as waterSlabLayout, waterSlabLook, wham, wolff, yAveragedKernel };

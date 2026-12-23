@@ -615,7 +615,7 @@ export interface WaterSlabOptions {
     coulombCutoff?: number;
     /** DSF damping in 1/Å (default 0.2). */
     coulombAlpha?: number;
-    /** Electrostatics, as LAMMPS kspace_style: 'dsf' (default) the damped shifted force in the walled slab; 'ewald' or 'pppm' long range in a box periodic in x and y, with the electrodes as one conductor under a finite field (chargeMode 'potential' or 'thermo', electrodeMode 'anchored' or 'frozen'). */
+    /** Electrostatics, as LAMMPS kspace_style: 'dsf' (default) the damped shifted force in the walled slab; 'ewald' or 'pppm' long range in a box periodic in x and y, with the electrodes as one conductor under a finite field (chargeMode 'potential' or 'thermo'), or two with vacuum (also 'charge'); electrodeMode 'anchored' or 'frozen'. */
     coulomb?: 'dsf' | 'ewald' | 'pppm';
     /** Relative force accuracy for 'ewald' and 'pppm' (default 1e-5); sets the Ewald splitting from coulombCutoff, and the k-vectors or mesh. */
     accuracy?: number;
@@ -646,7 +646,11 @@ export interface WaterSlabOptions {
     ionBin?: number;
     waterBin?: number;
     window?: number;
-    selfRadius?: number;
+    selfRadius?: number | null;
+    /** Inverse width in 1/Å of Gaussian electrode charges, in place of selfRadius. */
+    eta?: number | null;
+    /** Å of width left empty behind the electrodes, with 'ewald' or 'pppm' (default 0); at least coulombCutoff. */
+    vacuum?: number;
     cursorSigma?: number;
     cursorEpsilon?: number;
     cursorCharge?: number;
@@ -664,6 +668,8 @@ export interface WaterSlabState {
     height: number;
     latticeA: number;
     auLayers: number;
+    /** Left out when 0. */
+    vacuum?: number;
     /** Charges in e of Na, Cl and water O the start was made with. */
     charges: { Na: number; Cl: number; O: number };
     /** Version 3: the resolved force field, which a start must equal; version 2 starts have none and are checked on charges only. */
@@ -834,7 +840,7 @@ export interface SystemInput {
     fixes?: SystemFix[];
     seed?: number;
     /** The reciprocal Coulomb sum for a coul/long pair style, in a 'p p' box. */
-    kspace?: { style: 'ewald' | 'pppm'; accuracy?: number; order?: number; mesh?: number | [number, number] };
+    kspace?: { style: 'ewald' | 'pppm'; accuracy?: number; order?: number; mesh?: [number, number]; /** Removes the periodic images along x, for a vacuum gap at the x boundary (SlabCorrection). */ slab?: boolean };
     /** Relative permittivity dividing every Coulomb interaction, as LAMMPS dielectric; default 1. */
     dielectric?: number;
     /** Safety caps: speed on every atom and body, omega (rad per time unit) on every rigid body. */
@@ -1110,6 +1116,8 @@ export class DSFKernel implements ConstantPotentialKernel {
     alpha: number;
     probe: { x: number; y: number; q: number } | null;
     probeKernel: DSFKernel | null;
+    /** The limit of energy(r) - C / r at r = 0. */
+    readonly selfLimit: number;
     energy(r: number): number;
     energyR2(r2: number): number;
     fOverR(r2: number): number;
@@ -1141,6 +1149,8 @@ export class EwaldKernel implements ConstantPotentialKernel {
     C: number;
     /** -C alpha / sqrt(pi), times sum q^2 for the self energy. */
     selfCoefficient: number;
+    /** The limit of energy(r) - C / r at r = 0. */
+    readonly selfLimit: number;
     probe: { x: number; y: number; q: number } | null;
     probeKernel: EwaldKernel | null;
     energy(r: number): number;
@@ -1164,6 +1174,17 @@ export class EwaldForce {
     potentialEnergy(store: ParticleStore, sim: Simulation): { reciprocal: number; self: number; background: number };
     potentialAt(store: ParticleStore, sim: Simulation, sites: ArrayLike<number>, out: Float64Array, skip?: Uint8Array | null): void;
     pairPotential(dx: number, dy: number): number;
+}
+
+/** Takes the periodic images along x off an Ewald or PPPM sum, for a slab with a vacuum gap at the x boundary; the charges may span 90% of the width. */
+export class SlabCorrection {
+    constructor(options: { kernel: EwaldKernel });
+    kernel: EwaldKernel;
+    /** The correction of a pair of unit charges dx apart, kcal/mol. */
+    pair(dx: number, sim: Simulation): number;
+    apply(store: ParticleStore, sim: Simulation): void;
+    potentialEnergy(store: ParticleStore, sim: Simulation): number;
+    addPotentialAt(store: ParticleStore, sim: Simulation, sites: ArrayLike<number>, out: Float64Array, skip?: Uint8Array | null): void;
 }
 
 export interface PPPMForceOptions {
@@ -1708,7 +1729,10 @@ export interface ConstantPotentialOptions {
     every?: number;
     tolerance?: number;
     maxIterations?: number;
-    selfRadius?: number;
+    /** Å (default 1); not with eta. */
+    selfRadius?: number | null;
+    /** Inverse width in 1/Å of Gaussian electrode charges, as LAMMPS fix electrode; needs a DSFKernel or EwaldKernel. */
+    eta?: number | null;
     sites?: 'surface' | 'all';
     planeLeft: number;
     planeRight: number;
@@ -1725,6 +1749,8 @@ export interface ConstantPotentialOptions {
     rng?: Rng;
     /** Reciprocal-space solver for long-range electrostatics (coulomb must then be its EwaldKernel); the box must be periodic in x and y. */
     kspace?: EwaldForce | PPPMForce | null;
+    /** Removes the images along x, so that left and right are two conductors (needs kspace and a vacuum gap; not with field). */
+    slab?: SlabCorrection | null;
     /** Finite field that holds the potential difference across the periodic cell (needs kspace; not with mode 'charge'). */
     field?: FiniteFieldForce | null;
 }
@@ -1759,11 +1785,13 @@ export class ConstantPotential {
     constructor(options: ConstantPotentialOptions);
     setPotential(dV: number): void;
     kspace: EwaldForce | PPPMForce | null;
+    slab: SlabCorrection | null;
+    eta: number | null;
     field: FiniteFieldForce | null;
     /** Switches to mode 'charge' with left charge Q; throws under a finite field. */
     setCharge(Q: number): void;
     /** Self energy of the electrode charges, less sum q V in mode 'potential' without a field, kcal/mol; sim.energy() includes it. */
-    potentialEnergy(store: ParticleStore): number;
+    potentialEnergy(store: ParticleStore, sim: Simulation): number;
     /** Marks the charges stale; they are re-solved at the next apply. */
     invalidate(): void;
     /** Solves the charges now for the present positions, charges and topology; mode 'thermo' keeps its charge instead of stepping its thermostat. */

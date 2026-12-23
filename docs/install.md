@@ -26,7 +26,7 @@ A scene module must import the same file as the page. Note the version you copie
 
 ```sh
 npm install github:roncofaber/jiggle.js            # latest main
-npm install github:roncofaber/jiggle.js#v0.30.2    # a tag or commit
+npm install github:roncofaber/jiggle.js#v0.31.0    # a tag or commit
 ```
 
 ```js

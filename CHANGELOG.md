@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-23
+
+### Added
+- `eta` on `ConstantPotential`, the `electrode/conp` fix and `createWaterSlab`: Gaussian electrode charges, as LAMMPS `fix electrode`.
+- `createWaterSlab` `vacuum`: a gap behind the electrodes under `'ewald'` or `'pppm'`, which makes them two conductors.
+- `chargeMode: 'charge'` with a long-range solver, given `vacuum`.
+- `SlabCorrection`, `kspace: { slab: true }` in `createSystem` and `slab` on `ConstantPotential`: removes the periodic images along x of a system with a vacuum gap.
+- `selfLimit` on `DSFKernel` and `EwaldKernel`.
+
+### Changed
+- `ConstantPotential.potentialEnergy` takes `(store, sim)`; it needs `sim` with `eta`.
+- The `electrode/conp` fix with `kspace` accepts `slab: true` in place of the `efield` fix.
+
 ## [0.30.2] - 2026-12-23
 
 ### Added
