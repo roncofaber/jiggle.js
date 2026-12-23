@@ -553,7 +553,7 @@ test('a gliding cursor under PPPM does work that the conserved energy accounts f
     assert.ok(Math.abs(work) > 2, `work ${work}`);
     assert.ok(Math.abs(e1.conserved - e0.conserved) < 0.01 * Math.abs(work), `conserved moved ${e1.conserved - e0.conserved} for work ${work}`);
 });
-const nveDrift = (extra, bound) => {
+const nveDrift = (extra, bound, check = () => {}) => {
     const scene = createWaterSlab({ ...LR_BOX, thermostat: 'langevin', gamma: 0, ionGamma: 0, shellEvery: 1, seed: 1, ...extra });
     scene.relax(1500);
     for (let k = 0; k < 300; k++) scene.step();
@@ -565,11 +565,21 @@ const nveDrift = (extra, bound) => {
     }
     ke /= 20;
     assert.ok(worst < bound * ke, `energy moved ${worst} kcal/mol against kinetic energy ${ke}`);
+    check(scene);
 };
 
 test('Ewald water slab conserves energy', () => nveDrift({ coulomb: 'ewald', potential: 9.2 }, 0.0005));
 
 test('PPPM water slab conserves energy', () => nveDrift({ coulomb: 'pppm', potential: 9.2 }, 0.001));
+
+test('PPPM water slab at constant charge, with vacuum behind Gaussian electrodes, holds the charge and conserves energy',
+    () => nveDrift({ width: LR_BOX.width + 30, vacuum: 30, coulomb: 'pppm', eta: 1.979, chargeMode: 'charge', electrodeCharge: 0.4 }, 0.001, scene => {
+        const q = electrodeCharges(scene);
+        assert.ok(Math.abs(q.left - 0.4) < 1e-9 && Math.abs(q.right + 0.4) < 1e-9, `${q.left} ${q.right}`);
+        const start = scene.exportState(), box = { width: LR_BOX.width + 30, height: LR_BOX.height, coulomb: 'pppm', healSteps: 0, start };
+        assert.equal(createWaterSlab({ ...box, vacuum: 30 }).nWater, scene.nWater);
+        assert.throws(() => createWaterSlab(box), /vacuum/);
+    }));
 
 test('Finite-field profile is flat in the gold', () => {
     const scene = createWaterSlab({ ...LR_BOX, coulomb: 'ewald', waterDensity: 0, cpmSites: 'all', electrodeMode: 'frozen', potential: 15, seed: 1 });
@@ -584,9 +594,21 @@ test('Finite-field profile is flat in the gold', () => {
     }
 });
 
-test('Long-range coulomb rejects uniform and charge modes, recentered electrodes and unknown solvers', () => {
+test('with vacuum the potential profile holds the voltage and does not depend on the gap', () => {
+    const [a, b] = [20, 60].map(vacuum => {
+        const scene = createWaterSlab({ ...LR_BOX, width: LR_BOX.width + vacuum, vacuum, coulomb: 'ewald', waterDensity: 0, cpmSites: 'all', electrodeMode: 'frozen', potential: 15, seed: 1 });
+        scene.sample();
+        return scene.potentialProfile().slice(vacuum, vacuum + 2 * LR_BOX.width);
+    });
+    a.forEach((v, i) => assert.ok(Math.abs(v - b[i]) < 0.02, `bin ${i}: ${v} ${b[i]}`));
+    assert.ok(Math.abs(a[4] - a[a.length - 5] - 15) < 1.5, `${a[4]} ${a[a.length - 5]}`);
+});
+
+test('Long-range coulomb rejects uniform mode, charge mode without vacuum, recentered electrodes and unknown solvers', () => {
     assert.throws(() => createWaterSlab({ ...LR_BOX, coulomb: 'pppm', chargeMode: 'uniform' }), RangeError);
     assert.throws(() => createWaterSlab({ ...LR_BOX, coulomb: 'ewald', chargeMode: 'charge' }), RangeError);
+    assert.throws(() => createWaterSlab({ ...LR_BOX, vacuum: 20 }), /long-range/);
+    assert.throws(() => createWaterSlab({ ...LR_BOX, coulomb: 'pppm', vacuum: 2 }), /coulombCutoff/);
     assert.throws(() => createWaterSlab({ ...LR_BOX, coulomb: 'p3m' }), RangeError);
     assert.throws(() => createWaterSlab({ ...LR_BOX, coulomb: 'ewald', electrodeMode: 'recenter' }), RangeError);
     const scene = createWaterSlab({ ...LR_BOX, coulomb: 'ewald' });

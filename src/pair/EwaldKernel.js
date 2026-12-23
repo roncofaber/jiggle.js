@@ -43,6 +43,7 @@ export class EwaldKernel {
         this.n = tableSize;
         this.rMin = rMin;
         this.selfCoefficient = -coupling * alpha / SQRT_PI;
+        this.selfLimit = 2 * this.selfCoefficient;   // the limit of energy(r) - C / r at r = 0
         this.probe = null;
         const a = alpha, sp = 2 / SQRT_PI;
         const fPair = r => coupling * (erfc(a * r) / (r * r) + sp * a * Math.exp(-a * a * r * r) / r) / r;

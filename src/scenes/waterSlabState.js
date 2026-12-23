@@ -24,6 +24,7 @@ export function validateStart(start, p) {
     for (const k of ['latticeA', 'auLayers']) {
         if (start[k] !== p[k]) throw new RangeError(`start was built with ${k} ${start[k]}, not ${p[k]}`);
     }
+    if ((start.vacuum ?? 0) !== p.vacuum) throw new RangeError(`start was built with vacuum ${start.vacuum ?? 0}, not ${p.vacuum}`);
     for (const k of ['Na', 'Cl', 'O']) {
         if (start.charges?.[k] !== p.charges[k]) throw new RangeError(`start was built with ${k} charge ${start.charges?.[k]}, not ${p.charges[k]}`);
     }
@@ -89,7 +90,7 @@ export function cropStart(start, { width, height, xMin, xMax, gold, pairSigma, l
     return { waterPos, ionList };
 }
 
-export function exportStart({ width, height, latticeA, auLayers, charges, forceField, electrodeMode, water, store, ionFrom, ionCount }) {
+export function exportStart({ width, height, latticeA, auLayers, vacuum, charges, forceField, electrodeMode, water, store, ionFrom, ionCount }) {
     const round = v => Math.round(v * 1000) / 1000;
     const { x: bx, y: by, theta: th, count: nW } = water;
     const { x, y } = store;
@@ -99,5 +100,5 @@ export function exportStart({ width, height, latticeA, auLayers, charges, forceF
         waterList.push(round(bx[b]), roundY(by[b]), round(((th[b] % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI)));
     }
     for (let i = ionFrom; i < ionFrom + ionCount; i++) { ionSpecies.push(store.species[i]); ions.push(round(x[i]), roundY(y[i])); }
-    return { version: STATE_VERSION, width, height, latticeA, auLayers, charges, forceField: structuredClone(forceField), electrodeMode, water: waterList, ions, ionSpecies };
+    return { version: STATE_VERSION, width, height, latticeA, auLayers, ...(vacuum && { vacuum }), charges, forceField: structuredClone(forceField), electrodeMode, water: waterList, ions, ionSpecies };
 }

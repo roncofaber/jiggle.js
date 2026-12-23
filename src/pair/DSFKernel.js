@@ -58,6 +58,8 @@ export class DSFKernel {
         this.table[tableSize] = 0;
         this.eTable[tableSize] = 0;
         this.probe = null;
+        // The limit of energy(r) - C / r at r = 0: a charge's interaction with itself beyond the bare Coulomb.
+        this.selfLimit = -coupling * (sp * alpha + this.Uc + this.Fc * cutoff);
     }
 
     energy(r) {

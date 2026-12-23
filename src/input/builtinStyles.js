@@ -109,19 +109,20 @@ registerPairStyle('lj/sf/coul/long', {
 // kernel and, when present, the kspace solver and the efield fix. createSystem puts it first among the forces.
 registerFixStyle('electrode/conp', {
     keys: {
-        left: null, right: null, potential: 'energy/charge', mode: null, charge: 'charge', sites: null, every: null, selfRadius: 'length',
+        left: null, right: null, potential: 'energy/charge', mode: null, charge: 'charge', sites: null, every: null, selfRadius: 'length', eta: 'inverseLength',
         invertEvery: null, planeLeft: 'length', planeRight: 'length', temperature: 'temperature', thermoTau: 'time',
     },
-    make({ left, right, planeLeft, planeRight, ...rest }, { sim, rng, coulomb, kspace, field }) {
+    make({ left, right, planeLeft, planeRight, ...rest }, { sim, rng, coulomb, kspace, slab, field }) {
         if (!coulomb) throw new RangeError("createSystem fix 'electrode/conp': needs a pair style with Coulomb");
-        if (kspace && !field) throw new RangeError("createSystem fix 'electrode/conp': with kspace it needs the efield fix, which sets the potential drop across the periodic x boundary; without it the electrodes also face each other across that boundary");
         const indices = name => {
             const g = sim.groups.get(name);
             if (!g) throw new RangeError(`createSystem fix 'electrode/conp': unknown group '${name}'`);
             return g.indices;
         };
+        if (kspace && !field && !slab) throw new RangeError("createSystem fix 'electrode/conp': with kspace it needs the efield fix, which sets the potential drop across the periodic x boundary, or kspace slab: true with a vacuum gap at that boundary, which makes the electrodes two conductors");
+        if (field && slab) throw new RangeError("createSystem fix 'electrode/conp': the efield fix and kspace slab: true exclude each other");
         if (planeLeft === undefined || planeRight === undefined) throw new RangeError("createSystem fix 'electrode/conp': needs planeLeft and planeRight");
-        return new ConstantPotential({ ...rest, coulomb, left: indices(left), right: indices(right), planeLeft, planeRight, kspace, field, rng });
+        return new ConstantPotential({ ...rest, coulomb, left: indices(left), right: indices(right), planeLeft, planeRight, kspace, slab, field, rng });
     },
 });
 

@@ -170,7 +170,7 @@ Other fixes:
 | `restrain` | `entries` | `fix spring tether`, `fix restrain bond` | Adds a [`RestraintForce`](reference.md#restraintforce) |
 | `efield` | `field` | `fix efield` | Applies a uniform field along +x to every charge |
 
-- `electrode/conp` takes the group names `left` and `right`, `planeLeft`, `planeRight`, and `potential = 0`, `mode = 'potential'`, `charge = 0`, `sites = 'surface'`, `every = 1`, `selfRadius = 1`, `invertEvery = 0`, `temperature = 300`, `thermoTau = 100`, as `ConstantPotential` does. It solves with the pair style's Coulomb kernel, so the pair style must have Coulomb, and with the `kspace` solver and the `efield` fix when they are present. With `kspace` the `efield` fix is required, since it sets the drop across the periodic x boundary. It runs before every other force, and its groups count as charged for the pair force's lists even when neutral at build.
+- `electrode/conp` takes the group names `left` and `right`, `planeLeft`, `planeRight`, and `potential = 0`, `mode = 'potential'`, `charge = 0`, `sites = 'surface'`, `every = 1`, `selfRadius = 1` or `eta`, `invertEvery = 0`, `temperature = 300`, `thermoTau = 100`, as `ConstantPotential` does. It solves with the pair style's Coulomb kernel, so the pair style must have Coulomb, and with the `kspace` solver and the `efield` fix when they are present. With `kspace` it needs either the `efield` fix, which sets the drop across the periodic x boundary, or `kspace.slab` with a vacuum gap there, which makes the electrodes two conductors. It runs before every other force, and its groups count as charged for the pair force's lists even when neutral at build.
 - `nve/limit` acts once a step between the drifts, so the kinetic energy it removes is tallied exactly as heat. The displacement per step is `xmax` to within about `dt² |F| / m`.
 - `restrain` entries are tethers `{ atom, point: { x, y }, k, r0 = 0, w = 1 }` and distance restraints `{ atoms: [i, j], k, r0, w = 1 }`, with `k` in energy/length² and `r0` and the point in length.
 - `efield` takes `field` in energy per length and charge, kcal/(mol Å e) in real. With a box periodic in x it holds a potential drop `field * width` across the cell, and `sim.energy()` takes each charge's x unwrapped by its image flags.
@@ -185,7 +185,7 @@ Other fixes:
 
 ### Long-range Coulomb and limits
 
-- `kspace` (LAMMPS `kspace_style`): `{ style: 'ewald' | 'pppm', accuracy = 1e-5, order?, mesh? }`. It is the reciprocal part of the Coulomb sum (`EwaldForce` or `PPPMForce`) and needs a `coul/long` pair style and a `'p p'` box.
+- `kspace` (LAMMPS `kspace_style`): `{ style: 'ewald' | 'pppm', accuracy = 1e-5, order?, mesh?, slab = false }`. It is the reciprocal part of the Coulomb sum (`EwaldForce` or `PPPMForce`) and needs a `coul/long` pair style and a `'p p'` box. `slab: true` adds a `SlabCorrection`, which removes the periodic images along x of a system with a vacuum gap at the x boundary.
 - `dielectric` (LAMMPS `dielectric`): the relative permittivity, default 1. Every Coulomb interaction is divided by it, through the pair style's kernel, so `kspace` and `electrode/conp` too; `efield` is not. It stands in for a solvent left out of the model, such as water (about 78) around bare ions. With explicit water keep it at 1, since the water already screens.
 - `limit`: `{ speed, omega }`, safety caps on every atom's and body's speed (`sim.maxSpeed`) and every rigid body's angular speed (`maxOmega`, rad per time unit). A capped step counts in `sim.stats`. Both default to no cap.
 

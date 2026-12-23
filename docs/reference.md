@@ -313,7 +313,7 @@ A transaction finds the solvers as the forces with `resolve` and `gold`, the ind
 
 ### kspace (`src/kspace`)
 
-`EwaldForce` and `PPPMForce`, the reciprocal-space solvers of the water slab's `'ewald'` and `'pppm'` modes; see [Long-range electrostatics](scenes.md#long-range-electrostatics).
+`EwaldForce` and `PPPMForce`, the reciprocal-space solvers of the water slab's `'ewald'` and `'pppm'` modes, and `SlabCorrection({ kernel })`, which removes the periodic images along x of a system with a vacuum gap at the x boundary; see [Long-range electrostatics](scenes.md#long-range-electrostatics).
 
 ### fix (`src/fix`)
 

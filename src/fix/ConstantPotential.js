@@ -1,4 +1,6 @@
 import { checkCutoff, cellIndex } from '../boundary/wrap.js';
+import { erfc } from '../pair/DSFKernel.js';
+import { VerletList } from '../pair/VerletList.js';
 import { KB } from '../utils/units.js';
 import { createRng } from '../utils/random.js';
 import { reciprocalPairTable } from '../kspace/ewald2d.js';
@@ -8,14 +10,19 @@ const MODES = ['potential', 'charge', 'thermo'];
 // The arrays a solve leaves for the next one; the others are filled before each use.
 const STATE = ['volt', 'x', 'yL', 'yR', 'active', '_actA', '_mask', '_cholL', '_cholR'];
 
-// A_ii = e(selfRadius = 1 A) keeps A positive definite and sets the capacitance.
+// A_ii = e(selfRadius = 1 A) keeps A positive definite and sets the capacitance. With eta instead, the electrode charges
+// are Gaussians (eta^2/pi)^(3/2) exp(-eta^2 r^2), as LAMMPS fix electrode: A_ii gets their self energy sqrt(2/pi) eta C, and
+// the terms -C erfc(eta r)/r of an electrode charge with a point charge and -C erfc(eta r/sqrt(2))/r of two electrode charges
+// are added here (matrix, potential, forces and energy), so the Coulomb force keeps treating every charge as a point. The probe
+// sees the electrode charges as points.
 // Add before the Coulomb force: the charges it solves make that force the exact derivative of E = U_coul - sum q V.
 // Each solve finds the charges the electrolyte induces at zero potential (s = -A^-1 phi) and each electrode's response to
 // a unit potential (A^-1 1_L, A^-1 1_R); their sums form the 2 x 2 macro capacitance (as LAMMPS fix electrode), from which
 // mode 'potential' fixes the potential difference, 'charge' the charge Q on the left electrode (-Q on the right), and
 // 'thermo' moves Q as the thermo-potentiostat of Deissenbeck et al. (PRL 126, 136803, 2021), as LAMMPS fix electrode/thermo.
 // With a k-space solver (EwaldForce or PPPMForce, box periodic in x and y) the matrix is dense: A_ij is the full periodic
-// pair potential, its reciprocal part read from a table, and the electrolyte potential comes from the solver. With a
+// pair potential, its reciprocal part read from a table, and the electrolyte potential comes from the solver; a
+// SlabCorrection takes the images along x off both, which makes left and right two conductors as in a walled box. With a
 // FiniteFieldForce as well, the gold is one conductor (the halves meet through the x boundary): every site obeys
 // phi_i - E x_i = psi with x unwrapped by the image flags, the field E takes the place of psi_L - psi_R as the macro
 // variable (LAMMPS fix electrode ffield), and the potential difference is E times the box width. Mode 'charge' is
@@ -23,8 +30,8 @@ const STATE = ['volt', 'x', 'yL', 'yR', 'active', '_actA', '_mask', '_cholL', '_
 // geometry the total dipole M does not follow W Q), and holding M instead does not hold the electrode charge.
 export class ConstantPotential extends Force {
     constructor({ coulomb, left, right, potential = 0, every = 1, tolerance = 1e-6,
-                  maxIterations = 200, selfRadius = 1.0, sites = 'surface', planeLeft, planeRight, invertEvery = 0,
-                  mode = 'potential', charge = 0, temperature = 300, thermoTau = 100, rng = createRng(), kspace = null, field = null }) {
+                  maxIterations = 200, selfRadius = null, eta = null, sites = 'surface', planeLeft, planeRight, invertEvery = 0,
+                  mode = 'potential', charge = 0, temperature = 300, thermoTau = 100, rng = createRng(), kspace = null, slab = null, field = null }) {
         super();
         if (!MODES.includes(mode)) throw new RangeError(`Unknown constant-potential mode: ${mode}`);
         if (!Number.isFinite(charge)) throw new RangeError('charge must be finite');
@@ -33,16 +40,29 @@ export class ConstantPotential extends Force {
         if (!Number.isInteger(invertEvery) || invertEvery < 0) throw new RangeError('invertEvery must be a non-negative integer');
         if (!Number.isFinite(tolerance) || tolerance <= 0) throw new RangeError('tolerance must be finite and positive');
         if (!Number.isInteger(maxIterations) || maxIterations <= 0) throw new RangeError('maxIterations must be a positive integer');
-        if (!Number.isFinite(selfRadius) || selfRadius <= 0) throw new RangeError('selfRadius must be finite and positive');
+        if (eta !== null) {
+            if (selfRadius !== null) throw new RangeError('give eta or selfRadius, not both: each sets the self energy of the electrode charges');
+            if (!Number.isFinite(eta) || eta <= 0) throw new RangeError('eta must be finite and positive');
+            if (coulomb.selfLimit === undefined) throw new RangeError('eta needs a 1/r Coulomb kernel (DSFKernel or EwaldKernel)');
+            if (erfc(eta * coulomb.rc / Math.SQRT2) > 1e-5) throw new RangeError(`eta ${eta} makes the electrode charges too wide for the Coulomb cutoff ${coulomb.rc}: eta must be at least ${(4.42 / coulomb.rc).toPrecision(3)}`);
+        } else selfRadius ??= 1;
+        if (eta === null && (!Number.isFinite(selfRadius) || selfRadius <= 0)) throw new RangeError('selfRadius must be finite and positive');
         if (!['surface', 'all'].includes(sites)) throw new RangeError(`Unknown cpmSites: ${sites}`);
         if (!Number.isFinite(planeLeft) || !Number.isFinite(planeRight)) throw new RangeError('planeLeft and planeRight must be finite');
         if (field && !kspace) throw new RangeError('a finite field needs a k-space solver');
         if (kspace && kspace.kernel !== coulomb) throw new RangeError('kspace must use the same kernel as coulomb, or the solved charges do not match the forces');
+        if (slab && (!kspace || field)) throw new RangeError('slab needs a k-space solver and no finite field');
         if (field && mode === 'charge') throw new RangeError("mode 'charge' is not available under a finite field; use 'potential' or 'thermo'");
         this.coulomb       = coulomb;
         this.kspace        = kspace;
+        this.slab          = slab;
         this.field         = field;
         this.selfRadius    = selfRadius;
+        this.eta           = eta;
+        this._selfGauss    = eta === null ? 0 : Math.sqrt(2 / Math.PI) * eta * coulomb.C;
+        this._near         = eta === null ? null : new VerletList();
+        this._slot         = null;
+        this._nearMask     = null;
         this._diagLR       = 0;
         this._table        = null;
         this.mode          = mode;
@@ -61,7 +81,8 @@ export class ConstantPotential extends Force {
         this.invertEvery   = invertEvery;
         this.tolerance     = tolerance;
         this.maxIterations = maxIterations;
-        this.diag          = coulomb.energy(selfRadius);
+        this.diag          = eta === null ? coulomb.energy(selfRadius) : this._selfGauss + coulomb.selfLimit;
+        if (eta !== null && !kspace && !(this.diag > 0)) throw new RangeError(`eta ${eta} is too small for this kernel: the self term of an electrode charge would be negative`);
         this.gold          = Int32Array.from([...left, ...right]);
         this.nLeft         = left.length;
         const n = this.gold.length;
@@ -126,7 +147,7 @@ export class ConstantPotential extends Force {
 
     // Electrostatic energy of the electrode charges beyond the pair terms: self energy, and the work of the potentiostat
     // (-sum q V) at constant potential. Pair energy plus this is conserved when the charges are solved every step.
-    potentialEnergy(store) {
+    potentialEnergy(store, sim) {
         const { charge } = store;
         // The solver's energy already holds each charge's interaction with its own images, (1/2) madelung q^2.
         const diag = this.kspace ? this._diagLR - this.kspace.madelung : this.diag, volt = this.mode === 'potential' && !this.field;
@@ -135,6 +156,10 @@ export class ConstantPotential extends Force {
             const q = charge[this.gold[a]];
             e += 0.5 * diag * q * q;
             if (volt) e -= q * this.volt[a];
+        }
+        if (this.eta !== null) {
+            const C = this.coulomb.C;
+            this._eachSmeared(store, sim, (i, j, a, b, dx, dy, r2, w) => { const r = Math.sqrt(r2); e -= C * charge[i] * charge[j] * erfc(w * r) / r; });
         }
         return e;
     }
@@ -173,6 +198,62 @@ export class ConstantPotential extends Force {
         this._factorAge++;
         this._steps++;
         if (this._stale || ++this._since >= this.every) this.update(store, sim);
+        if (this.eta !== null) this._smearedForces(store, sim);
+    }
+
+    // Calls visit(i, j, a, b, dx, dy, r2, w) for each pair within the range of the Gaussian terms that has an active electrode
+    // atom; a and b are the atoms' places in active, -1 for others, and the pair's term is -C q_i q_j erfc(w r)/r.
+    _eachSmeared(store, sim, visit) {
+        const { x, y, charge, count } = store, { active, nActive, nLeft, eta, coulomb } = this, W = sim.width, H = sim.height;
+        const px = !!sim.boundary?.periodicX, py = !!sim.boundary?.periodicY;
+        if (!this._slot || this._slot.length < count) { this._slot = new Int32Array(charge.length); this._nearMask = new Uint8Array(charge.length); }
+        const slot = this._slot.fill(-1, 0, count), mask = this._nearMask.fill(0, 0, count);
+        // erfc(5) is 1.5e-12
+        const mixed = Math.min(coulomb.rc, 5 / eta), both = Math.min(coulomb.rc, 5 * Math.SQRT2 / eta);
+        const bands = [[Infinity, -Infinity], [Infinity, -Infinity]];
+        for (let a = 0; a < nActive; a++) {
+            const i = active[a], band = bands[this._actA[a] < nLeft ? 0 : 1];
+            slot[i] = a; mask[i] = 1;
+            band[0] = Math.min(band[0], x[i]); band[1] = Math.max(band[1], x[i]);
+        }
+        for (const [lo, hi] of bands) {
+            const mid = (lo + hi) / 2, reach = (hi - lo) / 2 + mixed;
+            if (!(reach > 0)) continue;
+            for (let j = 0; j < count; j++) {
+                if (charge[j] === 0) continue;
+                let d = x[j] - mid;
+                if (px) d -= W * Math.round(d / W);
+                if (Math.abs(d) < reach) mask[j] = 1;
+            }
+        }
+        const { n, order, start, partner } = this._near.update(store, sim, both, 0, mask), m2 = mixed * mixed;
+        for (let p = 0; p < n; p++) {
+            const i = order[p], a = slot[i];
+            for (let k = start[p]; k < start[p + 1]; k++) {
+                const j = partner[k], b = slot[j], pair = a >= 0 && b >= 0;
+                if (a < 0 && b < 0) continue;
+                let dx = x[i] - x[j], dy = y[i] - y[j];
+                if (px) dx -= W * Math.round(dx / W);
+                if (py) dy -= H * Math.round(dy / H);
+                const r2 = dx * dx + dy * dy;
+                if (r2 > 0 && (pair || r2 < m2)) visit(i, j, a, b, dx, dy, r2, pair ? eta / Math.SQRT2 : eta);
+            }
+        }
+    }
+
+    _smearedForces(store, sim) {
+        const { charge, fx, fy } = store, C = this.coulomb.C;
+        this._eachSmeared(store, sim, (i, j, a, b, dx, dy, r2, w) => {
+            const r = Math.sqrt(r2);
+            const f = -C * charge[i] * charge[j] * (erfc(w * r) / r + 2 * w / Math.sqrt(Math.PI) * Math.exp(-w * w * r2)) / r2;
+            fx[i] += f * dx; fy[i] += f * dy; fx[j] -= f * dx; fy[j] -= f * dy;
+        });
+    }
+
+    // The matrix term of two electrode charges at squared distance r2, beyond the kernel.
+    _smearedPair(r2) {
+        const r = Math.sqrt(r2);
+        return this.eta === null || r >= this.coulomb.rc ? 0 : -this.coulomb.C * erfc(this.eta * r / Math.SQRT2) / r;
     }
 
     update(store, sim, hold = false) {
@@ -194,6 +275,14 @@ export class ConstantPotential extends Force {
         if (lr && !direct) { this.failures++; return; }
         if (!direct) this._assemble(store, sim);
         if (lr) this._electrolytePotentialLR(store, sim); else this._electrolytePotential(store, sim);
+        if (this.eta !== null) {
+            const { phi } = this, C = this.coulomb.C;
+            this._eachSmeared(store, sim, (i, j, a, b, dx, dy, r2, w) => {
+                if (a >= 0 && b >= 0) return;
+                const r = Math.sqrt(r2);
+                phi[a >= 0 ? a : b] -= C * charge[a >= 0 ? j : i] * erfc(w * r) / r;
+            });
+        }
         const { nLeft, _cx: cs, _cl: cl, _cr: cr, _b, _onesL, _onesR, phi, volt, _actA: actA } = this;
         let q0 = 0;
         for (let c = 0; c < m; c++) {
@@ -309,6 +398,7 @@ export class ConstantPotential extends Force {
     onRemove(index, last) {
         const a = this.gold.indexOf(last);
         if (a >= 0) this.gold[a] = index;
+        for (let c = 0; c < this.nActive; c++) if (this.active[c] === last) this.active[c] = index;
         this._stale = true;
     }
 
@@ -368,12 +458,12 @@ export class ConstantPotential extends Force {
             this._needFactor = true;
         }
         this.kspace.setup(sim, store);
-        this._diagLR = k.energy(this.selfRadius) + this._table.at(this.selfRadius, 0);
+        this._diagLR = this.eta === null ? k.energy(this.selfRadius) + this._table.at(this.selfRadius, 0) : this._selfGauss + this.kspace.madelung;
     }
 
     // Lower triangle of the dense matrix: real space at the minimum image plus the tabulated reciprocal part.
     _fillDense(L, store, sim, m) {
-        const { x, y } = store, { active, coulomb, _table: table, _diagLR: diag } = this;
+        const { x, y } = store, { active, coulomb, slab, _table: table, _diagLR: diag } = this;
         const W = sim.width, H = sim.height, rc2 = coulomb.rc2;
         for (let a = 0; a < m; a++) {
             const i = active[a], xi = x[i], yi = y[i];
@@ -383,7 +473,7 @@ export class ConstantPotential extends Force {
                 let dx = xi - x[j], dy = yi - y[j];
                 dx -= W * Math.round(dx / W); dy -= H * Math.round(dy / H);
                 const r2 = dx * dx + dy * dy;
-                L[b * m + a] = (r2 < rc2 ? coulomb.energy(Math.sqrt(r2)) : 0) + table.at(dx, dy);
+                L[b * m + a] = (r2 < rc2 ? coulomb.energy(Math.sqrt(r2)) + this._smearedPair(r2) : 0) + table.at(dx, dy) + (slab ? slab.pair(xi - x[j], sim) : 0);
             }
         }
     }
@@ -436,6 +526,7 @@ export class ConstantPotential extends Force {
             phi[a] = v;
         }
         this.kspace.potentialAt(store, sim, active.subarray(0, nActive), phiK, isGold);
+        if (this.slab) this.slab.addPotentialAt(store, sim, active.subarray(0, nActive), phiK, isGold);
         for (let a = 0; a < nActive; a++) phi[a] += phiK[a];
     }
 
@@ -516,7 +607,7 @@ export class ConstantPotential extends Force {
                 let dy = yi - y[j];
                 if (wrap) dy -= H * Math.round(dy / H);
                 const d2 = dx * dx + dy * dy;
-                if (d2 < rc2) { cols[nnz] = b; vals[nnz++] = coulomb.energyR2(d2); }
+                if (d2 < rc2) { cols[nnz] = b; vals[nnz++] = coulomb.energyR2(d2) + this._smearedPair(d2); }
             }
         }
         _rowStart[n] = nnz;

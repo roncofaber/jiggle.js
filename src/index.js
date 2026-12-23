@@ -31,6 +31,7 @@ export { SoftForce }          from './pair/SoftForce.js';
 
 // kspace
 export { EwaldForce }         from './kspace/EwaldForce.js';
+export { SlabCorrection }     from './kspace/SlabCorrection.js';
 export { PPPMForce }          from './kspace/PPPMForce.js';
 
 // bond, angle

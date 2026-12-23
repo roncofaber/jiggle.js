@@ -315,6 +315,8 @@ Measured in the hero box at 300 K unless stated:
 | `thermoTau` | `100` | Thermo-potentiostat time constant in fs |
 | `cpmInvertEvery` | `0` | Steps between Cholesky factorizations of the constant-potential matrix (see below); `0` solves iteratively at every update |
 | `selfRadius` | `1.0` | Distance in Å at which the Coulomb kernel gives the constant-potential diagonal (see below) |
+| `eta` | `null` | Inverse width in Å^-1 of Gaussian electrode charges, as LAMMPS `fix electrode`, in place of `selfRadius` |
+| `vacuum` | `0` | Å of `width` left empty behind the electrodes, with `'ewald'` or `'pppm'` (see [Vacuum and constant charge](#vacuum-and-constant-charge)) |
 | `cursorSigma`, `cursorEpsilon` | `4.0`, `3.0` | Lennard-Jones size in Å and well depth in kcal/mol of the cursor |
 | `cursorCharge` | `1` | Cursor charge in e |
 | `cursorCutoff` | `8` | Cutoff in Å of all the cursor's pairs; at most `height / 2` |
@@ -340,6 +342,7 @@ Notes on the other options:
 - A stored start must have been made with the same `forceField` (version 3) or the same charges (version 2).
 - `cpmInvertEvery`: every charge update between factorizations reuses the last one, and the matrix is factorized again at once when the charged sites change. The charges then lag the gold motion slightly, so the gold forces are no longer exact derivatives.
 - `selfRadius` sets the capacitance: a larger radius lowers the diagonal and raises the charge per volt. With `'dsf'` the diagonal is the DSF kernel, about 234 kcal/(mol e²) at 1 Å with the default damping. With `'ewald'` or `'pppm'` it is the real-space kernel plus the reciprocal self-image term, roughly `COULOMB_K / selfRadius` and larger in wider boxes, so switching solver changes the capacitance at the same radius.
+- `eta` (at least about `4.42 / coulombCutoff`) gives the electrode charges the density `(eta²/π)^(3/2) exp(-eta² r²)`. Their self energy is `sqrt(2/π) eta` times the Coulomb constant, so with `'ewald'` or `'pppm'` `selfRadius = sqrt(π/2) / eta` gives nearly the same charges where the Gaussians are narrow: 0.633 Å for the common `eta` of 1.979 Å^-1. The cursor sees the electrode charges as points.
 - The cursor mixes with every species, gold included, by Lorentz-Berthelot. `cursorSigma` also sets how big the cursor is drawn. The repulsive core `sigma_ij 2^(1/6)` must stay inside `cursorCutoff`.
 - The cursor's Coulomb is the damped shifted force with `alpha = 2 / cursorCutoff`, and its Lennard-Jones is shifted in force. Both use the same cutoff for every species.
 - While the cursor grows, epsilon stays full, so with Lorentz mixing each pair starts at half its partner's sigma. The growth keeps the cursor from blasting the molecules it appears on.
@@ -494,19 +497,39 @@ The water slab has three Coulomb solvers, chosen per run with `coulomb` (LAMMPS 
 - `'ewald'`: the Ewald sum over the box periodic in x and y, summed directly over k-vectors. It is the reference, exact to `accuracy`, but its cost grows with the number of k-vectors times the charges, so it suits small boxes and checks.
 - `'pppm'`: the same sum with the reciprocal part on a mesh (Hockney and Eastwood), with B-spline assignment of order `pppmOrder`, the optimal influence function and ik-differentiation, which conserves total momentum. It is the production long-range solver.
 
-Charges sit in the plane and interact as 1/r, periodic in x and y: a quasi-2D Ewald sum with no dipole correction.
+Charges sit in the plane and interact as 1/r, periodic in x and y: a quasi-2D Ewald sum, with the images along x removed when there is `vacuum`.
 
 - `accuracy` is the RMS force error relative to two unit charges 1 Å apart, as in LAMMPS. It sets the splitting `alpha` from `coulombCutoff` (`erfc(alpha rc) = accuracy`), the k-vectors for Ewald, and for PPPM the coarsest power-of-two mesh whose Hockney-Eastwood error estimate meets it (`cpm.kspace.estimatedError`, `mx`, `my`). If no mesh up to 2^18 points does, it throws a `RangeError`.
 - Pairs within a water molecule get the Ewald exclusion correction.
 - The building blocks are exported: `EwaldKernel` (real space), `EwaldForce`, `PPPMForce`, `CoulombPairForce` (real-space pairs for any `Simulation`) and `FiniteFieldForce`.
 
-With a long-range solver the box is periodic in x as well, and the two electrodes are one gold slab that straddles the x boundary, so the cell holds one metal and one liquid.
+With a long-range solver the box is periodic in x as well. Without `vacuum` the two electrodes are one gold slab that straddles the x boundary, so the cell holds one metal and one liquid.
 
 - The potential difference is applied by the finite-field method (Dufils, Jeanmairet, Rotenberg, Sprik and Salanne, PRL 2019; LAMMPS `fix electrode` with `ffield`). A uniform field `E` along x (`cpm.field.field`, kcal/(mol Å e)) acts on every charge, so the drop across the cell is `E width`, and the gold charges solve the constant-potential condition with that field.
 - The constant-potential matrix becomes the full periodic pair potential, real space plus a tabulated reciprocal part, solved densely. Set `cpmInvertEvery` to reuse its factorization.
 - `chargeMode: 'potential'` fixes `E = potential / width`. `'thermo'` runs the thermo-potentiostat on the electrode charge, as with DSF.
 - `electrodeMode: 'recenter'` throws, since the halves are one slab.
-- `'charge'` and `'uniform'` throw. With the field as the control variable, fixing the charge makes the dynamics non-Hamiltonian in this geometry (the cell dipole is not the electrode charge times the width), so the energy is not conserved.
+- `'charge'` needs `vacuum`, and `'uniform'` throws. With the field as the control variable, fixing the charge makes the dynamics non-Hamiltonian in this geometry (the cell dipole is not the electrode charge times the width), so the energy is not conserved.
+
+#### Vacuum and constant charge
+
+`vacuum` leaves a gap of that many Å, at least `coulombCutoff` and included in `width`, between the backs of the two electrodes across the x boundary. They are then two separate conductors and there is no finite field.
+
+```js
+const slab = createWaterSlab({
+    width: 60, height: 30, vacuum: 20, coulomb: 'pppm', eta: 1.979,
+    chargeMode: 'charge', electrodeCharge: 0.4,
+});
+slab.step();
+slab.cpm.potentialDifference; // kcal/(mol e)
+```
+
+- `chargeMode: 'charge'` holds `electrodeCharge` on the left electrode and its opposite on the right. The solve minimises the energy under those two constraints, so the energy is conserved and `cpm.potentialDifference` is an output.
+- `'potential'` and `'thermo'` hold or steer the potential difference between the two conductors, as with DSF.
+- `SlabCorrection` takes the periodic images along x off the sum (the purpose of LAMMPS `kspace_modify slab`). Without it the voltage at fixed charge would still change with the gap at 100 Å, as `1 / width²`. What is left falls as `exp(-2π gap / height)`.
+- The charges may fill at most 90% of `width`.
+- A stored start must have been made with the same `vacuum`.
+- In the hero box with a 20 Å gap and a 10 Å cutoff, a step takes about 20% longer than under the finite field.
 
 Cost in the hero box (205 x 73.5 Å, 3410 charges, `cpmInvertEvery: 48`, `chargeMode: 'potential'`, Node 24, one core):
 
@@ -541,7 +564,9 @@ Its constructor takes:
 | `left`, `right` | All gold indices of each electrode |
 | `potential`, `every` | Potential difference and steps between updates |
 | `tolerance`, `maxIterations` | Conjugate-gradient stopping |
-| `selfRadius` | Distance for the diagonal |
+| `selfRadius` | Distance for the diagonal, default 1 Å |
+| `eta` | Inverse width of Gaussian electrode charges, in place of `selfRadius`; needs a `DSFKernel` or `EwaldKernel` |
+| `kspace`, `slab`, `field` | The long-range solver, and with it a `SlabCorrection` (two conductors) or a `FiniteFieldForce` (one conductor) |
 | `sites` | `'surface'` or `'all'` |
 | `planeLeft`, `planeRight` | For `'surface'`: the plane offsets from each electrode's mean x. Left: halfway between the outer two layers, minus mean x; right: the mirror image |
 

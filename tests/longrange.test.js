@@ -5,6 +5,7 @@ import { erfc } from '../src/pair/DSFKernel.js';
 import { COULOMB_K } from '../src/utils/units.js';
 import { EwaldForce } from '../src/kspace/EwaldForce.js';
 import { CoulombPairForce } from '../src/pair/CoulombPairForce.js';
+import { SlabCorrection } from '../src/kspace/SlabCorrection.js';
 import { PPPMForce } from '../src/kspace/PPPMForce.js';
 import { PackedPairForce } from '../src/pair/PackedPairForce.js';
 import { FiniteFieldForce } from '../src/fix/FiniteFieldForce.js';
@@ -349,4 +350,59 @@ test('PPPM set up before the charges grow still meets the accuracy, and refuses 
     for (let i = 0; i < store.count; i++) d2 += (a.fx[i] - b.fx[i]) ** 2 + (a.fy[i] - b.fy[i]) ** 2;
     assert.ok(Math.sqrt(d2 / store.count) < 1e-5 * kernel.C, `rms error ${Math.sqrt(d2 / store.count) / kernel.C}`);
     assert.throws(() => new PPPMForce({ kernel, mesh: [48, 64] }), /powers of two/);
+});
+
+// Gold with charges near it: the electrode charges as Gaussians, whatever the Ewald splitting.
+function gaussianCell({ cutoff, eta = 0.8, gap = 12, ...mode }) {
+    const W = 48 + gap, slab = goldSlab({ W, rows: 10, layers: [gap / 2, gap / 2 + 2.4] }), { sim, store } = slab;
+    for (const [x, y, q] of [[gap / 2 + 4.2, 3.1, 0.8], [W / 2, 15, -0.5], [W - gap / 2 - 4.4, 22, -0.3]]) sim.addParticle({ x, y, charge: q });
+    for (const i of slab.left) store.imageX[i] = 0;
+    const kernel = new EwaldKernel({ cutoff, accuracy: 1e-9, tableSize: 2 ** 20 }), kspace = new EwaldForce({ kernel, accuracy: 1e-10 }), correction = new SlabCorrection({ kernel });
+    const cpm = new ConstantPotential({ coulomb: kernel, kspace, slab: correction, left: slab.left, right: slab.right, sites: 'all', planeLeft: 0, planeRight: 0, eta, ...mode });
+    const pairs = new CoulombPairForce({ kernel });
+    for (const f of [cpm, pairs, kspace, correction]) sim.addForce(f);
+    return { ...slab, cpm };
+}
+
+test('Gaussian electrode charges and their energy do not depend on the Ewald splitting', () => {
+    const [a, b] = [9, 13].map(cutoff => {
+        const cell = gaussianCell({ cutoff, mode: 'charge', charge: 0.4 });
+        cell.sim.computeForces();
+        return { energy: cell.sim.energy().potential, volt: cell.cpm.potentialDifference, q: cell.store.charge.slice(0, cell.store.count) };
+    });
+    assert.ok(Math.abs(a.energy - b.energy) < 1e-4, `${a.energy} ${b.energy}`);
+    assert.ok(Math.abs(a.volt - b.volt) < 1e-3, `${a.volt} ${b.volt}`);
+    a.q.forEach((q, i) => assert.ok(Math.abs(q - b.q[i]) < 1e-5, `charge ${i}: ${q} ${b.q[i]}`));
+});
+
+test('with electrodes apart in a periodic box the forces are the gradient of the energy at constant charge and at constant potential', () => {
+    for (const mode of [{ mode: 'charge', charge: 0.4 }, { mode: 'potential', potential: 20 }]) {
+        const { sim, store, left, right, cpm } = gaussianCell({ cutoff: 9, ...mode }), h = 1e-3;
+        for (const i of [left[12], right[3], store.count - 3]) {
+            const at = d => { store.x[i] = x0 + d; sim.computeForces(); return sim.energy().potential; }, x0 = store.x[i];
+            const slope = (at(h) - at(-h)) / (2 * h);
+            at(0);
+            assert.ok(Math.abs(store.fx[i] + slope) < 1e-3 * Math.max(1, Math.abs(slope)), `${mode.mode}, atom ${i}: ${store.fx[i]} against ${-slope}`);
+        }
+        const q = left.reduce((s, i) => s + store.charge[i], 0);
+        if (mode.mode === 'charge') assert.ok(Math.abs(q - 0.4) < 1e-9);
+        else assert.ok(Math.abs(cpm.potentialDifference - 20) < 1e-9);
+    }
+});
+
+test('the slab correction makes energy, forces and voltage independent of the vacuum gap', () => {
+    const [a, b] = [40, 160].map(gap => {
+        const cell = gaussianCell({ cutoff: 9, gap, mode: 'charge', charge: 0.4 });
+        cell.sim.computeForces();
+        return { energy: cell.sim.energy().potential, volt: cell.cpm.potentialDifference, fx: cell.store.fx.slice(0, cell.store.count) };
+    });
+    assert.ok(Math.abs(a.energy - b.energy) < 1e-3, `${a.energy} ${b.energy}`);
+    assert.ok(Math.abs(a.volt - b.volt) < 1e-3, `${a.volt} ${b.volt}`);
+    a.fx.forEach((f, i) => assert.ok(Math.abs(f - b.fx[i]) < 1e-3, `force ${i}: ${f} ${b.fx[i]}`));
+});
+
+test('eta excludes selfRadius and refuses a width the cutoff cannot hold', () => {
+    const slab = goldSlab(), kernel = new EwaldKernel({ cutoff: 6 }), given = { coulomb: kernel, left: slab.left, right: slab.right, planeLeft: 0, planeRight: 0 };
+    assert.throws(() => new ConstantPotential({ ...given, eta: 2, selfRadius: 1 }), /not both/);
+    assert.throws(() => new ConstantPotential({ ...given, eta: 0.5 }), /at least 0.737/);
 });

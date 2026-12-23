@@ -14,6 +14,7 @@ import { BAOABIntegrator }     from '../integrate/BAOABIntegrator.js';
 import { VelocityVerletIntegrator } from '../integrate/VelocityVerletIntegrator.js';
 import { RattleConstraint }    from '../constrain/RattleConstraint.js';
 import { GroupRecenter }       from '../constrain/GroupRecenter.js';
+import { SlabCorrection } from '../kspace/SlabCorrection.js';
 import { EwaldForce }          from '../kspace/EwaldForce.js';
 import { PPPMForce }           from '../kspace/PPPMForce.js';
 import { ConstantPotential }   from '../fix/ConstantPotential.js';
@@ -221,9 +222,10 @@ export function createSystem(input = {}) {
 
     const { species, pairs } = readForceField(forceField, pairSpec?.species ?? {});
     if (kspace !== undefined) {
-        if (!isObj(kspace)) throw new RangeError("createSystem: kspace must be { style: 'ewald' | 'pppm', accuracy?, order?, mesh? }");
-        rejectUnknown('createSystem kspace', kspace, ['style', 'accuracy', 'order', 'mesh']);
+        if (!isObj(kspace)) throw new RangeError("createSystem: kspace must be { style: 'ewald' | 'pppm', accuracy?, order?, mesh?, slab? }");
+        rejectUnknown('createSystem kspace', kspace, ['style', 'accuracy', 'order', 'mesh', 'slab']);
         if (!KSPACE_STYLES.includes(kspace.style)) throw new RangeError(`createSystem: unknown kspace style '${kspace.style}'; known: ${KSPACE_STYLES.join(', ')}`);
+        if (kspace.slab !== undefined && typeof kspace.slab !== 'boolean') throw new RangeError('createSystem: kspace slab must be true or false');
     }
     if (kspace && !pairSpec?.longRange) throw new RangeError(`createSystem: kspace needs a coul/long pair style, not '${pair?.style}'`);
     if (pairSpec?.longRange && !kspace) throw new RangeError(`createSystem: pair style '${pair.style}' needs kspace { style: 'ewald' | 'pppm' }`);
@@ -252,7 +254,7 @@ export function createSystem(input = {}) {
     }
 
     // Fixes that change the topology (freeze) come before the pair style, which reads them; the rest after the forces.
-    const build = { rng, frozen: new Uint8Array(sim.store.count), kspaceInput: kspace ?? null, kspace: null, field: null, coulomb: null, coupling: COULOMB_K / dielectric };
+    const build = { rng, frozen: new Uint8Array(sim.store.count), kspaceInput: kspace ?? null, kspace: null, slab: null, field: null, coulomb: null, coupling: COULOMB_K / dielectric };
     const fixSpecs = fixes.map(readFix);
     const makeFix = ({ spec, style, params }) => {
         const part = spec.make(params, Object.assign(build, { sim, style }));
@@ -285,6 +287,7 @@ export function createSystem(input = {}) {
             ? new EwaldForce({ kernel: build.coulomb, accuracy })
             : new PPPMForce({ kernel: build.coulomb, accuracy, ...(order !== undefined && { order }), ...(mesh !== undefined && { mesh }) });
         sim.addForce(build.kspace);
+        if (kspace.slab) sim.addForce(build.slab = new SlabCorrection({ kernel: build.coulomb }));
     }
     const top = sim.topology;
     for (const [kind, t] of Object.entries(terms)) {
