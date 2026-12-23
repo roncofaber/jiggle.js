@@ -156,6 +156,7 @@ export class Simulation {
     step(): void;
     /** Damped steps under a temporary strong Langevin thermostat, shorter dt and tighter caps, all restored afterwards; starts a new energy epoch. Running Switches, Reactions and their stabilizations do not advance during it. */
     relax(options?: { steps?: number; temperature?: number; gamma?: number; every?: number; dt?: number; maxSpeed?: number; maxOmega?: number }): this;
+    /** Rescales the box with the atoms, rigid-body centres, tether points and a kinematic site's target; rigid bodies keep their shape and constrained bonds their length. Starts a new energy epoch. */
     resize(width: number, height: number): void;
     addForce(force: object): this;
     /** Refuses the only force that blends species while atoms have blends. */
@@ -180,6 +181,7 @@ export class Simulation {
     removeVelocityLimit(limit: VelocityLimit): this;
     addSet(set: IntegrableSet): this;
     addRigidBodies(set: RigidBodySet): this;
+    /** Removing a rigid-body set dissolves its bodies into free atoms. */
     removeSet(set: IntegrableSet): this;
     setFixed(indices: number | ArrayLike<number>, on?: boolean): this;
     /** Rebuilds the default atom set after a topology change; integrators call it. */
@@ -1194,7 +1196,10 @@ export class PPPMForce {
 
 /** Real-space Coulomb pairs within kernel.rc for any Simulation, by cell list and minimum image. */
 export class CoulombPairForce {
-    constructor(options: { kernel: DSFKernel | EwaldKernel; exclude?: ((i: number, j: number) => boolean) | null });
+    constructor(options: { kernel: DSFKernel | EwaldKernel; exclude?: ((i: number, j: number) => boolean) | null; /** Verlet list skin in Å (default 0: rebuild the list every step). */ skin?: number });
+    skin: number;
+    readonly rebuilds: number;
+    onRemove(): void;
     /** As LAMMPS: a special pair gets the kernel term less (1 - coul) times the bare Coulomb, and is left out only when lj (default coul) is 0 too. Removing a particle then throws. */
     /** A Topology makes it follow the topology's levels and weights through edits; a SpecialPairs with weights is a fixed snapshot. */
     setSpecial(special: SpecialPairs | Topology | null, weights?: { coul: number[]; lj?: number[] }): this;
@@ -1589,7 +1594,7 @@ export class PairForce<E = any> {
     energy(entry: E & { rc2: number }, r2: number, i: number, j: number): number;
     onRemove(): void;
     skin: number;
-    rebuilds: number;
+    readonly rebuilds: number;
     /** The largest pair cutoff in Å. */
     readonly maxCutoff: number;
     /** Scales special pairs (levels 1 to 3) by weights.lj, three numbers from 0 to 1. A Topology makes it follow the topology's levels and weights through edits; with a fixed SpecialPairs, removing a particle throws. */
@@ -1858,8 +1863,8 @@ export class SpringForce {
     stiffness: number;
     damping: number;
     constructor(options?: { bonds?: SpringBond[]; stiffness?: number; damping?: number });
-    /** Sets each missing rest length from the current distance of its pair. */
-    calibrate(store: ParticleStore): void;
+    /** Sets each missing rest length from the current distance of its pair, its minimum image when sim is given. */
+    calibrate(store: ParticleStore, sim?: Simulation): void;
     apply(store: ParticleStore, sim?: Simulation, context?: object): void;
 }
 

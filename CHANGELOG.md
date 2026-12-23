@@ -2,6 +2,36 @@
 
 ## [Unreleased]
 
+## [0.30.2] - 2026-12-23
+
+### Added
+- `CoulombPairForce` takes a Verlet list `skin`, and `lj/cut/coul/dsf` passes it `neighbor.skin`.
+- `SpringForce.calibrate(store, sim)` measures rest lengths with minimum images.
+
+### Changed
+- `BoundaryForce` gives every atom the acceleration `strength` at the wall; before, it was divided by the atom's mass.
+- Removing an atom of a `ConstantPotential` electrode throws.
+- `sim.removeSet` dissolves the bodies of a rigid-body set into free atoms.
+- `sim.setFixed`, `addParticle`, `removeParticle` and `resize` start a new ledger epoch.
+- `sim.resize` and `sim.removeSet` throw while a transaction is open, and `resize` throws on a size that is not positive.
+- `RadialDistribution` throws on an `rMax` past half the periodic height.
+- `PPPMForce` throws on a `mesh` that is not two powers of two.
+- `PPPMForce` takes a finer mesh when the charges grow past what its mesh resolves to the accuracy.
+- `mount` sends a `warning` when a `start` URL cannot be loaded.
+- Pair forces share one cell-sorted neighbour list, `LJForce` skips pairs with no well depth, and the FFT behind PPPM uses the charges being real.
+
+### Fixed
+- Atoms added to a rigid body after the first force evaluation, or freed after a build that fixed them, have their Lennard-Jones forces under `lj/sf/coul/*`.
+- Removing an atom keeps a `ConstantPotential` solver on its electrode atoms.
+- `CoulombPairForce` and `ScreenedCoulomb2DForce` find the neighbours of a rigid-body member past a periodic edge.
+- `sim.resize` scales rigid bodies, tether points and kinematic targets, keeps constrained bonds at their length and refreshes forces and neighbour queries.
+- `ScreenedCoulomb2DForce` sizes its table with the cutoff, so a long screening length conserves energy.
+- `PPPMForce` set up with no or small charges meets its accuracy once they grow.
+- `SpringForce` takes the minimum image and follows removed atoms.
+- `KinematicSite` stays inside a box that is not periodic in y.
+- `RepulsionForce`, `FlockForce` and the renderers' links find neighbours of atoms past a periodic edge.
+- The water slab's `temperatures()` gives 0 for a group without atoms.
+
 ## [0.30.1] - 2026-12-07
 
 ### Changed
