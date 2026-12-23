@@ -398,3 +398,16 @@ test('relax starts a new energy epoch', () => {
     scene.relax(5);
     assert.ok(scene.sim.energy().epoch > epoch);
 });
+
+test('removing atoms keeps the electrodes on their gold, and an electrode atom cannot be removed', () => {
+    const { sim } = createElectrodeSlab({ ...BOX, chargeMode: 'potential', potential: 20, seed: 2 });
+    const cp = sim.forces.find(f => f.gold), { store } = sim;
+    const ids = Array.from(cp.gold, i => store.id[i]);
+    assert.throws(() => sim.removeParticle(cp.gold[0]), /electrode/);
+    // The last atom moves into each freed slot, so gold is made last first.
+    const free = [...Array(store.count).keys()].filter(i => !cp.gold.includes(i));
+    for (const i of free.slice(0, 2)) sim.removeParticle(i);
+    assert.deepEqual(Array.from(cp.gold, i => store.id[i]), ids);
+    cp.onRemove(free[0], cp.gold[3]);
+    assert.equal(cp.gold[3], free[0]);
+});

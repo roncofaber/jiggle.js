@@ -261,7 +261,7 @@ export function buildFrame(compiled, src, view, elapsedMs, out, sprites) {
             pushLine(out, x1, y1, x0, y1, 1); pushLine(out, x0, y1, x0, y0, 1);
         } else if (src.store.count > 1) {
             c.frame = { s: src.store, W: src.width, H: src.height, px: src.periodicX, py: src.periodicY, sx, sy: sx, ox, oy, out };
-            c.grid.build(src.store, c.within, src.width, src.height);
+            c.grid.build(src.store, c.within, src.width, src.height, src);
             c.grid.forEachPair(src.store.count, c.pair, src.periodicX || src.periodicY);
             c.frame.out = null;
         }

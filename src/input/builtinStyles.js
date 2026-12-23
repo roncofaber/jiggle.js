@@ -54,7 +54,7 @@ registerPairStyle('lj/cut/coul/dsf', {
         const cutoff = params.coulCutoff ?? params.cutoff;
         positive('pair coulCutoff', cutoff);
         context.checkCutoff('pair coulCutoff', cutoff);
-        return [lj, new CoulombPairForce({ kernel: new DSFKernel({ cutoff, coupling: context.coupling, ...(params.alpha !== undefined && { alpha: params.alpha }) }) })];
+        return [lj, new CoulombPairForce({ skin: context.neighbor.skin ?? 0, kernel: new DSFKernel({ cutoff, coupling: context.coupling, ...(params.alpha !== undefined && { alpha: params.alpha }) }) })];
     },
 });
 

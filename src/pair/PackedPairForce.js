@@ -1,4 +1,5 @@
 import { ljMix } from '../utils/mixingRules.js';
+import { cellIndex } from '../boundary/wrap.js';
 import { Force } from '../force/Force.js';
 import { SpecialPairs } from '../core/SpecialPairs.js';
 import { Topology } from '../core/Topology.js';
@@ -38,8 +39,8 @@ const blank = v => (ArrayBuffer.isView(v) ? new v.constructor(v.length) : typeof
 // pairs get its correction every step, since the reciprocal sum includes them. LJ types (ljTypes by species name),
 // charges and exclusions are read at each list build, and a topology edit that changes them or a change in atom count
 // rebuilds the lists at the next evaluation. alwaysCharged flags neutral atoms kept in the Coulomb lists because they
-// are charged between builds (electrodes); pairs between two anchored atoms have no LJ. Atoms added later are not
-// always charged, and are anchored when fixed.
+// are charged between builds (electrodes); pairs between two anchored atoms have no LJ while both are fixed and in no
+// rigid body. Atoms added later are not always charged, and are anchored when fixed.
 export class PackedPairForce extends Force {
     constructor({ kernel, ljCutoff, skin = 2.0, shellEvery = 1, topology = null, ljTypes = {}, ljPairs = [], alwaysCharged = null, anchored = null, clamp = null }) {
         super();
@@ -141,6 +142,9 @@ export class PackedPairForce extends Force {
         this.invalidate();
     }
 
+    // An anchored atom set free takes part in LJ again, which the lists leave out.
+    onSetFixed() { this.invalidate(); }
+
     // Atoms added since the flags were last sized: not always charged, anchored as store.fixed.
     _flags(store) {
         const { count, fixed } = store;
@@ -214,7 +218,7 @@ export class PackedPairForce extends Force {
 
     build(store, sim) {
         const t0 = performance.now();
-        const { x, y, charge, count } = store;
+        const { x, y, charge, fixed, body, count } = store;
         this._flags(store);
         this._types(store);
         const W = sim.width, H = sim.height, hH = 0.5 * H, hW = 0.5 * W;
@@ -244,8 +248,7 @@ export class PackedPairForce extends Force {
         let n = 0;
         for (let i = 0; i < count; i++) {
             if (ljType[i] < 0 && charge[i] === 0 && !alwaysCharged[i]) continue;
-            const xi = px ? x[i] - W * Math.floor(x[i] / W) : x[i];
-            const c = Math.min(nx - 1, Math.max(0, (xi / cw) | 0)) * ny + Math.min(ny - 1, Math.max(0, (y[i] / ch) | 0));
+            const c = cellIndex(x[i], W, nx, px) * ny + cellIndex(y[i], H, ny, true);
             cellOf[i] = c;
             cstart[c + 1]++;
             n++;
@@ -267,7 +270,7 @@ export class PackedPairForce extends Force {
             lx[a] = x[m]; ly[a] = y[m]; this.xp[a] = x[m]; this.yp[a] = y[m]; this.lx0[a] = x[m]; this.ly0[a] = y[m];
             this.lq[a] = charge[m];
             lc[a] = charge[m] !== 0 || alwaysCharged[m] ? 1 : 0;
-            lt[a] = ljType[m]; lm[a] = molId ? molId[m] : -1; lb[a] = bonded ? bonded[m] : 0; lfix[a] = anchored[m]; lcell[a] = cellOf[m];
+            lt[a] = ljType[m]; lm[a] = molId ? molId[m] : -1; lb[a] = bonded ? bonded[m] : 0; lfix[a] = anchored[m] && fixed[m] && body[m] < 0 ? 1 : 0; lcell[a] = cellOf[m];
         }
         this._buf('cStart', Int32Array, n + 1); this._buf('fStart', Int32Array, n + 1); this._buf('lStart', Int32Array, n + 1);
         let nC = 0, nF = 0, nL = 0, nX = 0;

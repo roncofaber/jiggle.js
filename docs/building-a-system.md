@@ -470,7 +470,7 @@ Pair, fix, bond, angle and trigonal styles are looked up by name in registries. 
 
 ### Writing a force
 
-A force is any object with `apply(store, sim)`, which adds forces in kcal/(mol Å) to `store.fx` and `store.fy`, and optionally `potentialEnergy(store, sim)` in kcal/mol for `sim.energy()`. A species pair style is easiest as a `PairForce`, which brings mixing, explicit pairs, the cell and Verlet lists and special weights. The style supplies its per-pair entry, `force(entry, r2)` (the force over r) and `energy(entry, r2)`. The LAMMPS `gauss` pair style:
+A force is any object with `apply(store, sim)`, which adds forces in kcal/(mol Å) to `store.fx` and `store.fy`, and optionally `potentialEnergy(store, sim)` in kcal/mol for `sim.energy()`. A species pair style is easiest as a `PairForce`, which brings mixing, explicit pairs, the Verlet list and special weights. The style supplies its per-pair entry (`null` for a pair that does not interact), `force(entry, r2)` (the force over r) and `energy(entry, r2)`. The LAMMPS `gauss` pair style:
 
 ```js
 import { createSystem, registerPairStyle, PairForce } from 'jiggle.js';

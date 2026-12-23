@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
     Simulation, ParticleStore, CellGrid, LJForce, LangevinThermostat, BerendsenThermostat,
     NoseHooverChainThermostat, CSVRThermostat, RegionalCSVRThermostat, AndersenThermostat, PeriodicBoundary, SlabBoundary, AbsorbingBoundary, ReflectiveBoundary, MouseForce, MorseForce, KB, FORCE_CONV,
-    createSystem, createRng, KinematicSite, VelocityVerletIntegrator,
+    createSystem, createRng, KinematicSite, VelocityVerletIntegrator, RigidBodySet, SpringForce, BoundaryForce,
 } from '../src/index.js';
 import { xoshiro128ss } from '../src/utils/random.js';
 
@@ -694,4 +694,133 @@ test('relax runs damped steps and restores everything, even when a step throws',
 test('the generator is xoshiro128**, of period 2^128 - 1', () => {
     const next = xoshiro128ss(1, 2, 3, 4);
     assert.deepEqual(Array.from({ length: 6 }, next), [11520, 0, 5927040, 70819200, 2031721883, 1637235492]);
+});
+
+// A system of ions, neutral atoms and rigid dimers, some across the periodic edges, changed after its build, against
+// one built in the state the changes left: the same forces and energy, whatever the pair style.
+const DIMER = [{ species: 'P', dx: -0.9, dy: 0 }, { species: 'M', dx: 0.9, dy: 0 }];
+const STYLES = {
+    'lj/cut/coul/dsf': {}, 'lj/sf/coul/dsf': {}, 'lj/sf/coul/long': { kspace: { style: 'pppm', accuracy: 1e-6 } },
+};
+const buildMixed = (style, { width, height, atoms, molecules, fixes = [], groups = {} }) => createSystem({
+    box: { width, height }, seed: 1, neighbor: { skin: 1 },
+    forceField: {
+        P: { mass: 10, q: 0.5, epsilon: 0.1, sigma: 2.5 }, M: { mass: 12, q: -0.5, epsilon: 0.2, sigma: 2.2 }, N: { mass: 20, epsilon: 0.3, sigma: 2.6 },
+    },
+    atoms, rigid: { templates: { D: DIMER }, molecules }, groups, fixes,
+    pair: { style, cutoff: 8 }, ...STYLES[style],
+});
+const grid = (n, L, f) => Array.from({ length: n * n }, (_, k) => f((k % n + 0.02) * L / n, (Math.floor(k / n) + 0.02) * L / n, k));
+const mixed = (style, extra) => buildMixed(style, {
+    width: 36, height: 36, ...extra,
+    atoms: grid(4, 36, (x, y, k) => ({ species: 'PMN'[k % 3], x: x + 4.5, y, ...(k % 3 === 2 ? {} : { q: k % 2 ? 0.5 : -0.5 }) })),
+    molecules: grid(4, 36, (x, y, k) => ({ template: 'D', x, y: y + 4.5, theta: k })),
+});
+
+function matchesFresh(sim, style, what) {
+    const s = sim.store, set = sim.sets.find(q => q instanceof RigidBodySet), free = [];
+    for (let i = 0; i < s.count; i++) if (s.body[i] < 0) free.push(i);
+    const molecules = Array.from({ length: set?.count ?? 0 }, (_, b) => ({ template: 'D', x: set.x[b], y: set.y[b], theta: set.theta[b] }));
+    const fresh = buildMixed(style, {
+        width: sim.width, height: sim.height, molecules, atoms: free.map(i => ({ species: s.species[i], x: s.x[i], y: s.y[i], q: s.charge[i] })),
+    });
+    const order = [...free, ...(set ? set.members.subarray(0, 2 * set.count) : [])];
+    order.forEach((i, k) => { fresh.store.charge[k] = s.charge[i]; });
+    sim.computeForces();
+    fresh.computeForces();
+    const tol = style === 'lj/sf/coul/long' ? 2e-3 : 1e-7;
+    order.forEach((i, k) => {
+        for (const c of ['fx', 'fy']) assert.ok(Math.abs(s[c][i] - fresh.store[c][k]) < tol, `${style}, ${what}: ${c}[${i}] ${s[c][i]} != ${fresh.store[c][k]}`);
+    });
+    const [u, v] = [sim.energy().potential, fresh.energy().potential];
+    assert.ok(Math.abs(u - v) < tol * 10, `${style}, ${what}: energy ${u} != ${v}`);
+}
+
+test('a system changed after its build has the forces of one built that way', () => {
+    for (const style of Object.keys(STYLES)) {
+        const sim = mixed(style);
+        sim.computeForces();
+        const set = sim.sets.find(q => q instanceof RigidBodySet);
+        for (const [x, y] of [[16, 11], [16, 14], [20, 11]]) {
+            const i = sim.store.count;
+            sim.addParticle({ species: 'P', mass: 10, charge: 0.5, x: x - 0.9, y }).addParticle({ species: 'M', mass: 12, charge: -0.5, x: x + 0.9, y });
+            sim.topology.adopt(set, [i, i + 1]);
+        }
+        matchesFresh(sim, style, 'bodies added');
+        for (const i of [0, 5, 7]) sim.removeParticle(i);
+        matchesFresh(sim, style, 'atoms removed');
+        sim.resize(41, 39);
+        matchesFresh(sim, style, 'box resized');
+        sim.step();
+        assert.ok(Math.abs(set.x[5] - set.x[4]) > 5, 'bodies keep their scaled places');
+        sim.topology.dissolve(set, set.count - 1);
+        matchesFresh(sim, style, 'a body dissolved');
+        for (let i = 0; i < sim.store.count; i++) sim.store.charge[i] *= 4;
+        sim.topology.setCharge(0, sim.store.charge[0] * 1.01);
+        matchesFresh(sim, style, 'charges raised');
+        sim.removeSet(set);
+        assert.ok(sim.store.body.subarray(0, sim.store.count).every(b => b < 0) && !sim.store.fixed.subarray(0, sim.store.count).includes(1), 'the members are free atoms');
+        matchesFresh(sim, style, 'set removed');
+    }
+});
+
+test('atoms frozen at the build interact once they are set free', () => {
+    const sim = mixed('lj/sf/coul/dsf', { groups: { g: [...Array(16).keys()] }, fixes: [{ style: 'freeze', group: 'g' }] });
+    sim.store.x[1] = sim.store.x[0] + 3.2;
+    sim.computeForces();
+    sim.setFixed(sim.groups.get('g').indices, false);
+    matchesFresh(sim, 'lj/sf/coul/dsf', 'atoms freed');
+});
+
+test('changes that move the conserved energy start a new epoch, and a neighbour query follows a resize', () => {
+    const sim = mixed('lj/sf/coul/dsf');
+    const steps = [() => sim.setFixed(0), () => sim.addParticle({ species: 'N', mass: 20, x: 1, y: 1 }), () => sim.removeParticle(0), () => sim.resize(30, 30)];
+    sim.query.within(1, 9);
+    for (const change of steps) {
+        const epoch = sim.ledger.epoch;
+        change();
+        assert.ok(sim.ledger.epoch > epoch, change.toString());
+    }
+    const near = [...Array(sim.store.count).keys()].filter(j => j !== 1 && sim.query.distance(1, j) <= 9);
+    assert.deepEqual(Array.from(sim.query.within(1, 9)).sort((a, b) => a - b), near);
+    assert.throws(() => sim.resize(0, 30), /positive/);
+});
+
+test('a resize keeps constrained bonds at their length and scales tether points', () => {
+    const sim = createSystem({
+        box: { width: 30, height: 30 }, forceField: { A: { mass: 10, epsilon: 0.1, sigma: 3 }, bonds: { b: { K: 100, r0: 1.5 } } },
+        atoms: [{ species: 'A', x: 10, y: 10 }, { species: 'A', x: 11.5, y: 10 }], bond: { style: 'harmonic' }, bonds: [['b', 0, 1]],
+        constraints: [{ style: 'shake', bonds: ['b'] }], pair: { style: 'lj/cut', cutoff: 8 },
+        fixes: [{ style: 'restrain', entries: [{ atom: 0, point: { x: 10, y: 10 }, k: 1 }] }],
+    });
+    sim.resize(36, 36);
+    assert.ok(Math.abs(sim.query.distance(0, 1) - 1.5) < 1e-4);
+    const { px, py } = sim.forces.find(f => f.entries).entries[0];
+    assert.ok(Math.abs(px - 12) < 1e-12 && Math.abs(py - 12) < 1e-12);
+});
+
+test('a kinematic site glides inside a box that is not periodic in y', () => {
+    const sim = new Simulation({ width: 50, height: 50, boundary: new ReflectiveBoundary() });
+    sim.addParticle({ x: 25, y: 2 });
+    const site = new KinematicSite({ index: 0, cutoff: 8, sigma: 3, epsilon: 1, ljType: [-1] });
+    sim.addForce(site);
+    site.setTarget({ x: 25, y: 2 });
+    site.setTarget({ x: 25, y: 48 }, 2);
+    site.move(sim);
+    assert.equal(sim.store.y[0], 25);
+});
+
+test('springs take the minimum image and follow removed atoms, and an edge force accelerates every mass alike', () => {
+    const sim = new Simulation({ width: 50, height: 50 });
+    for (const x of [20, 49, 30, 1]) sim.addParticle({ x, y: 25, mass: x });
+    const spring = new SpringForce({ bonds: [[1, 3], [0, 2, 10]], stiffness: 1, damping: 0 });
+    spring.calibrate(sim.store, sim);
+    sim.addForce(spring).removeParticle(0);
+    assert.deepEqual(spring.bonds, [[1, 0, 2]]);
+    sim.computeForces();
+    assert.ok(Math.abs(sim.store.fx[0]) < 1e-12);
+    const walls = new Simulation({ width: 100, height: 100 });
+    for (const mass of [1, 16]) walls.addParticle({ x: 0, y: 50, mass });
+    walls.addForce(new BoundaryForce({ strength: 0.05 })).computeForces();
+    for (const i of [0, 1]) assert.ok(Math.abs(walls.store.fx[i] * FORCE_CONV / walls.store.mass[i] - 0.05) < 1e-12);
 });

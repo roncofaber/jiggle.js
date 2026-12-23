@@ -89,10 +89,11 @@ export class KinematicSite extends Force {
         if (!Number.isInteger(steps) || steps <= 0) throw new RangeError('KinematicSite: steps must be a positive integer');
         const W = sim.width, H = sim.height;
         c.x = Math.min(W, Math.max(0, point.x));
-        c.y = ((point.y % H) + H) % H;
+        const wrapY = sim.boundary.periodicY;
+        c.y = wrapY ? ((point.y % H) + H) % H : Math.min(H, Math.max(0, point.y));
         if (this.active) {
             let dy = c.y - store.y[i];
-            dy -= H * Math.round(dy / H);
+            if (wrapY) dy -= H * Math.round(dy / H);
             c.left = steps; c.dx = (c.x - store.x[i]) / steps; c.dy = dy / steps;
             return;
         }
@@ -111,14 +112,14 @@ export class KinematicSite extends Force {
     // Called by the integrator after the drifts, before the forces
     move(sim) {
         if (!this.active) return;
-        const c = this._target, store = sim.store, i = this.index, H = sim.height;
+        const c = this._target, store = sim.store, i = this.index, H = sim.height, wrapY = sim.boundary.periodicY;
         if (c.left > 0) {
             c.left--;
             const x0 = store.x[i], y0 = store.y[i];
             store.x[i] = c.left === 0 ? c.x : store.x[i] + c.dx;
-            store.y[i] = c.left === 0 ? c.y : wrapCoordinate(store.y[i] + c.dy, H);
+            store.y[i] = c.left === 0 ? c.y : wrapY ? wrapCoordinate(store.y[i] + c.dy, H) : store.y[i] + c.dy;
             let dy = store.y[i] - y0;
-            dy -= H * Math.round(dy / H);
+            if (wrapY) dy -= H * Math.round(dy / H);
             this._pending = { dx: store.x[i] - x0, dy, fx: this.fx, fy: this.fy };
         }
         if (this._grow < this.growSteps) { this._setScale(++this._grow / this.growSteps); this._bump(); }
@@ -188,6 +189,12 @@ export class KinematicSite extends Force {
             if (this.kernel && charge[i] !== 0) e += q * charge[i] * this.kernel.energyR2(d2);
         }
         return e;
+    }
+
+    onResize(sx, sy) {
+        const c = this._target;
+        c.x *= sx; c.dx *= sx; c.y *= sy; c.dy *= sy;
+        this.probe.x *= sx; this.probe.y *= sy;
     }
 
     assertRemovable(index) {

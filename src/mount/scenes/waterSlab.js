@@ -31,12 +31,13 @@ export function layout({ cssWidth }, limits = {}, { auLayers = 3, ljCutoff = 6, 
 }
 
 async function loadStart(start) {
-    if (typeof start !== 'string') return start;
+    if (typeof start !== 'string') return { state: start, warning: null };
     try {
         const r = await fetch(start);
-        return r.ok ? await r.json() : null;
-    } catch {
-        return null;
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return { state: await r.json(), warning: null };
+    } catch (err) {
+        return { state: null, warning: `Stored start ${start} could not be loaded: ${err.message}` };
     }
 }
 
@@ -49,8 +50,8 @@ export async function createWaterSlabScene(options = {}, view, hooks = {}) {
     const { start, layout: limits, sampleEveryFs = 10, profileWindowFs = 10000, rampKPerPs = 50, ...slabOptions } = options;
     const box = layout(view, limits, slabOptions);
     const opts = { ...slabOptions, width: box.width, height: box.height, window: Math.round(profileWindowFs / sampleEveryFs) };
-    const state = await loadStart(start ?? null);
-    let slab = null, warning = null;
+    const loaded = await loadStart(start ?? null), { state } = loaded;
+    let slab = null, { warning } = loaded;
     if (state) {
         try { slab = createWaterSlab({ ...opts, start: state }); } catch (err) { warning = 'Stored start unusable: ' + err.message; }
     }

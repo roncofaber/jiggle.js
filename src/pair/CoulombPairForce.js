@@ -1,19 +1,22 @@
 import { checkCutoff } from '../boundary/wrap.js';
 import { SpecialPairs } from '../core/SpecialPairs.js';
 import { SpecialWeights } from './SpecialWeights.js';
+import { VerletList } from './VerletList.js';
 import { Force } from '../force/Force.js';
 
-// Real-space Coulomb pairs within kernel.rc for any Simulation, through a cell list and the boundary's minimum
-// image (needs rc below half of each periodic box length). exclude(i, j) marks pairs left out of the real-space
+// Real-space Coulomb pairs within kernel.rc for any Simulation, through a neighbour list (kept between steps
+// with skin > 0) and the minimum image (needs rc below half of each periodic box length). exclude(i, j) marks pairs left out of the real-space
 // sum; with a kernel that has exclusion tables (EwaldKernel) they get its correction instead, which assumes
 // excluded pairs lie within rc of each other, as atoms of one molecule do.
 export class CoulombPairForce extends Force {
-    constructor({ kernel, exclude = null }) {
+    constructor({ kernel, exclude = null, skin = 0 }) {
         super();
+        if (!Number.isFinite(skin) || skin < 0) throw new RangeError('skin must be finite and non-negative');
         this.kernel = kernel;
         this.exclude = exclude;
-        this._head = null;
-        this._next = null;
+        this.skin = skin;
+        this._list = new VerletList();
+        this._charged = null;
         this._special = new SpecialWeights(['coul', 'lj']);
     }
 
@@ -38,66 +41,65 @@ export class CoulombPairForce extends Force {
 
     assertRemovable() { if (this._special.special) SpecialPairs.refuseRemoval(this); }
 
-    _pairs(store, sim, visit) {
-        const { x, y, charge, count } = store, { rc2 } = this.kernel, bc = sim.boundary;
-        const rc = this.kernel.rc, W = sim.width, H = sim.height;
-        checkCutoff(sim, rc, 'CoulombPairForce');
-        const nx = Math.max(1, Math.floor(W / rc)), ny = Math.max(1, Math.floor(H / rc));
-        const exclude = this.exclude, corrected = !!this.kernel.exclusionFOverR, special = this._special.now(), wc = this._special.w?.coul, wl = this._special.w?.lj;
-        const check = (i, j) => {
-            const mi = bc.minImage(x[i] - x[j], y[i] - y[j], sim), dx = mi[0], dy = mi[1], r2 = dx * dx + dy * dy;
-            const level = special ? special.level(i, j) : 0;
-            if ((level && wc[level] === 0 && (corrected || wl[level] === 0)) || (exclude && exclude(i, j))) { if (corrected) visit(i, j, dx, dy, r2, true, 1); return; }
-            if (r2 < rc2) visit(i, j, dx, dy, r2, false, level ? wc[level] : 1);
-        };
-        if (nx < 3 || ny < 3) {
-            for (let i = 0; i < count; i++) {
-                if (charge[i] === 0) continue;
-                for (let j = i + 1; j < count; j++) if (charge[j] !== 0) check(i, j);
-            }
-            return;
-        }
-        const cw = W / nx, ch = H / ny;
-        if (!this._head || this._head.length !== nx * ny) this._head = new Int32Array(nx * ny);
-        if (!this._next || this._next.length < count) this._next = new Int32Array(count);
-        const head = this._head.fill(-1), next = this._next, cell = new Int32Array(count);
-        for (let i = 0; i < count; i++) {
-            if (charge[i] === 0) { cell[i] = -1; continue; }
-            const c = Math.min(nx - 1, Math.max(0, (x[i] / cw) | 0)) * ny + Math.min(ny - 1, Math.max(0, (y[i] / ch) | 0));
-            cell[i] = c; next[i] = head[c]; head[c] = i;
-        }
-        const px = bc.periodicX, py = bc.periodicY;
-        for (let i = 0; i < count; i++) {
-            if (cell[i] < 0) continue;
-            const ci = (cell[i] / ny) | 0, cj = cell[i] % ny;
-            for (let ox = -1; ox <= 1; ox++) {
-                let ax = ci + ox;
-                if (px) ax = (ax + nx) % nx; else if (ax < 0 || ax >= nx) continue;
-                for (let oy = -1; oy <= 1; oy++) {
-                    let ay = cj + oy;
-                    if (py) ay = (ay + ny) % ny; else if (ay < 0 || ay >= ny) continue;
-                    for (let j = head[ax * ny + ay]; j !== -1; j = next[j]) if (j > i) check(i, j);
+    get rebuilds() { return this._list.rebuilds; }
+
+    onRemove() { this._list.invalidate(); }
+
+    _transactionClosed(id, rolledBack) { this._list.closed(id, rolledBack); }
+
+    // Which atoms are charged.
+    _mask({ charge, count }) {
+        if (!this._charged || this._charged.length < count) this._charged = new Uint8Array(charge.length);
+        for (let i = 0; i < count; i++) this._charged[i] = charge[i] !== 0 ? 1 : 0;
+        return this._charged;
+    }
+
+    // Adds the forces to fx and fy when given, and returns the energy otherwise.
+    _sum(store, sim, rows, fx, fy) {
+        const { x, y, charge } = store, { kernel: k, exclude } = this, { rc2, C } = k, corrected = !!k.exclusionFOverR;
+        const special = this._special.now(), wc = this._special.w?.coul, wl = this._special.w?.lj, plain = !special && !exclude;
+        const W = sim.width, H = sim.height, hW = W / 2, hH = H / 2, px = !!sim.boundary?.periodicX, py = !!sim.boundary?.periodicY;
+        const { n, order, start, partner } = rows;
+        let e = 0;
+        for (let a = 0; a < n; a++) {
+            const i = order[a], xi = x[i], yi = y[i], qi = charge[i];
+            let fxi = 0, fyi = 0;
+            for (let p = start[a], end = start[a + 1]; p < end; p++) {
+                const j = partner[p];
+                let dx = xi - x[j], dy = yi - y[j];
+                if (px && (dx > hW || dx < -hW)) dx -= W * Math.round(dx / W);
+                if (py && (dy > hH || dy < -hH)) dy -= H * Math.round(dy / H);
+                const r2 = dx * dx + dy * dy;
+                let excluded = false, s = 1;
+                if (!plain) {
+                    const level = special ? special.level(i, j) : 0;
+                    if ((level && wc[level] === 0 && (corrected || wl[level] === 0)) || (exclude && exclude(i, j))) {
+                        if (!corrected) continue;
+                        excluded = true;
+                    } else if (level) s = wc[level];
                 }
+                if (!excluded && r2 >= rc2) continue;
+                const qq = qi * charge[j];
+                if (!fx) {
+                    e += qq * (excluded ? k.exclusionEnergyR2(r2) : k.energyR2(r2) - (s === 1 ? 0 : (1 - s) * C / Math.sqrt(r2)));
+                    continue;
+                }
+                const f = qq * (excluded ? k.exclusionFOverR(r2) : k.fOverR(r2) - (s === 1 ? 0 : (1 - s) * C / (r2 * Math.sqrt(r2))));
+                const gx = f * dx, gy = f * dy;
+                fxi += gx; fyi += gy; fx[j] -= gx; fy[j] -= gy;
             }
+            if (fx) { fx[i] += fxi; fy[i] += fyi; }
         }
+        return e;
     }
 
     apply(store, sim) {
-        const { charge, fx, fy } = store, k = this.kernel;
-        this._pairs(store, sim, (i, j, dx, dy, r2, excluded, s) => {
-            const bare = s === 1 ? 0 : (1 - s) * k.C / (r2 * Math.sqrt(r2));
-            const f = charge[i] * charge[j] * (excluded ? k.exclusionFOverR(r2) : k.fOverR(r2) - bare);
-            fx[i] += f * dx; fy[i] += f * dy; fx[j] -= f * dx; fy[j] -= f * dy;
-        });
+        checkCutoff(sim, this.kernel.rc, 'CoulombPairForce');
+        this._sum(store, sim, this._list.update(store, sim, this.kernel.rc, this.skin, this._mask(store)), store.fx, store.fy);
     }
 
     potentialEnergy(store, sim) {
-        const { charge } = store, k = this.kernel;
-        let e = 0;
-        this._pairs(store, sim, (i, j, dx, dy, r2, excluded, s) => {
-            const bare = s === 1 ? 0 : (1 - s) * k.C / Math.sqrt(r2);
-            e += charge[i] * charge[j] * (excluded ? k.exclusionEnergyR2(r2) : k.energyR2(r2) - bare);
-        });
-        return e;
+        checkCutoff(sim, this.kernel.rc, 'CoulombPairForce');
+        return this._sum(store, sim, this._list.read(store, sim, this.kernel.rc, this.skin, this._mask(store)), null, null);
     }
 }

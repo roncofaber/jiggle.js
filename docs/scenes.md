@@ -95,7 +95,7 @@ The scene fills the canvas's CSS width and sets its height: `mount` sets `canvas
 - `layout`: the box in Å, px per Å, the canvas height in CSS px and, for the water slab, the width in CSS px of each side band of drawn gold.
 - `stats`: `physMs` and `drawMs` are the mean ms per frame spent stepping and drawing; `simSpeed` is the simulated time per ms reached and `speed` the one requested. With `debug`, `finite` says whether every position and velocity is finite; it is undefined for a scene without `finite()`, such as the lattice. Under reduced motion the event carries only `{ readout, speed: 0, simSpeed: 0 }`, after the frame.
 - `readout`: `{ temperature, timeFs }`. `temperature` is the water's translational temperature in K for the water slab, and the lattice temperature in its units style for the lattice. `timeFs` is the scene's time, in sweeps for the lattice.
-- `warning`: sent when a fetched `start` does not match the scene, which then starts fresh. A `start` URL that cannot be fetched starts fresh without a warning.
+- `warning`: sent when a fetched `start` does not match the scene, or cannot be loaded; the scene then starts fresh.
 
 ### Observing
 
@@ -168,7 +168,7 @@ With `scene: 'waterSlab'`, `options` are the [water slab options](#water-slab-op
 | `profileWindowFs` | `10000` | Simulated fs the profiles average over |
 | `rampKPerPs` | `50` | Rate in K per ps at which the thermostat target follows `call('setTemperature', T)` |
 
-A `start` that does not match the scene sends a `warning` event saying why. A URL that cannot be fetched sends none. Either way the scene starts fresh and relaxes for 500 steps before `ready`.
+A `start` that does not match the scene or cannot be loaded sends a `warning` event saying why. The scene then starts fresh and relaxes for 500 steps before `ready`.
 
 The `layout` limits default to `{ boxWidth: 205, boxHeight: 74, minScale: 4, maxScale: Infinity, minHeightPx: 440, maxHeightPx: 640 }` (Å and px):
 
@@ -516,12 +516,12 @@ Cost in the hero box (205 x 73.5 Å, 3410 charges, `cpmInvertEvery: 48`, `charge
 | `'dsf'` | 10 | | | 0.92 |
 | `'ewald'` | 6 | 1e-5 | 7490 | 257 |
 | `'ewald'` | 12 | 1e-4 | 1165 | 39 |
-| `'pppm'` | 6 | 1e-5 | 256 x 128 | 9.1 |
-| `'pppm'` | 6 | 1e-4 | 256 x 64 | 4.9 |
-| `'pppm'` | 10 | 1e-5 | 128 x 64 | 4.1 |
-| `'pppm'` | 10 | 1e-4 | 128 x 32 | 3.5 |
+| `'pppm'` | 6 | 1e-5 | 256 x 128 | 2.6 |
+| `'pppm'` | 6 | 1e-4 | 256 x 64 | 1.9 |
+| `'pppm'` | 10 | 1e-5 | 128 x 64 | 2.1 |
+| `'pppm'` | 10 | 1e-4 | 128 x 32 | 2.0 |
 
-As in LAMMPS, a longer real-space cutoff moves work off the mesh. For PPPM a cutoff near 10 Å is the better trade here; direct Ewald needs an even longer one.
+As in LAMMPS, a longer real-space cutoff moves work off the mesh. For PPPM a cutoff near 10 Å is the better trade at an accuracy of 1e-5 here; direct Ewald needs an even longer one.
 
 ### Constant-potential electrodes (DSF and screened Coulomb)
 

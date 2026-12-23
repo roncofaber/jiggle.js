@@ -1,5 +1,5 @@
 import { greens, backgroundEnergy, kCutoff, checkPeriodicBox, reciprocalPairTable } from './ewald2d.js';
-import { fft2d } from '../utils/fft.js';
+import { fft2d, realFft2d } from '../utils/fft.js';
 import { Force } from '../force/Force.js';
 
 const TWO_PI = 2 * Math.PI;
@@ -8,6 +8,8 @@ const MIN_MESH = 8;
 const MAX_POINTS = 1 << 18;
 
 const sinc = x => (Math.abs(x) < 1e-12 ? 1 : Math.sin(x) / x);
+const MESH_STATE = ['_W', '_H', '_area', '_qScale', '_table', '_madelung', 'mx', 'my', 'hx', 'hy', 'G', 'estimatedError', '_re', '_im', '_fr', '_fi'];
+const isPow2 = n => Number.isInteger(n) && n > 0 && (n & (n - 1)) === 0;
 const signed = (i, n) => (i < n / 2 ? i : i - n);
 
 // Particle-particle particle-mesh for the reciprocal part of the quasi-2D Ewald sum (Hockney and Eastwood):
@@ -20,7 +22,7 @@ export class PPPMForce extends Force {
         super();
         if (!Number.isFinite(accuracy) || accuracy <= 0 || accuracy >= 1) throw new RangeError('accuracy must be in (0, 1)');
         if (!Number.isInteger(order) || order < 2 || order > 7) throw new RangeError('order must be an integer from 2 to 7');
-        if (mesh !== null && !(Array.isArray(mesh) && mesh.length === 2)) throw new RangeError('mesh must be [mx, my] or null');
+        if (mesh !== null && !(Array.isArray(mesh) && mesh.length === 2 && mesh.every(isPow2))) throw new RangeError('mesh must be [mx, my], two powers of two, or null');
         this.kernel = kernel;
         this.accuracy = accuracy;
         this.order = order;
@@ -28,15 +30,39 @@ export class PPPMForce extends Force {
         this._W = NaN;
         this._H = NaN;
         this._table = null;
+        this._aside = null;
     }
 
-    // The mesh is chosen once per box from the charges present then (as LAMMPS does at init).
+    // The mesh is chosen for the box and the charges present (as LAMMPS does at init), and again when the charges have
+    // grown until its error estimate no longer meets the accuracy; it is never coarsened in between.
     setup(sim, store = null) {
-        if (sim.width === this._W && sim.height === this._H) return;
+        const sameBox = sim.width === this._W && sim.height === this._H;
+        if (sameBox && (this.mesh || !store)) return;
         let q2 = 0, nq = 0;
-        if (store) for (let i = 0; i < store.count; i++) if (store.charge[i] !== 0) { q2 += store.charge[i] ** 2; nq++; }
-        this._qScale = nq ? q2 / Math.sqrt(nq) : 1;
+        if (store) { const { charge, count } = store; for (let i = 0; i < count; i++) { const q = charge[i]; if (q !== 0) { q2 += q * q; nq++; } } }
+        const qScale = nq ? q2 / Math.sqrt(nq) : 1;
+        if (sameBox && (!nq || this.estimatedError / this._qScale * qScale <= this.accuracy)) return;
         checkPeriodicBox(sim, this.kernel.rc);
+        const tx = sim.topology?._tx;
+        if (tx && !this._aside) this._aside = { tx: sim.topology._txCount, state: MESH_STATE.map(k => this[k]) };
+        try {
+            this._choose(sim, qScale);
+        } catch (e) {
+            this._W = NaN;
+            throw e;
+        }
+    }
+
+    // A mesh chosen inside a transaction goes with its rollback, so the steps after it are as if it had never begun.
+    _transactionClosed(id, rolledBack) {
+        const a = this._aside;
+        if (!a || a.tx !== id) return;
+        if (rolledBack) MESH_STATE.forEach((k, n) => { this[k] = a.state[n]; });
+        this._aside = null;
+    }
+
+    _choose(sim, qScale) {
+        this._qScale = qScale;
         const W = sim.width, H = sim.height;
         this._W = W; this._H = H; this._area = W * H;
         this._table = null;
@@ -66,6 +92,12 @@ export class PPPMForce extends Force {
     _influence(mx, my) {
         const W = this._W, H = this._H, A = this._area, { alpha, C } = this.kernel, P = this.order;
         const hx = W / mx, hy = H / my, G = new Float64Array(mx * my);
+        // Squared assignment weights of the aliases, per axis.
+        const weights = (n, L, h) => Float64Array.from({ length: n * (2 * ALIASES + 1) }, (_, k) => {
+            const i = Math.floor(k / (2 * ALIASES + 1)), a = k % (2 * ALIASES + 1) - ALIASES;
+            return sinc((TWO_PI * signed(i, n) / L + TWO_PI * a / h) * h / 2) ** (2 * P);
+        });
+        const wx = weights(mx, W, hx), wy = weights(my, H, hy);
         let Q = 0;
         for (let i = 0; i < mx; i++) {
             const si = signed(i, mx), kx = TWO_PI * si / W;
@@ -74,9 +106,9 @@ export class PPPMForce extends Force {
                 if (k2 === 0) continue;
                 let sumU2 = 0, num = 0, ref = 0;
                 for (let a = -ALIASES; a <= ALIASES; a++) {
-                    const kxm = kx + TWO_PI * a / hx, ux = sinc(kxm * hx / 2) ** P;
+                    const kxm = kx + TWO_PI * a / hx, ux2 = wx[(2 * ALIASES + 1) * i + a + ALIASES];
                     for (let b = -ALIASES; b <= ALIASES; b++) {
-                        const kym = ky + TWO_PI * b / hy, u2 = (ux * sinc(kym * hy / 2) ** P) ** 2, g = greens(kxm, kym, alpha, C, A);
+                        const kym = ky + TWO_PI * b / hy, u2 = ux2 * wy[(2 * ALIASES + 1) * j + b + ALIASES], g = greens(kxm, kym, alpha, C, A);
                         sumU2 += u2;
                         num += u2 * (kx * kxm + ky * kym) * g;
                         ref += (kxm * kxm + kym * kym) * g * g;
@@ -137,7 +169,7 @@ export class PPPMForce extends Force {
 
     // Mesh charge of the n prepared charges, transformed in place; returns their total charge.
     _spread(n) {
-        const re = this._re.fill(0), im = this._im.fill(0), P = this.order;
+        const re = this._re.fill(0), im = this._im, P = this.order;
         const { _gx: gx, _gy: gy, _wx: wx, _wy: wy, _q: qs } = this;
         let Q = 0;
         for (let c = 0; c < n; c++) {
@@ -148,7 +180,7 @@ export class PPPMForce extends Force {
                 for (let b = 0; b < P; b++) re[row + gy[o + b]] += qa * wy[o + b];
             }
         }
-        fft2d(re, im, this.mx, this.my);
+        realFft2d(re, im, this.mx, this.my);
         return Q;
     }
 

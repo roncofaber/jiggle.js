@@ -87,3 +87,7 @@ test('a harmonic restraint pulls one particle toward its center and reports its 
     bias(store);
     assert.equal(store.fx[1], 4);
 });
+
+test('a radial distribution past half the periodic height is refused', () => {
+    assert.throws(() => new RadialDistribution({ rMax: 11, bin: 1, height: 20, region: [0, 50] }), /half the periodic height/);
+});

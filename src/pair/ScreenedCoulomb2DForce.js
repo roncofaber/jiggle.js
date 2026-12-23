@@ -1,16 +1,20 @@
 import { checkCutoff } from '../boundary/wrap.js';
 import { besselK0, besselK1 } from '../utils/bessel.js';
+import { tableSizeFor } from './DSFKernel.js';
+import { VerletList } from './VerletList.js';
 import { Force } from '../force/Force.js';
 
 // 2D screened Coulomb: U = C qi qj K0(r/lambda), shifted-force at rc.
-// Force/r is tabulated against r^2, so the pair loop has no sqrt or Bessel call.
+// Force/r is tabulated against r^2, so the pair loop has no sqrt or Bessel call; past a cutoff of 24 the default table
+// grows with its square, so that the force stays the gradient of the energy.
 export class ScreenedCoulomb2DForce extends Force {
-    constructor({ coupling, lambda, rcMult = 4, rMin = 1.5, tableSize = 4096 }) {
+    constructor({ coupling, lambda, rcMult = 4, rMin = 1.5, tableSize }) {
         super();
         this.C      = coupling;
         this.lambda = lambda;
         this.rc     = rcMult * lambda;
         this.rc2    = this.rc * this.rc;
+        tableSize ??= tableSizeFor(this.rc, 'ScreenedCoulomb2DForce', { size: 4096, rc2: 576 });
         this.n      = tableSize;
 
         const Fc = coupling * besselK1(rcMult) / lambda;
@@ -29,7 +33,8 @@ export class ScreenedCoulomb2DForce extends Force {
             : shiftedEnergy(r);
         this.eTable = new Float64Array(tableSize + 2);
         for (let k = 0; k <= tableSize + 1; k++) this.eTable[k] = this.energy(Math.sqrt(k / tableSize * this.rc2));
-        this.sites  = [];
+        this._list  = new VerletList();
+        this._charged = null;
         this.probe  = null;
         this.probeRepulsionSkip = null;
     }
@@ -48,54 +53,11 @@ export class ScreenedCoulomb2DForce extends Force {
 
     _forEachPair(store, sim, pair) {
         checkCutoff(sim, this.rc, 'ScreenedCoulomb2DForce');
-        const { x, y, charge, count } = store;
-        const sites = this.sites;
-        sites.length = 0;
-        for (let i = 0; i < count; i++) if (charge[i] !== 0) sites.push(i);
-
-        const bc        = sim.boundary;
-        const periodic  = bc?.isPeriodic ?? false;
-        const periodicX = bc?.periodicX ?? periodic;
-        const periodicY = bc?.periodicY ?? periodic;
-        const nx        = Math.max(1, Math.floor(sim.width / this.rc));
-        const ny        = Math.max(1, Math.floor(sim.height / this.rc));
-        const cellW     = sim.width / nx;
-        const cellH     = sim.height / ny;
-
-        if ((periodicX && nx < 3) || (periodicY && ny < 3)) {
-            for (let a = 0; a < sites.length; a++) {
-                for (let b = a + 1; b < sites.length; b++) pair(sites[a], sites[b]);
-            }
-            return;
-        }
-
-        if (!this._head || this._head.length !== nx * ny) this._head = new Int32Array(nx * ny);
-        if (!this._next || this._next.length < count) this._next = new Int32Array(count);
-        const head = this._head.fill(-1), next = this._next;
-        const cx = i => Math.min(nx - 1, Math.max(0, (x[i] / cellW) | 0));
-        const cy = i => Math.min(ny - 1, Math.max(0, (y[i] / cellH) | 0));
-        for (const i of sites) {
-            const c = cx(i) * ny + cy(i);
-            next[i] = head[c];
-            head[c] = i;
-        }
-
-        for (const i of sites) {
-            const ci = cx(i), cj = cy(i);
-            for (let ox = -1; ox <= 1; ox++) {
-                let ax = ci + ox;
-                if (periodicX) ax = (ax + nx) % nx;
-                else if (ax < 0 || ax >= nx) continue;
-                for (let oy = -1; oy <= 1; oy++) {
-                    let ay = cj + oy;
-                    if (periodicY) ay = (ay + ny) % ny;
-                    else if (ay < 0 || ay >= ny) continue;
-                    for (let j = head[ax * ny + ay]; j !== -1; j = next[j]) {
-                        if (j > i) pair(i, j);
-                    }
-                }
-            }
-        }
+        const { charge, count } = store;
+        if (!this._charged || this._charged.length < count) this._charged = new Uint8Array(charge.length);
+        for (let i = 0; i < count; i++) this._charged[i] = charge[i] !== 0 ? 1 : 0;
+        const { n, order, start, partner } = this._list.update(store, sim, this.rc, 0, this._charged);
+        for (let a = 0; a < n; a++) for (let p = start[a]; p < start[a + 1]; p++) pair(order[a], partner[p]);
     }
 
     potentialEnergy(store, sim) {

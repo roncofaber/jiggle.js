@@ -1,4 +1,4 @@
-import { checkCutoff } from '../boundary/wrap.js';
+import { checkCutoff, cellIndex } from '../boundary/wrap.js';
 import { KB } from '../utils/units.js';
 import { createRng } from '../utils/random.js';
 import { reciprocalPairTable } from '../kspace/ewald2d.js';
@@ -302,6 +302,16 @@ export class ConstantPotential extends Force {
 
     onResize() { this._stale = true; this._needFactor = true; }
 
+    assertRemovable(index) {
+        if (this.gold.includes(index)) throw new RangeError(`ConstantPotential: cannot remove atom ${index}, which belongs to an electrode`);
+    }
+
+    onRemove(index, last) {
+        const a = this.gold.indexOf(last);
+        if (a >= 0) this.gold[a] = index;
+        this._stale = true;
+    }
+
     _solve(q, b) {
         const it = this._cg(q, b);
         if (it >= 0) return it;
@@ -390,8 +400,8 @@ export class ConstantPotential extends Force {
         const nx = Math.max(1, Math.floor(W / rc)), ny = Math.max(1, Math.floor(H / rc));
         if (!this._head || this._head.length !== nx * ny) this._head = new Int32Array(nx * ny);
         if (!this._next || this._next.length < count) this._next = new Int32Array(count);
-        const head = this._head.fill(-1), next = this._next, cw = W / nx, ch = H / ny;
-        const cx = v => Math.min(nx - 1, Math.max(0, (v / cw) | 0)), cy = v => Math.min(ny - 1, Math.max(0, (v / ch) | 0));
+        const head = this._head.fill(-1), next = this._next;
+        const cx = v => cellIndex(v, W, nx, true), cy = v => cellIndex(v, H, ny, true);
         for (let j = 0; j < count; j++) {
             if (isGold[j] || charge[j] === 0) continue;
             const c = cx(x[j]) * ny + cy(y[j]);
@@ -524,12 +534,11 @@ export class ConstantPotential extends Force {
 
         const nx = Math.max(1, Math.floor(sim.width / rc));
         const ny = Math.max(1, Math.floor(sim.height / rc));
-        const cellW = sim.width / nx, cellH = sim.height / ny;
         if (!this._head || this._head.length !== nx * ny) this._head = new Int32Array(nx * ny);
         if (!this._next || this._next.length < count) this._next = new Int32Array(count);
         const head = this._head.fill(-1), next = this._next;
-        const cx = v => Math.min(nx - 1, Math.max(0, (v / cellW) | 0));
-        const cy = v => Math.min(ny - 1, Math.max(0, (v / cellH) | 0));
+        const cx = v => cellIndex(v, sim.width, nx, false);
+        const cy = v => cellIndex(v, H, ny, wrap);
         // Only sites within rc of an active gold atom contribute: skip the band between the electrodes.
         const mid = 0.5 * sim.width;
         let reachL = -Infinity, reachR = Infinity;

@@ -147,3 +147,26 @@ test('a cutoff above half a periodic box length is refused, since the pairs woul
     assert.throws(() => new CoulombPairForce({ kernel: new DSFKernel({ cutoff: 20 }) }).apply(sim.store, sim), /half/);
     assert.throws(() => createElectrodeSlab({ width: 90, height: 36, chargeMode: 'potential' }), /half/);
 });
+
+test('a rigid member past the periodic edge meets its neighbours across it', () => {
+    const sim = new Simulation({ width: 40, height: 40 });
+    sim.addParticle({ x: 40.7, y: 20, charge: 1 }).addParticle({ x: 8.4, y: 20, charge: -1 });
+    for (const force of [new CoulombPairForce({ kernel: new DSFKernel({ cutoff: 8 }) }), new ScreenedCoulomb2DForce({ coupling: 100, lambda: 2 })]) {
+        sim.store.resetForces();
+        force.apply(sim.store, sim);
+        assert.ok(sim.store.fx[0] > 0 && sim.store.fx[1] < 0, force.constructor.name);
+    }
+});
+
+test('a screened Coulomb table with a long screening length keeps its force the gradient of its energy', () => {
+    const f = new ScreenedCoulomb2DForce({ coupling: 100, lambda: 20 }), sim = new Simulation({ width: 1000, height: 1000 });
+    sim.addParticle({ x: 500, y: 500, charge: 1 }).addParticle({ x: 502, y: 500, charge: -1 });
+    const energy = x => { sim.store.x[1] = x; return f.potentialEnergy(sim.store, sim); };
+    for (let r = 2; r < 5; r += 0.13) {
+        const h = 1e-4, slope = (energy(500 + r + h) - energy(500 + r - h)) / (2 * h);
+        sim.store.x[1] = 500 + r;
+        sim.store.resetForces();
+        f.apply(sim.store, sim);
+        assert.ok(Math.abs(sim.store.fx[1] + slope) < 2e-3 * Math.abs(slope), `r ${r}: ${sim.store.fx[1]} vs ${-slope}`);
+    }
+});

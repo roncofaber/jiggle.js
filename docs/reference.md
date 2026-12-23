@@ -37,20 +37,20 @@ A `fromMixture` group takes `species`, `count`, `radius` (or `radiusMin` and `ra
 |--------|-------------|
 | `sim.step()` | Advance one fixed-`dt` tick through `sim.integrator`; see [Dynamics](#dynamics) |
 | `sim.relax({ steps = 500, temperature, gamma = 0.1, every = 1, dt = 0.5, maxSpeed = 0.02, maxOmega = 0.1 })` | Damped steps that remove overlaps (see below) |
-| `sim.resize(width, height)` | Rescale the box and particle positions |
+| `sim.resize(width, height)` | Rescale the box with the atoms, rigid-body centres, tether points and a kinematic site's target. Rigid bodies keep their shape and constrained bonds their length. Starts a new ledger epoch; refused while a transaction is open |
 | `sim.addForce(force)` / `removeForce(force)` | Chainable; `removeForce` refuses the only force that blends species while atoms have blends |
 | `sim.addConstraint(constraint)` / `sim.removeConstraint(constraint)` | Chainable; a `Constraint` instance, applied inside the step |
 | `sim.addThermostat(t)` / `sim.removeThermostat(t)` | Chainable; `conserved` stays continuous (see below) |
 | `sim.addGroup(name, indices)` | Chainable; a named `Group` that thermostats select with `group` |
-| `sim.addRigidBodies(set)` / `sim.addSet(set)` / `sim.removeSet(set)` | Chainable; integrable sets besides the default `AtomSet` |
-| `sim.setFixed(indices, on = true)` | Fix or free atoms; the default atom set is rebuilt |
+| `sim.addRigidBodies(set)` / `sim.addSet(set)` / `sim.removeSet(set)` | Chainable; integrable sets besides the default `AtomSet`. Removing a rigid-body set dissolves its bodies into free atoms |
+| `sim.setFixed(indices, on = true)` | Fix or free atoms; the default atom set is rebuilt and a new ledger epoch starts |
 | `sim.hooks` | `{ postForce: [], endOfStep: [] }`, functions called with `sim` |
 | `sim.addSwitch(sw)` / `removeSwitch(sw)`, `sim.switches` | Chainable; starts or stops a [Switch](#switch); `switches` lists the running ones (see below) |
 | `sim.addReaction(reaction)` / `removeReaction(reaction)`, `sim.reactions` | Chainable; runs a [Reaction](reactions.md#reactions) from `endOfStep` every `every` steps until removed; `reactions` lists those added (see below) |
 | `sim.addVelocityLimit(limit)` / `removeVelocityLimit(limit)`, `sim.velocityLimits` | Chainable; a [VelocityLimit](reactions.md#stabilization-and-velocitylimit) caps a group's speed at `maxDisplacement / dt`; `velocityLimits` includes those of running stabilizations |
 | `sim.query` | The [neighbour query](#neighbour-query), built on first use |
 | `sim.staleMarks` | A counter that advances each time the forces are marked stale: an atom, set or force added or removed, or the special weights changed. A rollback keeps a mark made while its transaction was open. A cache of force state can watch it |
-| `sim.addParticle(desc)` / `removeParticle(index)` | O(1) removal. The atom's bonded terms go with it and the moved atom is renumbered in the topology. A rigid-body member throws; dissolve the body first |
+| `sim.addParticle(desc)` / `removeParticle(index)` | O(1) removal. The atom's bonded terms go with it and the moved atom is renumbered in the topology. A rigid-body member throws; dissolve the body first. An atom of a `ConstantPotential` electrode throws. Both start a new ledger epoch |
 | `sim.topology` | The `Topology`: bonds, angles, trigonals, species, special levels and rigid membership, edited with commands and transactions; see [Changing the topology](building-a-system.md#changing-the-topology) |
 | `sim.temperature()` | Instantaneous temperature, `2 KE / (dof kB)`, in the units style (K for real) |
 | `sim.degreesOfFreedom(group?)` | Two per free atom and three per planar rigid body, less those the constraints and the total momentum remove (see below) |
@@ -193,7 +193,7 @@ sim.addForce(coulomb);
 | `lambda` | required | Screening length in Å |
 | `rcMult` | `4` | Shifted-force cutoff at `rcMult * lambda` |
 | `rMin` | `1.5` | Minimum distance used by the force table (Å) |
-| `tableSize` | `4096` | Number of intervals in the force table |
+| `tableSize` | `4096` | Number of intervals in the force table; past a cutoff of 24 Å the default grows with its square |
 
 #### MorseForce
 
@@ -225,7 +225,7 @@ Morse pair potential with the same species and mixing API: `{ De, re, a }` per s
 
 #### Other pair forces
 
-- `CoulombPairForce({ kernel })`: real-space Coulomb pairs for any `Simulation`, with a `DSFKernel` or `EwaldKernel`.
+- `CoulombPairForce({ kernel, skin = 0 })`: real-space Coulomb pairs for any `Simulation`, with a `DSFKernel` or `EwaldKernel`. `skin` is the Verlet list skin in Å, as for `LJForce`.
 - `PackedPairForce({ kernel, ljCutoff, skin, shellEvery, topology, ljTypes, ljPairs, alwaysCharged, anchored, clamp })`: the water slab's cell-sorted Verlet-list Coulomb and shifted-force Lennard-Jones, behind the `lj/sf/coul/*` styles.
   - `clamp` sets the distance below which the LJ force is held, default r² = 3 Å².
   - `ljTypes` is `{ speciesName: { epsilon, sigma } }`, and `ljPairs` lists `{ types: [nameA, nameB], epsilon, sigma }`.
@@ -433,7 +433,7 @@ Measurements: `RollingProfile`, `RadialDistribution`, `MeanSquaredDisplacement`,
 
 ### effects (`src/effects`)
 
-Demo forces with no physical model behind them: `RepulsionForce({ dist, strength, minDistFrac })`, `SpringForce({ bonds: [[i, j, restLength?]], stiffness, damping })`, `AttractorForce`, `VortexForce`, `BoundaryForce` and `FlockForce`. `SpringForce` makes damped springs; `calibrate(store)` takes a missing rest length from the current positions.
+Demo forces with no physical model behind them: `RepulsionForce({ dist, strength, minDistFrac })`, `SpringForce({ bonds: [[i, j, restLength?]], stiffness, damping })`, `AttractorForce`, `VortexForce`, `BoundaryForce` and `FlockForce`. `SpringForce` makes damped springs; `calibrate(store, sim)` takes a missing rest length from the current positions, with minimum images when `sim` is given. `BoundaryForce` accelerates an atom at the wall by `strength` Å/fs², whatever its mass.
 
 ### boundary (`src/boundary`)
 

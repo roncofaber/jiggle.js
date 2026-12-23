@@ -20,11 +20,11 @@ export function erfc(x) {
 // The tables are uniform in r^2, so their default size grows with the cutoff past 20 (A in the real styles): consecutive
 // r^2 then stay at most 400 / 16384 apart, where linear interpolation of the 1/r^3 force is within 3e-4 at r = 1 and the
 // force within that of the energy's gradient. A cutoff up to 20 keeps 16384 entries; past 226, which would need more
-// than 2^21, the default is refused.
-const BASE_SIZE = 16384, BASE_R2 = 400, MAX_SIZE = 2 ** 21;
-export function tableSizeFor(cutoff, where) {
-    const n = Math.max(BASE_SIZE, Math.ceil(cutoff * cutoff / BASE_R2 * BASE_SIZE));
-    if (n > MAX_SIZE) throw new RangeError(`${where}: a cutoff of ${cutoff} needs a table of ${n} entries for accurate forces, more than the ${MAX_SIZE} allowed; use a cutoff of at most ${Math.floor(Math.sqrt(MAX_SIZE / BASE_SIZE * BASE_R2))}, or give tableSize`);
+// than 2^21, the default is refused. A smoother kernel gives its own size and the squared cutoff it is enough for.
+const MAX_SIZE = 2 ** 21;
+export function tableSizeFor(cutoff, where, { size = 16384, rc2 = 400 } = {}) {
+    const n = Math.max(size, Math.ceil(cutoff * cutoff / rc2 * size));
+    if (n > MAX_SIZE) throw new RangeError(`${where}: a cutoff of ${cutoff} needs a table of ${n} entries for accurate forces, more than the ${MAX_SIZE} allowed; use a cutoff of at most ${Math.floor(Math.sqrt(MAX_SIZE / size * rc2))}, or give tableSize`);
     return n;
 }
 

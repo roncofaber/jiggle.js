@@ -36,7 +36,7 @@ export class FlockForce extends Force {
         const bc       = sim?.boundary;
         const periodic = bc?.isPeriodic ?? false;
 
-        this._grid.build(store, pr, sim.width, sim.height);
+        this._grid.build(store, pr, sim.width, sim.height, bc);
 
         if (!this._buf || this._buf.length < count * 7) this._buf = new Float32Array(count * 7);
         const buf = this._buf;

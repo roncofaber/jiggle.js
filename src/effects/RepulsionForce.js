@@ -20,7 +20,7 @@ export class RepulsionForce extends Force {
         const bc       = sim?.boundary;
         const periodic = bc?.isPeriodic ?? false;
 
-        this._grid.build(store, dist, sim.width, sim.height);
+        this._grid.build(store, dist, sim.width, sim.height, bc);
 
         this._grid.forEachPair(count, (i, j) => {
             let dx = x[i] - x[j];

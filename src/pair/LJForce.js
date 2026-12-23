@@ -17,6 +17,7 @@ export class LJForce extends PairForce {
             species, overrides, skin, mix: ljMix,
             cutoff: raw => cutoff ?? cutoffMult * raw.sigma,
             entry: (raw, rc) => {
+                if (raw.epsilon === 0) return null;
                 const minD = minDistMult * raw.sigma;
                 // Shifted potential: subtract V(rc) so energy → 0 continuously at cutoff.
                 const src  = raw.sigma / rc;

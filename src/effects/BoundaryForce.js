@@ -1,6 +1,6 @@
 // Soft repulsion from box edges - a gentler alternative to ReflectiveBoundary.
 // Particles feel no force beyond `margin` (Å) from a wall; force grows as a
-// power law reaching `strength` (Å/fs²) at the wall itself.
+// power law reaching the acceleration `strength` (Å/fs²) at the wall itself.
 import { FORCE_CONV } from '../utils/units.js';
 import { Force } from '../force/Force.js';
 
@@ -13,13 +13,13 @@ export class BoundaryForce extends Force {
     }
 
     apply(store, sim) {
-        const { x, y, fx, fy, count } = store;
+        const { x, y, fx, fy, mass, count } = store;
         const { margin, power } = this;
-        const str       = this.strength / FORCE_CONV; // convert to kcal/(mol·Å) equivalent
         const { width, height } = sim;
         const invMargin = 1 / margin;
 
         for (let i = 0; i < count; i++) {
+            const str = this.strength * mass[i] / FORCE_CONV; // kcal/(mol·Å)
             if (x[i] < margin) {
                 fx[i] += str * Math.pow((margin - x[i]) * invMargin, power);
             } else if (x[i] > width - margin) {

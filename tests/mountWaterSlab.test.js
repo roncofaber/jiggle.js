@@ -70,3 +70,9 @@ test('the thermostat, charge mode and charge scale calls reach the running slab'
     assert.equal(scene.slab.state.chargeScale, 1.1);
     assert.equal(scene.slab.state.chargeMode, 'uniform');
 });
+
+test('a start URL that cannot be loaded starts fresh with a warning', async () => {
+    const scene = await createScene({ layout: SMALL, start: 'data:application/json,nonsense' }, view);
+    assert.equal(scene.fresh, true);
+    assert.match(scene.warning, /could not be loaded/);
+});

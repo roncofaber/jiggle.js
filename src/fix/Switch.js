@@ -284,6 +284,10 @@ export class Switch {
         return u;
     }
 
+    onResize(sx, sy) {
+        for (const { from, to } of this.restraints) for (const v of [from, to]) if (v.point) v.point = { x: v.point.x * sx, y: v.point.y * sy };
+    }
+
     assertRemovable(index) {
         if (this._atoms.has(index)) throw new RangeError(`Switch: cannot remove atom ${index}, which a running Switch holds`);
     }

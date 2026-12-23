@@ -335,3 +335,18 @@ test('sim.energy includes the finite field', async () => {
     sim.addForce(new FiniteFieldForce({ field: 0.1 }));
     assert.ok(Math.abs(sim.energy().potential - -0.1 * (0.6 * 5 - 0.6 * (20 + 30))) < 1e-12);
 });
+
+test('PPPM set up before the charges grow still meets the accuracy, and refuses a mesh its FFT cannot take', () => {
+    const { sim, store } = chargedBox({ width: 40, height: 48, n: 200, seed: 7 });
+    const kernel = new EwaldKernel({ cutoff: 6, accuracy: 1e-5 }), q = Float64Array.from(store.charge);
+    const ewald = new EwaldForce({ kernel, accuracy: 1e-10 }), pppm = new PPPMForce({ kernel, accuracy: 1e-5 });
+    for (const scale of [0, 0.001, 1]) {
+        for (let i = 0; i < store.count; i++) store.charge[i] = scale * q[i];
+        kspaceForces(pppm, store, sim);
+    }
+    const a = kspaceForces(ewald, store, sim), b = kspaceForces(pppm, store, sim);
+    let d2 = 0;
+    for (let i = 0; i < store.count; i++) d2 += (a.fx[i] - b.fx[i]) ** 2 + (a.fy[i] - b.fy[i]) ** 2;
+    assert.ok(Math.sqrt(d2 / store.count) < 1e-5 * kernel.C, `rms error ${Math.sqrt(d2 / store.count) / kernel.C}`);
+    assert.throws(() => new PPPMForce({ kernel, mesh: [48, 64] }), /powers of two/);
+});

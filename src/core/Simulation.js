@@ -2,7 +2,7 @@ import { ParticleStore }     from './ParticleStore.js';
 import { PeriodicBoundary }  from '../boundary/PeriodicBoundary.js';
 import { FORCE_CONV, KB, createUnits } from '../utils/units.js';
 import { createRng }         from '../utils/random.js';
-import { rejectUnknown }     from '../utils/validate.js';
+import { rejectUnknown, positive } from '../utils/validate.js';
 import { jitteredGrid }      from '../utils/placement.js';
 import { Group }             from './Group.js';
 import { Constraint, jointly } from '../constrain/Constraint.js';
@@ -12,6 +12,7 @@ import { NeighborQuery }     from './NeighborQuery.js';
 import { Switch }            from '../fix/Switch.js';
 import { Reaction }          from '../fix/Reaction.js';
 import { VelocityLimit }     from '../fix/VelocityLimit.js';
+import { RigidBodySet }      from '../integrate/RigidBodySet.js';
 import { AtomSet }           from '../integrate/AtomSet.js';
 import { BAOABIntegrator }   from '../integrate/BAOABIntegrator.js';
 import { LangevinThermostat } from '../thermostat/LangevinThermostat.js';
@@ -157,6 +158,7 @@ export class Simulation {
         this._refuseInTransaction('addParticle');
         this.store.add(descriptor);
         this.topology._syncIds();
+        this.ledger.bump();
         this._markForcesStale();
         this._topologyStale = true;
         return this;
@@ -164,10 +166,15 @@ export class Simulation {
 
     // Fixes or frees atom i (or each of an array of indices); a fixed atom keeps zero velocity and is not integrated.
     setFixed(indices, on = true) {
-        const { fixed, vx, vy } = this.store;
+        const { fixed, vx, vy } = this.store, value = on ? 1 : 0;
+        let changed = false;
         for (const i of typeof indices === 'number' ? [indices] : indices) {
-            fixed[i] = on ? 1 : 0;
+            if (fixed[i] !== value) { fixed[i] = value; changed = true; }
             if (on) { vx[i] = 0; vy[i] = 0; }
+        }
+        if (changed) {
+            for (const f of this.forces) f.onSetFixed?.();
+            this.ledger.bump();
         }
         this._topologyStale = true;
         return this;
@@ -193,6 +200,7 @@ export class Simulation {
         for (const l of this.velocityLimits) l.onRemove(index, last);
         this.store.remove(index);
         this.topology._renumber(last, index, id);
+        this.ledger.bump();
         this._markForcesStale();
         this._topologyStale = true;
         return this;
@@ -211,9 +219,14 @@ export class Simulation {
         return this.addSet(set);
     }
 
+    // The atoms of a rigid-body set become free atoms with the velocities they have in their bodies.
     removeSet(set) {
+        this._refuseInTransaction('removeSet');
+        if (!this._userSets.includes(set)) return this;
+        if (set instanceof RigidBodySet) while (set.count) this.topology.dissolve(set, set.count - 1);
         this._userSets = this._userSets.filter(s => s !== set);
         this._topologyStale = true;
+        this._markForcesStale();
         return this;
     }
 
@@ -537,14 +550,24 @@ export class Simulation {
 
     // ── Resize ────────────────────────────────────────────────────────
 
+    // Scales the box with everything in it: atoms, the centres of rigid bodies (which keep their shape), tether points and
+    // a kinematic site's target. Constrained bonds go back to their length.
     resize(width, height) {
+        this._refuseInTransaction('resize');
+        positive('resize: width', width);
+        positive('resize: height', height);
         const sx = width  / this.width;
         const sy = height / this.height;
         this.width  = width;
         this.height = height;
         const { x, y, count } = this.store;
         for (let i = 0; i < count; i++) { x[i] *= sx; y[i] *= sy; }
-        for (const c of this.constraints) c.onResize?.(sx, sy);
+        for (const part of [...this._userSets, ...this.constraints, ...this.forces, ...this.switches]) part.onResize?.(sx, sy);
+        for (const set of this._userSets) set.afterDrift(this);
+        const holonomic = this._holonomic();
+        if (holonomic.length) jointly(holonomic, c => c.project(this));
+        this.ledger.bump();
+        this._markForcesStale();
     }
 
     // ── Step ─────────────────────────────────────────────────────────

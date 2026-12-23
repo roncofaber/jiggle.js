@@ -522,10 +522,8 @@ export function createWaterSlab(options) {
         kinetic,
         temperatures() {
             const k = kinetic();
-            return {
-                waterTrans: k.trans / (nW * KB), waterRot: k.rot / (0.5 * nW * KB),
-                ions: k.ions / (nIon * KB), gold: k.nGold ? k.gold / (k.nGold * KB) : 0,
-            };
+            const T = (e, n) => (n ? e / (n * KB) : 0);
+            return { waterTrans: T(k.trans, nW), waterRot: T(k.rot, 0.5 * nW), ions: T(k.ions, nIon), gold: T(k.gold, k.nGold) };
         },
         potentialEnergy,
         // The conserved energy is kinetic + potential - heat - work + reservoir - topology, as Simulation.energy(); it is

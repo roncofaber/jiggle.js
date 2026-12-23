@@ -104,6 +104,10 @@ export class RestraintForce extends Force {
         sim._markForcesStale();
     }
 
+    onResize(sx, sy) {
+        for (const e of this.entries) if (e.j < 0) { e.px *= sx; e.py *= sy; }
+    }
+
     assertRemovable(index) {
         if (this.entries.some(e => e.i === index || e.j === index)) throw new RangeError(`RestraintForce: cannot remove atom ${index}, which has a restraint`);
     }

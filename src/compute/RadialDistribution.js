@@ -3,6 +3,7 @@
 // number of partners in the region per unit area, sampled per frame.
 export class RadialDistribution {
     constructor({ rMax, bin, height, region }) {
+        if (rMax > height / 2) throw new RangeError(`RadialDistribution: rMax (${rMax}) must be at most half the periodic height (${height})`);
         this.rMax = rMax;
         this.bin = bin;
         this.height = height;

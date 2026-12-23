@@ -196,6 +196,10 @@ export class RigidBodySet extends IntegrableSet {
         this._channels = null;
     }
 
+    onResize(sx, sy) {
+        for (let b = 0; b < this.count; b++) { this.x[b] *= sx; this.y[b] *= sy; }
+    }
+
     kick(h, sim) {
         const k = h * sim._fconv, { vx, vy, omega, fx, fy, torque, mass, inertia } = this;
         for (let b = 0; b < this.count; b++) {

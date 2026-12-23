@@ -1,3 +1,5 @@
+import { cellIndex } from '../boundary/wrap.js';
+
 // Neighbour queries for choosing reaction candidates. Lengths are in the units style's length, angles in degrees.
 // within() and pairs() return views of buffers reused by the next call of either: copy what you keep.
 // Cells are never finer than the longer box side over this many, so neither axis has more cells than this and the head
@@ -43,15 +45,13 @@ export class NeighborQuery {
         const c = Math.max(cell, same ? this._cell : 0, Math.max(W, H) / MAX_CELLS_PER_SIDE);
         const nx = Math.max(1, Math.floor(W / c)), ny = Math.max(1, Math.floor(H / c));
         const NX = this._nx = px && nx < 3 ? 1 : nx, NY = this._ny = py && ny < 3 ? 1 : ny;
-        const cw = W / NX, ch = H / NY;
         if (this._head.length < NX * NY) this._head = new Int32Array(NX * NY);
         this._head.fill(-1, 0, NX * NY);
         if (this._next.length < n) { this._next = new Int32Array(n * 2); this._cx = new Int32Array(n * 2); this._cy = new Int32Array(n * 2); }
         if (this._out.length < n) this._out = new Int32Array(n * 2);
         const { x, y } = store;
         for (let k = 0; k < n; k++) {
-            const xk = px ? x[k] - W * Math.floor(x[k] / W) : x[k], yk = py ? y[k] - H * Math.floor(y[k] / H) : y[k];
-            const cx = Math.max(0, Math.min(NX - 1, Math.floor(xk / cw))), cy = Math.max(0, Math.min(NY - 1, Math.floor(yk / ch)));
+            const cx = cellIndex(x[k], W, NX, px), cy = cellIndex(y[k], H, NY, py);
             this._cx[k] = cx; this._cy[k] = cy;
             this._next[k] = this._head[cy * NX + cx];
             this._head[cy * NX + cx] = k;

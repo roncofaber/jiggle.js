@@ -1,3 +1,5 @@
+import { cellIndex } from '../boundary/wrap.js';
+
 // Uniform cell list for O(n) spatial neighbour queries.
 // build() assigns particle indices to grid cells; forEachPair() visits each
 // unique pair exactly once using the half-space neighbour stencil.
@@ -8,8 +10,6 @@ export class CellGrid {
         this._cells = null;
         this._nx    = 0;
         this._ny    = 0;
-        this._cellW = 0;
-        this._cellH = 0;
         this._occupied = [];
         this._sparse = true;
     }
@@ -21,8 +21,6 @@ export class CellGrid {
         const ny = Math.max(1, Math.floor(height / cutoff));
         this._nx    = nx;
         this._ny    = ny;
-        this._cellW = width  / nx;
-        this._cellH = height / ny;
 
         const total = nx * ny;
         if (!this._cells || this._cells.length !== total) {
@@ -36,11 +34,7 @@ export class CellGrid {
         const { x, y, count } = store, foldX = !!boundary?.periodicX, foldY = !!boundary?.periodicY;
         const cells = this._cells, occupied = this._occupied;
         for (let k = 0; k < count; k++) {
-            const xk = foldX ? x[k] - width * Math.floor(x[k] / width) : x[k];
-            const yk = foldY ? y[k] - height * Math.floor(y[k] / height) : y[k];
-            const ci = Math.max(0, Math.min(nx - 1, (xk / this._cellW) | 0));
-            const cj = Math.max(0, Math.min(ny - 1, (yk / this._cellH) | 0));
-            const c = cj * nx + ci, cell = cells[c] ??= [];
+            const c = cellIndex(y[k], height, ny, foldY) * nx + cellIndex(x[k], width, nx, foldX), cell = cells[c] ??= [];
             if (!cell.length) occupied.push(c);
             cell.push(k);
         }
